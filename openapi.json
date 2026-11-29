@@ -2993,6 +2993,54 @@
         "title": "FunctionCallOutputData",
         "type": "object"
       },
+      "GitMetadataGrant": {
+        "additionalProperties": false,
+        "description": "Creation-owned Git authorization, separate from caller-controlled state.",
+        "properties": {
+          "allow_metadata_write": {
+            "const": true,
+            "title": "Allow Metadata Write",
+            "type": "boolean"
+          },
+          "branch": {
+            "minLength": 1,
+            "title": "Branch",
+            "type": "string"
+          },
+          "host_id": {
+            "minLength": 1,
+            "title": "Host Id",
+            "type": "string"
+          },
+          "permissions_profile": {
+            "minLength": 1,
+            "title": "Permissions Profile",
+            "type": "string"
+          },
+          "source_workspace": {
+            "minLength": 1,
+            "pattern": "^/",
+            "title": "Source Workspace",
+            "type": "string"
+          },
+          "worktree_workspace": {
+            "minLength": 1,
+            "pattern": "^/",
+            "title": "Worktree Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "allow_metadata_write",
+          "source_workspace",
+          "worktree_workspace",
+          "host_id",
+          "branch",
+          "permissions_profile"
+        ],
+        "title": "GitMetadataGrant",
+        "type": "object"
+      },
       "GrantPermissionRequest": {
         "description": "Request body for `PUT /v1/sessions/{id}/permissions`.",
         "properties": {
@@ -6740,6 +6788,11 @@
       "SessionGitOptions": {
         "description": "Git worktree options for `POST /v1/sessions`.\n\nRequires `host_id` to be set (and therefore `workspace`, which\nis interpreted as the source repository directory). Two modes,\nselected by `existing_worktree`:\n\n- **create** (default): the server creates a git worktree on the\n  host for a new branch and starts the runner in that worktree\n  instead of the picked directory.\n- **bind** (`existing_worktree=True`): `workspace` already IS a\n  pre-existing worktree; no worktree is created. `branch_name` is\n  recorded as the session's `git_branch` for display and opt-in\n  cleanup, and `base_branch` must not be set.\n\nSee designs/SESSION_GIT_WORKTREE.md.",
         "properties": {
+          "allow_metadata_write": {
+            "default": false,
+            "title": "Allow Metadata Write",
+            "type": "boolean"
+          },
           "base_branch": {
             "anyOf": [
               {
@@ -7943,6 +7996,16 @@
             ],
             "description": "Git branch checked out in the session's worktree, e.g. `\"feature/login\"`. Set only when the session was created with a server-created git worktree; `None` otherwise. The Web UI uses a non-`None` value to offer the \"delete local branch\" cleanup checkbox on session delete. See designs/SESSION_GIT_WORKTREE.md.",
             "title": "Git Branch"
+          },
+          "git_metadata_grant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GitMetadataGrant"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "harness": {
             "anyOf": [

@@ -8460,3 +8460,68 @@ def test_get_conversation_keeps_distinct_query_names(
         "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
     ], names
+
+
+def test_git_metadata_grant_is_creation_owned(conversation_store):
+    from omnigent.entities.conversation import GitMetadataGrant
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.server.schemas import SessionCreateRequest, UpdateSessionRequest
+
+    grant = GitMetadataGrant(
+        allow_metadata_write=True,
+        source_workspace="/repo",
+        worktree_workspace="/tree",
+        host_id="2" * 32,
+        branch="topic",
+        permissions_profile="git",
+    )
+    forged = {
+        "git_metadata_grant": grant.model_dump(),
+        "_omnigent_git_metadata_grant_v1": grant.model_dump(),
+    }
+    legacy = conversation_store.create_conversation()
+    conversation_store.set_session_state(legacy.id, forged)
+    assert conversation_store.get_conversation(legacy.id).git_metadata_grant is None
+    created = conversation_store.create_conversation(
+        host_id=grant.host_id, workspace="/tree", git_branch="topic", git_metadata_grant=grant
+    )
+    conversation_store.set_session_state(created.id, forged)
+    conversation_store.set_session_todos(created.id, [])
+    restored = conversation_store.get_conversation(created.id)
+    assert restored.git_metadata_grant == grant
+    from omnigent.errors import OmnigentError
+
+    with pytest.raises(OmnigentError, match="cannot be forked"):
+        conversation_store.fork_conversation(created.id)
+    restored.agent_id = "fixture-agent"
+    snapshot = build_runner_session_init_payload(restored, server_version="test")["session_init"][
+        "snapshot"
+    ]
+    assert snapshot["git_metadata_grant"] == grant.model_dump()
+    assert snapshot["host_id"] == grant.host_id
+    with pytest.raises(ValueError, match="Extra inputs"):
+        UpdateSessionRequest.model_validate(forged)
+    assert (
+        "git_metadata_grant"
+        not in SessionCreateRequest.model_validate({**forged, "agent_id": "fixture"}).model_dump()
+    )
+
+
+def test_git_metadata_authorization_requires_supported_explicit_create():
+    from omnigent.server.routes.hosts import LaunchRunnerRequest
+    from omnigent.server.schemas import SessionCreateMetadata, SessionGitOptions
+
+    assert SessionGitOptions(branch_name="topic").allow_metadata_write is False
+    with pytest.raises(ValueError, match="existing-agent JSON"):
+        SessionCreateMetadata.model_validate(
+            {"git": {"branch_name": "topic", "allow_metadata_write": True}}
+        )
+
+    with pytest.raises(ValueError, match="existing-agent JSON"):
+        LaunchRunnerRequest.model_validate(
+            {
+                "session_id": "fixture",
+                "workspace": "/repo",
+                "git": {"branch_name": "topic", "allow_metadata_write": True},
+            }
+        )

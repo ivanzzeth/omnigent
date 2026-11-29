@@ -3658,6 +3658,11 @@ def register_core_routes(
                     f"Session not found: {source_id!r}",
                     code=ErrorCode.NOT_FOUND,
                 )
+        if source.git_metadata_grant is not None:
+            raise OmnigentError(
+                "Git-authorized sessions cannot be forked; create a new session with explicit authorization",
+                code=ErrorCode.INVALID_INPUT,
+            )
         if source.agent_id is None:
             raise OmnigentError(
                 "Source session has no agent binding — cannot fork.",

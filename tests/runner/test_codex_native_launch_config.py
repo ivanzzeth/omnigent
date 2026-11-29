@@ -607,3 +607,33 @@ async def test_persistent_rate_limit_stops_within_budget(
 
     assert client.calls == attempts
     assert retry_sleeps == delays
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["snapshot", "fallback", "partial"])
+async def test_git_metadata_grant_same_source_and_binding(mode):
+    grant = {
+        "allow_metadata_write": True,
+        "source_workspace": "/repo",
+        "worktree_workspace": "/tmp/repo",
+        "host_id": "2" * 32,
+        "branch": "topic",
+        "permissions_profile": "git",
+    }
+    snapshot = _init_payload(
+        {"git_metadata_grant": grant, "host_id": grant["host_id"], "git_branch": "topic"}
+    )["session_init"]["snapshot"]
+    payload = _init_payload(snapshot)
+    if mode == "partial":
+        del payload["session_init"]["snapshot"]["git_metadata_grant"]
+    init = parse_runner_session_init_envelope(payload) if mode != "fallback" else None
+    client = _Client(_Resp(200, snapshot))
+    config = await _codex_native_launch_config(
+        session_id="conv_1", server_client=client, session_init=init
+    )
+    assert config.git_metadata_grant.model_dump() == grant
+    assert bool(client.urls) == (mode != "snapshot")
+    for field in ["host_id", "workspace", "git_branch"]:
+        bad = {**snapshot, field: "changed"}
+        with pytest.raises(RuntimeError, match="grant no longer matches"):
+            await _run(_Client(_Resp(200, bad)))

@@ -104,6 +104,7 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     """An import creates one native session and a retry is rejected."""
     agent_id = _seed_claude_agent(db_uri)
     payload = {
+        "git_metadata_grant": {"allow_metadata_write": True},
         "source": "claude",
         "external_session_id": "claude-session-1",
         "workspace": "/repo",
@@ -140,6 +141,7 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     session_id = created.json()["session_id"]
     conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conversation is not None
+    assert conversation.git_metadata_grant is None
     assert conversation.agent_id == agent_id
     assert conversation.external_session_id == "claude-session-1"
     assert conversation.workspace == "/repo"
@@ -148,6 +150,28 @@ async def test_import_session_creates_normal_session_and_blocks_duplicate(
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200
     assert [item["type"] for item in items.json()["data"]] == ["message", "message"]
+    from omnigent.entities.conversation import GitMetadataGrant
+
+    store = SqlAlchemyConversationStore(db_uri)
+    older = store.create_conversation()
+    store.set_external_session_id(older.id, "protected-native")
+    guarded = store.create_conversation(
+        git_metadata_grant=GitMetadataGrant(
+            allow_metadata_write=True,
+            source_workspace="/repo",
+            worktree_workspace="/tree",
+            host_id="2" * 32,
+            branch="topic",
+            permissions_profile="git",
+        )
+    )
+    store.set_external_session_id(guarded.id, "protected-native")
+    rejected = await client.post(
+        "/v1/imports", json={**payload, "external_session_id": "protected-native", "force": True}
+    )
+    assert rejected.status_code == 400 and "cannot be imported" in rejected.text
+    assert store.get_conversation(guarded.id) is not None
+    assert store.get_conversation(older.id) is not None
 
 
 async def test_import_dedupes_against_native_session(

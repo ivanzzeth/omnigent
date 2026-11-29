@@ -86,6 +86,7 @@ from omnigent.entities import (
     PagedList,
     parse_item_data,
 )
+from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
@@ -119,6 +120,17 @@ from omnigent.stores.conversation_store.overrides import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+def _read_git_metadata_grant(value: str | None) -> GitMetadataGrant | None:
+    if value is None:
+        return None
+    with suppress(TypeError, ValueError):
+        raw = json.loads(value)
+        if isinstance(raw, dict) and raw.get("allow_metadata_write") is True:
+            return GitMetadataGrant.model_validate(raw)
+    return None
+
 
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 
@@ -255,6 +267,7 @@ def _to_conversation(
         host_id=meta.host_id if meta else None,
         labels=labels if labels is not None else {},
         session_state=session_state,
+        git_metadata_grant=_read_git_metadata_grant(meta.git_metadata_grant if meta else None),
         session_usage=session_usage,
         session_todos=session_todos,
         reasoning_effort=overrides["reasoning_effort"],
@@ -1019,6 +1032,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         workspace: str | None = None,
         git_branch: str | None = None,
         terminal_launch_args: list[str] | None = None,
+        git_metadata_grant: GitMetadataGrant | None = None,
         conversation_id: str | None = None,
         project_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
@@ -1193,6 +1207,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     workspace=workspace,
                     git_branch=git_branch,
                     terminal_launch_args=encoded_terminal_launch_args,
+                    git_metadata_grant=git_metadata_grant.model_dump_json()
+                    if git_metadata_grant
+                    else None,
                     inference_snapshot=encoded_inference_snapshot,
                     project_id=project_id,
                 )
@@ -1260,6 +1277,8 @@ class SqlAlchemyConversationStore(ConversationStore):
     def find_conversation_by_external_session_id(
         self,
         external_session_id: str,
+        *,
+        require_git_metadata_grant: bool = False,
     ) -> Conversation | None:
         """Find an existing conversation wrapping one external (harness) session id.
 
@@ -1275,6 +1294,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     select(SqlConversationMetadata.id).where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.external_session_id == external_session_id,
+                        SqlConversationMetadata.git_metadata_grant.is_not(None)
+                        if require_git_metadata_grant
+                        else literal(True),
                     )
                 ).scalars()
             )
@@ -4900,6 +4922,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
 
+        if source_meta_ref is not None and source_meta_ref.git_metadata_grant is not None:
+            raise OmnigentError(
+                "Git-authorized sessions cannot be forked; "
+                "create a new session with explicit authorization",
+                code=ErrorCode.INVALID_INPUT,
+            )
         _validate_inference_snapshot(
             source_meta_ref.inference_snapshot if source_meta_ref else None
         )

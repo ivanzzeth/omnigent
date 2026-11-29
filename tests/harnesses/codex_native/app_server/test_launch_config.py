@@ -1167,3 +1167,95 @@ def test_factory_rejects_broad_or_conflicting_mcp_approval(
             codex_path=sys.executable,
             terminal_launch_args=[arg for override in overrides for arg in ("-c", override)],
         )
+
+
+def test_git_metadata_roots_are_explicit_ephemeral_and_bound(tmp_path, monkeypatch):
+    from omnigent.entities.conversation import GitMetadataGrant
+    from omnigent.harnesses.codex_native.app_server import _materialize_git_metadata_grant
+    from omnigent.host.git_worktree import _run_git, create_worktree, remove_worktree
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in [
+        ["init", "-b", "main"],
+        [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ]:
+        assert _run_git(args, cwd=str(repo)).returncode == 0
+    created = create_worktree(repo_path=str(repo), branch_name="topic")
+    cwd = Path(created.workspace)
+    home = tmp_path / "native"
+    home.mkdir()
+    config = tomlkit.dumps(
+        {
+            "permissions": {
+                "git": {
+                    "extends": ":workspace",
+                    "filesystem": {":workspace_roots": {".git": "write"}},
+                    "network": {"enabled": False},
+                }
+            }
+        }
+    )
+    (home / "config.toml").write_text(config)
+    monkeypatch.setenv("OMNIGENT_HOST_ID", "2" * 32)
+    monkeypatch.setenv("OMNIGENT_HOST_NAME", "test")
+    grant = GitMetadataGrant(
+        allow_metadata_write=True,
+        source_workspace=str(repo),
+        worktree_workspace=str(cwd),
+        host_id="2" * 32,
+        branch="topic",
+        permissions_profile="git",
+    )
+    for narrowing in [[], ["-c", 'permissions.git.extends=":read-only"']]:
+        server = build_codex_native_server(
+            socket_path=home / "sock",
+            codex_home=home,
+            cwd=cwd,
+            model=None,
+            profile=None,
+            bridge_dir=home / "bridge",
+            codex_path="/opt/codex/bin/codex",
+            terminal_launch_args=["-c", 'default_permissions="git"', *narrowing],
+            git_metadata_grant=grant,
+        )
+        assert server.git_metadata_grant == (None if narrowing else grant)
+    try:
+        overrides = _materialize_git_metadata_grant(home, cwd, grant, "git")
+        profiles = tomlkit.parse(overrides[0])["permissions"]
+        fs = profiles["git"]["filesystem"]
+        assert fs[str(repo / ".git")] == "write"
+        assert fs[str(repo / ".git" / "worktrees" / "topic")] == "write"
+        assert str(cwd / ".git") not in fs
+        assert profiles["git"]["network"]["enabled"] is False
+        assert (home / "config.toml").read_text() == config
+        for selected in [None, ":read-only", "another"]:
+            assert _materialize_git_metadata_grant(home, cwd, grant, selected) == []
+        assert _materialize_git_metadata_grant(home, cwd, None, "git") == []
+        for changes in [
+            {"host_id": "3" * 32},
+            {"branch": "wrong"},
+            {"worktree_workspace": str(repo)},
+            {"source_workspace": str(tmp_path)},
+        ]:
+            with pytest.raises(ValueError):
+                _materialize_git_metadata_grant(home, cwd, grant.model_copy(update=changes), "git")
+        for mapping in [
+            {":workspace_roots": {".git": "read"}},
+            {":workspace_roots": {".git": "write"}, str(repo / ".git"): "read"},
+        ]:
+            narrowed = tomlkit.parse(config)
+            narrowed["permissions"]["git"]["filesystem"] = mapping
+            (home / "config.toml").write_text(tomlkit.dumps(narrowed))
+            assert _materialize_git_metadata_grant(home, cwd, grant, "git") == []
+    finally:
+        remove_worktree(worktree_path=created.worktree_path, branch="topic", delete_branch=True)

@@ -15,6 +15,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 
 # Pending inputs share the item store, but are not harness transcript history yet.
@@ -497,6 +498,7 @@ class ConversationStore(ABC):
         workspace: str | None = None,
         git_branch: str | None = None,
         terminal_launch_args: list[str] | None = None,
+        git_metadata_grant: GitMetadataGrant | None = None,
         conversation_id: str | None = None,
         project_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
@@ -597,6 +599,8 @@ class ConversationStore(ABC):
     def find_conversation_by_external_session_id(
         self,
         external_session_id: str,
+        *,
+        require_git_metadata_grant: bool = False,
     ) -> Conversation | None:
         """Find an existing conversation wrapping one external (harness) session id.
 
@@ -605,6 +609,7 @@ class ConversationStore(ABC):
         lookup. When several rows share the id, the earliest-created wins.
 
         :param external_session_id: Source harness session id.
+        :param require_git_metadata_grant: Restrict lookup to creation-authorized rows.
         :returns: The matching conversation, or ``None``.
         """
         ...

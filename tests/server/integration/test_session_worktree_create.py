@@ -365,6 +365,12 @@ async def test_create_passes_branch_and_base_branch_to_host(
     assert body["git_branch"] == "feature/login"
     assert body["workspace"] == f"{_SOURCE_REPO}-worktrees/feature-login"
 
+    rejected = await _create_git_session(
+        client, agent["id"], {"branch_name": "no-profile", "allow_metadata_write": True}
+    )
+    assert rejected.status_code == 400 and "explicit permissions profile" in rejected.text
+    assert len(cap.create) == 1
+
 
 async def test_create_without_base_branch_sends_none(
     register_worktree_host: RegisterHost,
@@ -656,7 +662,8 @@ async def test_create_preserves_selected_subdirectory(
             "agent_id": agent["id"],
             "host_id": _HOST_ID,
             "workspace": f"{_SOURCE_REPO}/packages/app",
-            "git": {"branch_name": "worktree-1234abcd"},
+            "terminal_launch_args": ["-c", 'default_permissions="git"'],
+            "git": {"branch_name": "worktree-1234abcd", "allow_metadata_write": True},
         },
     )
     assert response.status_code == 201, response.text
@@ -673,6 +680,18 @@ async def test_create_preserves_selected_subdirectory(
     assert detail.json()["labels"][WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(
         f"{_SOURCE_REPO}-worktrees/worktree-1234abcd"
     )
+
+    assert detail.json()["git_metadata_grant"] == {
+        "permissions_profile": "git",
+        "allow_metadata_write": True,
+        "source_workspace": f"{_SOURCE_REPO}/packages/app",
+        "worktree_workspace": workspace,
+        "host_id": _HOST_ID,
+        "branch": "worktree-1234abcd",
+    }
+
+    rejected = await client.post(f"/v1/sessions/{response.json()['id']}/fork", json={})
+    assert rejected.status_code == 400 and "cannot be forked" in rejected.text
 
 
 async def test_create_rejects_forged_worktree_identity(

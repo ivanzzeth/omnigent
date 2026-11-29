@@ -26,6 +26,7 @@ from cachetools import TTLCache
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.models import model_catalog
 from omnigent.models.model_fallbacks import CODEX_DEFAULT_MODEL
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -2102,6 +2103,9 @@ class CodexNativeAppServer:
     mcp_approved_tools: tuple[str, ...] = ()
     session_id: str | None = None
     writable_roots: tuple[str, ...] = ()
+    git_metadata_grant: GitMetadataGrant | None = None
+    git_permissions_profile: str | None = None
+    git_metadata_overrides: list[str] = field(default_factory=list, init=False)
     stderr_capture_error_type: str | None = field(default=None, init=False)
     # First TLS certificate failure the launcher printed; mirrored into the
     # bridge so the forwarder can fail a stuck turn with the cause.
@@ -2119,7 +2123,7 @@ class CodexNativeAppServer:
         argv = _build_native_codex_app_server_argv(
             tagged_argv0=_tagged_codex_argv0(self.codex_path, self.process_registry_tag),
             listen_url=resolved_listen,
-            config_overrides=self.config_overrides,
+            config_overrides=[*self.config_overrides, *self.git_metadata_overrides],
         )
         proc_env = codex_app_server_diagnostic_env(
             {**self.env, "CODEX_HOME": str(self.codex_home)}
@@ -2257,6 +2261,18 @@ class CodexNativeAppServer:
         if self.trust_project:
             _trust_codex_project(self.codex_home, self.cwd)
         _add_codex_writable_roots(self.codex_home, self.writable_roots)
+        self.git_metadata_overrides = await asyncio.to_thread(
+            _materialize_git_metadata_grant,
+            self.codex_home,
+            self.cwd,
+            None
+            if any(
+                key.partition("=")[0].strip().split(".", 1)[0] == "permissions"
+                for key in self.config_overrides
+            )
+            else self.git_metadata_grant,
+            self.git_permissions_profile,
+        )
         # Write the MCP server config into config.toml so the app-server
         # discovers it at config load. The -c overrides may not be honored
         # by `codex app-server`, so we write directly to the file.
@@ -3332,6 +3348,78 @@ def _trust_codex_project(codex_home: Path, cwd: Path) -> None:
     config_path.write_text(tomlkit.dumps(document), encoding="utf-8")
 
 
+def _materialize_git_metadata_grant(
+    codex_home: Path,
+    cwd: Path,
+    grant: GitMetadataGrant | None,
+    profile_name: str | None,
+) -> list[str]:
+    """Derive process-only roots from creation authority; never persist or widen TUI narrowing."""
+    if grant is None or profile_name != grant.permissions_profile:
+        return []
+    document = tomlkit.parse((codex_home / "config.toml").read_text(encoding="utf-8"))
+    profile = document.get("permissions", {}).get(profile_name, {})
+    roots = profile.get("filesystem", {}).get(":workspace_roots", {})
+    if (
+        profile.get("extends") != ":workspace"
+        or not isinstance(roots, dict)
+        or roots.get(".git") != "write"
+    ):
+        return []
+    from omnigent.host.git_worktree import _run_git
+    from omnigent.host.identity import load_host_identity_if_present
+
+    identity = load_host_identity_if_present()
+    if (
+        identity is None
+        or identity.host_id != grant.host_id
+        or cwd.resolve() != Path(grant.worktree_workspace).resolve()
+    ):
+        raise ValueError("Git metadata authorization does not match this Host/workspace")
+
+    def git(path: Path, *args: str) -> str:
+        result = _run_git(list(args), cwd=str(path))
+        if result.returncode:
+            raise ValueError("Cannot validate authorized Git metadata")
+        return result.stdout.strip()
+
+    source = Path(grant.source_workspace)
+    root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+    common = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    real = Path(git(cwd, "rev-parse", "--absolute-git-dir")).resolve()
+    expected = Path(
+        git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    ).resolve()
+    if common != expected or git(cwd, "branch", "--show-current") != grant.branch:
+        raise ValueError("Git repository/branch no longer matches creation authorization")
+    records = git(source, "worktree", "list", "--porcelain").split("\n\n")
+    if not any(
+        f"worktree {root}" in r.splitlines()
+        and f"branch refs/heads/{grant.branch}" in r.splitlines()
+        for r in records
+    ):
+        raise ValueError("Authorized Git worktree registration missing")
+    if real != common and (
+        not real.is_relative_to(common / "worktrees")
+        or Path((real / "gitdir").read_text().strip()).resolve() != root / ".git"
+    ):
+        raise ValueError("Authorized Git directory backlink mismatch")
+    # argv is rebuilt per process; absent grants cannot leave derived roots in the private home.
+    filesystem = profile["filesystem"]
+    if any(
+        key.startswith("/")
+        and value != "write"
+        and any(path.is_relative_to(Path(key)) for path in [common, real])
+        for key, value in filesystem.items()
+    ):
+        return []
+    profiles = document["permissions"].unwrap()
+    profiles[profile_name]["filesystem"].update({str(path): "write" for path in [common, real]})
+    inline = tomlkit.inline_table()
+    inline.update(profiles)
+    return [f"permissions={inline.as_string()}"]
+
+
 def _add_codex_writable_roots(codex_home: Path, roots: Sequence[str]) -> None:
     """
     Append ``--add-dir`` roots to the private config's workspace-write roots.
@@ -3592,6 +3680,7 @@ def build_codex_native_server(
     model_catalog_rows: list[_JsonObject] | None = None,
     reconcile_process_registry: bool = True,
     terminal_launch_args: Sequence[str] = (),
+    git_metadata_grant: GitMetadataGrant | None = None,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -3702,6 +3791,12 @@ def build_codex_native_server(
         override.split("=", 1)[0] == "model" for override in config_overrides
     ):
         config_overrides.append(f"model={json.dumps(pinned_model)}")
+    permission_params = _codex_resume_permission_params(terminal_launch_args)
+    permission_config = permission_params.get("config")
+    if isinstance(permission_config, dict) and any(
+        key.split(".", 1)[0] == "permissions" for key in permission_config
+    ):
+        git_metadata_grant = None
     return CodexNativeAppServer(
         codex_path=resolved_codex,
         socket_path=socket_path,
@@ -3724,6 +3819,8 @@ def build_codex_native_server(
         trust_all_hooks=trust_all_hooks,
         reconcile_process_registry=reconcile_process_registry,
         writable_roots=tuple(codex_workspace_roots(terminal_launch_args, cwd)[1]),
+        git_metadata_grant=git_metadata_grant,
+        git_permissions_profile=cast(str | None, permission_params.get("permissions")),
     )
 
 

@@ -25,7 +25,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import (
@@ -74,7 +74,7 @@ from omnigent.server.routes._workspace_validation import (
     _is_windows_absolute_path,
     restore_host_filesystem_url_path,
 )
-from omnigent.server.schemas import SessionGitOptions
+from omnigent.server.schemas import SessionCreateMetadata, SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
@@ -617,6 +617,9 @@ class LaunchRunnerRequest(BaseModel):
     session_id: str
     workspace: str
     git: SessionGitOptions | None = None
+    _reject_git_metadata_grant = field_validator("git")(
+        lambda value: SessionCreateMetadata.reject_bundle_git_metadata_grant(value)
+    )
 
 
 async def _resolve_agent_spec_cwd(
