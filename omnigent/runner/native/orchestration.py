@@ -21,7 +21,7 @@ import sys
 import time
 import urllib.parse
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
@@ -5854,6 +5854,7 @@ async def _auto_create_codex_terminal(
                 app_server=app_server,
                 terminal_instance=terminal_instance,
                 routing_summary=_codex_launch.summary,
+                terminal_launch_args=launch_config.terminal_launch_args,
                 login_required=_codex_launch.login_required,
                 thread_start_timeout_seconds=thread_start_timeout_seconds,
                 subagent_router=_codex_router,
@@ -6094,6 +6095,7 @@ async def _codex_discover_thread_and_forward(
     workspace: str,
     event_client: CodexAppServerClient,
     routing_summary: str,
+    terminal_launch_args: Sequence[str] | None = None,
     app_server: CodexNativeAppServer | None = None,
     terminal_instance: TerminalInstance | None = None,
     login_required: bool = False,
@@ -6127,6 +6129,7 @@ async def _codex_discover_thread_and_forward(
         routing (provider / profile / model, or the login-fallback state),
         threaded into the startup-timeout error so hosted users can diagnose
         without runner-log access (see #2745).
+    :param terminal_launch_args: Original launch permission selection for this fresh thread.
     :param app_server: This launch's process, retained for failure diagnostics
         before cleanup. A later launch may replace the session registry entry.
     :param terminal_instance: This launch's TUI, retained to detect early exit
@@ -6151,6 +6154,7 @@ async def _codex_discover_thread_and_forward(
     :param turn_router: First-message routing endpoint this launch
         started, torn down alongside the subagent one.
     """
+    from omnigent.harnesses.codex_native.app_server import apply_codex_fresh_thread_permissions
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
         CodexNativeBridgeState,
@@ -6386,6 +6390,19 @@ async def _codex_discover_thread_and_forward(
                         code="codex_thread_not_started",
                     )
                 return
+
+        try:
+            await apply_codex_fresh_thread_permissions(
+                event_client, thread_id, terminal_launch_args
+            )
+        except Exception as exc:
+            if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
+                write_bridge_startup_error(
+                    bridge_dir,
+                    f"Could not initialize Codex permissions: {type(exc).__name__}: {exc}",
+                )
+            _logger.exception("Codex permission initialization failed for %s", session_id)
+            return
 
         if login_required or startup_pending_recorded:
             # The user signed in (or the TUI otherwise started a thread):

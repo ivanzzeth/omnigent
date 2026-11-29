@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -598,3 +599,60 @@ def test_remote_resume_preserves_settings_not_applied_by_preload(args: tuple[str
         thread_id="thread_test",
         remote_url="ws://127.0.0.1:9876",
     ) == [*args, "resume", "--remote", "ws://127.0.0.1:9876", "thread_test"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (None, None),
+        (("--sandbox", "read-only"), None),
+        (("-c", 'default_permissions="restricted"'), "restricted"),
+        (("--sandbox", "workspace-write", "-c", 'default_permissions="restricted"'), "restricted"),
+        (("-c", 'default_permissions=":read-only"'), ":read-only"),
+    ],
+)
+async def test_fresh_permissions_only_apply_original_launch_selection(
+    args: tuple[str, ...] | None,
+    expected: str | None,
+) -> None:
+    client = AsyncMock(spec=codex_native_app_server.CodexAppServerClient)
+    await codex_native_app_server.apply_codex_fresh_thread_permissions(client, "fresh", args)
+    if expected is None:
+        client.request.assert_not_awaited()
+    else:
+        client.request.assert_awaited_once_with(
+            "thread/settings/update", {"threadId": "fresh", "permissions": expected}
+        )
+    client.connect.assert_not_awaited()
+    client.close.assert_not_awaited()  # The fresh lifecycle owns its connected listener.
+
+
+@pytest.mark.parametrize(
+    "failure", [ValueError("unknown profile"), ConnectionError("disconnected")]
+)
+async def test_fresh_permissions_propagate_native_errors(failure: Exception) -> None:
+    client = AsyncMock(spec=codex_native_app_server.CodexAppServerClient)
+    client.request.side_effect = failure
+    with pytest.raises(type(failure), match=str(failure)):
+        await codex_native_app_server.apply_codex_fresh_thread_permissions(
+            client, "fresh", ("-c", 'default_permissions="restricted"')
+        )
+    client.request.assert_awaited_once()
+    client.close.assert_not_awaited()
+
+
+async def test_fresh_permissions_update_timeout_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = AsyncMock(spec=codex_native_app_server.CodexAppServerClient)
+
+    async def stalled(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    client.request.side_effect = stalled
+    monkeypatch.setattr(codex_native_app_server, "_THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(TimeoutError):
+        await codex_native_app_server.apply_codex_fresh_thread_permissions(
+            client, "fresh", ("-c", 'default_permissions="restricted"')
+        )
+    client.close.assert_not_awaited()
