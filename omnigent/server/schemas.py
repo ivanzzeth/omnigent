@@ -31,6 +31,7 @@ from omnigent.entities import (
     USER_SESSION_TITLE_MAX_CHARS,
     ConversationItem,
 )
+from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -1467,6 +1468,7 @@ class SessionGitOptions(BaseModel):
     base_branch: str | None = None
     existing_worktree: bool = False
     existing_branch: bool = False
+    allow_metadata_write: bool = False
 
     @model_validator(mode="after")
     def _check_existing_worktree(self) -> SessionGitOptions:
@@ -1919,6 +1921,16 @@ class SessionCreateMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     initial_input: SessionStartupInput | None = None
+
+    @field_validator("git")
+    @classmethod
+    def reject_bundle_git_metadata_grant(
+        cls, value: SessionGitOptions | None
+    ) -> SessionGitOptions | None:
+        """Metadata authorization currently requires the existing-agent JSON route."""
+        if value is not None and value.allow_metadata_write:
+            raise ValueError("Git metadata write requires existing-agent JSON session creation")
+        return value
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
@@ -2441,6 +2453,7 @@ class SessionResponse(BaseModel):
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
     workspace: str | None = None
     git_branch: str | None = None
+    git_metadata_grant: GitMetadataGrant | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
     model_options: list[NativeModelOption] = Field(default_factory=list)

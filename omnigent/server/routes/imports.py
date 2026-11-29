@@ -367,6 +367,17 @@ def create_imports_router(
         check constraint). Caller authorizes any ``replace_conversation_id``;
         replacement waits until validation succeeds. Returns ``(conversation id, title)``.
         """
+        existing = await asyncio.to_thread(
+            conversation_store.find_conversation_by_external_session_id,
+            external_session_id,
+            require_git_metadata_grant=True,
+        )
+        if existing is not None:
+            raise OmnigentError(
+                "Git-authorized native sessions cannot be imported; "
+                "create a new session with explicit authorization",
+                code=ErrorCode.INVALID_INPUT,
+            )
         native_agent = native_coding_agent_for_harness(f"{source}-native")
         if native_agent is None:
             raise OmnigentError(

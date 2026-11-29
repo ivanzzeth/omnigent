@@ -29,8 +29,21 @@ _ATTACHMENT_MARKER_RE = re.compile(
     rf"^(?:\[Attached(?: file)?: .+\]|{UNRESOLVED_ATTACHMENT_MARKER_PATTERN})$"
 )
 
+
 # Generated titles stay compact by default, while explicit user formats and
 # manually assigned titles have room for structured identifiers.
+class GitMetadataGrant(BaseModel):
+    """Creation-owned Git authorization, separate from caller-controlled state."""
+
+    model_config = {"extra": "forbid", "frozen": True}
+    allow_metadata_write: Literal[True]
+    source_workspace: str = Field(min_length=1, pattern=r"^/")
+    worktree_workspace: str = Field(min_length=1, pattern=r"^/")
+    host_id: str = Field(min_length=1)
+    branch: str = Field(min_length=1)
+    permissions_profile: str = Field(min_length=1)
+
+
 DEFAULT_GENERATED_TITLE_MAX_CHARS = 100
 USER_SESSION_TITLE_MAX_CHARS = 200
 
@@ -244,6 +257,7 @@ class Conversation:
     host_id: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
     session_state: dict[str, Any] = field(default_factory=dict)
+    git_metadata_grant: GitMetadataGrant | None = None
     session_usage: dict[str, Any] = field(default_factory=dict)
     session_todos: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None

@@ -46,6 +46,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
+    GitMetadataGrant,
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
@@ -1539,6 +1540,7 @@ def _build_session_response(
         pending_inputs=pending_inputs.snapshot_for(conv.id),
         workspace=conv.workspace,
         git_branch=conv.git_branch,
+        git_metadata_grant=conv.git_metadata_grant,
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
@@ -11653,6 +11655,24 @@ async def _create_session_from_existing_agent(
     #    workspace and its branch is recorded.
     #  - bind (existing_worktree): workspace already IS the worktree;
     #    record its branch only, create nothing.
+    git_permissions_profile = None
+    if body.git and body.git.allow_metadata_write:
+        if body.parent_session_id or body.sub_agent_name:
+            raise OmnigentError(
+                "Git metadata write requires explicit top-level session creation",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
+
+        git_permissions_profile = _codex_resume_permission_params(body.terminal_launch_args).get(
+            "permissions"
+        )
+        if not isinstance(git_permissions_profile, str) or not git_permissions_profile:
+            raise OmnigentError(
+                "Git metadata write requires an explicit permissions profile",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    git_source_workspace = canonical_workspace
     git_branch: str | None = None
     # Set to the created worktree path ONLY when Omnigent creates one.
     # Gates create-rollback: an existing worktree bound via
@@ -11856,6 +11876,24 @@ async def _create_session_from_existing_agent(
                 host_id=body.host_id,
                 workspace=canonical_workspace,
                 git_branch=git_branch,
+                git_metadata_grant=(
+                    GitMetadataGrant(
+                        allow_metadata_write=True,
+                        permissions_profile=git_permissions_profile,
+                        source_workspace=git_source_workspace,
+                        worktree_workspace=canonical_workspace,
+                        host_id=body.host_id,
+                        branch=git_branch,
+                    )
+                    if body.git
+                    and body.git.allow_metadata_write
+                    and git_source_workspace
+                    and canonical_workspace
+                    and body.host_id
+                    and git_branch
+                    and git_permissions_profile
+                    else None
+                ),
                 terminal_launch_args=validated_launch_args,
                 project_id=project_resolution.project_id,
                 labels=initial_labels or None,

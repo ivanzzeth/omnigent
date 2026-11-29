@@ -51,6 +51,7 @@ from fastapi.responses import JSONResponse, Response
 
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
 from omnigent.debug_logging import debug_event, runner_primary_session_id
+from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.entities.session_resources import (
     SessionResourceView,
     session_resource_view_to_dict,
@@ -670,6 +671,7 @@ class _CodexNativeLaunchConfig:
     turn_routing: bool = False
     reasoning_effort: str | None = None
     bridge_id: str | None = None
+    git_metadata_grant: GitMetadataGrant | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1350,6 +1352,9 @@ async def _codex_native_launch_config(
         unavailable.
     """
     launch_fields = {
+        "git_metadata_grant",
+        "host_id",
+        "git_branch",
         "workspace",
         "terminal_launch_args",
         "model_override",
@@ -1462,7 +1467,16 @@ async def _codex_native_launch_config(
         harness_override=_harness_override if isinstance(_harness_override, str) else None,
         labels=labels if isinstance(labels, dict) else None,
     )
+    raw_grant = snapshot.get("git_metadata_grant")
+    grant = GitMetadataGrant.model_validate(raw_grant) if raw_grant is not None else None
+    if grant and (
+        grant.host_id != snapshot.get("host_id")
+        or grant.worktree_workspace != session_workspace
+        or grant.branch != snapshot.get("git_branch")
+    ):
+        raise RuntimeError("Git metadata grant no longer matches the session binding")
     return _CodexNativeLaunchConfig(
+        git_metadata_grant=grant,
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
         terminal_launch_args=terminal_launch_args,
@@ -5608,6 +5622,7 @@ async def _auto_create_codex_terminal(
         bypass_sandbox=launch_config.bypass_sandbox,
         developer_instructions=_codex_developer_instructions,
         terminal_launch_args=launch_config.terminal_launch_args or (),
+        git_metadata_grant=launch_config.git_metadata_grant,
         reasoning_effort=launch_config.reasoning_effort,
         model_catalog_rows=_fresh_codex_catalog,
         # Codex can show project-trust and legacy-model migration prompts before
