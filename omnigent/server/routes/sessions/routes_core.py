@@ -1386,7 +1386,18 @@ def register_core_routes(
             host_store=getattr(request.app.state, "host_store", None),
             parent=parent_conv,
         )
-        from omnigent.server.routes._sessions.helpers import _bundled_session_worktree
+        from omnigent.server.routes._sessions.helpers import (
+            _bundled_session_worktree,
+            _session_git_metadata_grant,
+        )
+
+        git_metadata_grant = _session_git_metadata_grant(
+            parsed_metadata.git,
+            parsed_metadata.workspace,
+            parsed_metadata.host_id,
+            parsed_metadata.terminal_launch_args,
+            child=bool(parsed_metadata.parent_session_id),
+        )
 
         async with _bundled_session_worktree(request, parsed_metadata) as parsed_metadata:
             with creation_stage("create_persistence_ms"):
@@ -1402,6 +1413,15 @@ def register_core_routes(
                     inference_model,
                     created_by=user_id,
                     agent_store=agent_store,
+                    git_metadata_grant=(
+                        git_metadata_grant.model_copy(
+                            update={
+                                "worktree_workspace": parsed_metadata.workspace,
+                            }
+                        )
+                        if git_metadata_grant
+                        else None
+                    ),
                 )
         session_created(
             result.session_id,

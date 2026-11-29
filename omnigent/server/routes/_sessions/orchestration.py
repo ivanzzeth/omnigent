@@ -346,6 +346,7 @@ from omnigent.server.routes._sessions.helpers import (
     _routing_decision_item_from_sse,
     _RunnerForwardResult,
     _seed_missing_title_from_user_message,
+    _session_git_metadata_grant,
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
@@ -11666,24 +11667,13 @@ async def _create_session_from_existing_agent(
     #    workspace and its branch is recorded.
     #  - bind (existing_worktree): workspace already IS the worktree;
     #    record its branch only, create nothing.
-    git_permissions_profile = None
-    if body.git and body.git.allow_metadata_write:
-        if body.parent_session_id or body.sub_agent_name:
-            raise OmnigentError(
-                "Git metadata write requires explicit top-level session creation",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
-
-        git_permissions_profile = _codex_resume_permission_params(body.terminal_launch_args).get(
-            "permissions"
-        )
-        if not isinstance(git_permissions_profile, str) or not git_permissions_profile:
-            raise OmnigentError(
-                "Git metadata write requires an explicit permissions profile",
-                code=ErrorCode.INVALID_INPUT,
-            )
-    git_source_workspace = canonical_workspace
+    git_metadata_grant = _session_git_metadata_grant(
+        body.git,
+        canonical_workspace,
+        body.host_id,
+        body.terminal_launch_args,
+        child=bool(body.parent_session_id or body.sub_agent_name),
+    )
     git_branch: str | None = None
     # Set to the created worktree path ONLY when Omnigent creates one.
     # Gates create-rollback: an existing worktree bound via
@@ -11888,21 +11878,13 @@ async def _create_session_from_existing_agent(
                 workspace=canonical_workspace,
                 git_branch=git_branch,
                 git_metadata_grant=(
-                    GitMetadataGrant(
-                        allow_metadata_write=True,
-                        permissions_profile=git_permissions_profile,
-                        source_workspace=git_source_workspace,
-                        worktree_workspace=canonical_workspace,
-                        host_id=body.host_id,
-                        branch=git_branch,
+                    git_metadata_grant.model_copy(
+                        update={
+                            "worktree_workspace": canonical_workspace,
+                            "branch": git_branch,
+                        }
                     )
-                    if body.git
-                    and body.git.allow_metadata_write
-                    and git_source_workspace
-                    and canonical_workspace
-                    and body.host_id
-                    and git_branch
-                    and git_permissions_profile
+                    if git_metadata_grant
                     else None
                 ),
                 terminal_launch_args=validated_launch_args,
@@ -12173,6 +12155,7 @@ def _create_session_from_bundle(
     inference_model: str | None = None,
     created_by: str | None = None,
     agent_store: AgentStore | None = None,
+    git_metadata_grant: GitMetadataGrant | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -12181,6 +12164,8 @@ def _create_session_from_bundle(
     contents (:func:`~omnigent.server.bundles.uploaded_agent_for`), never a row
     matched by name alone. Child uploads receive separate rows.
 
+    :param git_metadata_grant: Creation-owned authority captured by the route before
+        worktree relocation; never read from the uploaded bundle or public state.
     :param conversation_store: Store that owns the atomic
         conversation-plus-agent transaction.
     :param artifact_store: Store for uploaded bundle bytes.
@@ -12268,6 +12253,7 @@ def _create_session_from_bundle(
                 conversation_store,
                 metadata,
                 agent,
+                git_metadata_grant=git_metadata_grant,
                 runner_id=runner_id,
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
@@ -12291,6 +12277,7 @@ def _create_session_from_bundle(
         agent_name=spec.name,
         agent_bundle_location=agent_bundle_location,
         agent_description=spec.description,
+        git_metadata_grant=git_metadata_grant,
         runner_id=runner_id,
         inference_snapshot=inference_snapshot,
         inference_model=inference_model,

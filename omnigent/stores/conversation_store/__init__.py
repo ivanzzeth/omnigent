@@ -1860,6 +1860,7 @@ class ConversationStore(ABC):
         model_override: str | None = None,
         workspace: str | None = None,
         git_branch: str | None = None,
+        git_metadata_grant: GitMetadataGrant | None = None,
         terminal_launch_args: list[str] | None = None,
         parent_conversation_id: str | None = None,
         runner_id: str | None = None,
@@ -1893,6 +1894,8 @@ class ConversationStore(ABC):
         :param workspace: Optional starting cwd to record on the
             session, e.g. ``"/Users/corey/projects/myapp"``.
             ``None`` leaves the column NULL.
+        :param git_metadata_grant: Trusted creation-only grant, written alongside
+            this session's metadata. Public updates do not accept this column.
         :param terminal_launch_args: Optional pass-through CLI args
             for a native terminal wrapper (claude / codex), e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves

@@ -6790,6 +6790,7 @@
         "properties": {
           "allow_metadata_write": {
             "default": false,
+            "description": "Explicit top-level JSON or multipart creation permission for Git metadata; requires an external host, workspace and an explicit native permissions profile. Bundle contents and session state cannot grant this permission; rebind cannot add it.",
             "title": "Allow Metadata Write",
             "type": "boolean"
           },
