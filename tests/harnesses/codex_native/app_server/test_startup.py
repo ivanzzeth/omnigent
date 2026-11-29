@@ -981,3 +981,64 @@ async def test_readiness_failure_records_app_server_state_before_cleanup(
     assert snapshot["stderr_reader_state"] == "running"
     assert snapshot["codex_version"] == "0.158.0"
     assert "--listen" not in repr(snapshot)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["ok", "unselected", "rejected", "overridden", "malformed", "stalled"]
+)
+async def test_explicit_mcp_approval_precedes_start_return_and_failure_tears_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    monkeypatch.setattr(app_server, "_EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS", 0.01)
+    source = tmp_path / "source"
+    source.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source))
+    _set_codex_version(monkeypatch, (0, 166, 0))
+    client = AsyncMock(spec=CodexAppServerClient)
+    trusted = False
+
+    async def trust(_self: CodexNativeAppServer, *, client: object = None) -> None:
+        nonlocal trusted
+        trusted = True
+
+    async def request(method: str, params: dict[str, object]) -> dict[str, object]:
+        assert trusted  # Use the original startup connection after hook registration.
+        assert method == "config/batchWrite"
+        assert params == {
+            "filePath": str(tmp_path / "home" / "config.toml"),
+            "reloadUserConfig": True,
+            "edits": [
+                {
+                    "keyPath": "mcp_servers.omnigent.tools.foo.approval_mode",
+                    "value": "approve",
+                    "mergeStrategy": "replace",
+                }
+            ],
+        }
+        if outcome == "stalled":
+            await asyncio.Event().wait()
+        if outcome == "malformed":
+            return {}
+        if outcome == "rejected":
+            raise RuntimeError("native write rejected")
+        return {"result": {"status": "ok" if outcome == "ok" else "okOverridden"}}
+
+    client.request.side_effect = request
+    monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", AsyncMock(return_value=client))
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", trust)
+    server = _test_app_server(tmp_path, tmp_path / "home", tmp_path / "bridge", tmp_path)
+    server.mcp_approved_tools = () if outcome == "unselected" else ("foo",)
+    try:
+        if outcome in {"ok", "unselected"}:
+            await server.start()
+            assert client.request.await_count == (0 if outcome == "unselected" else 1)
+        else:
+            with pytest.raises(TimeoutError if outcome == "stalled" else RuntimeError):
+                await server.start()
+            assert server.proc is None
+            assert server.stderr_task is None
+        client.close.assert_awaited_once()
+    finally:
+        await server.close()

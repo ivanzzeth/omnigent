@@ -50,6 +50,7 @@ from omnigent.harnesses.codex_native.bridge import (
 )
 from omnigent.harnesses.codex_native.diagnostics import collect_codex_startup_diagnostics
 from omnigent.harnesses.codex_native.launch_args import (
+    _CODEX_VALUE_FLAGS,
     _merge_tables,
     _write_private_config,
     absolute_codex_path,
@@ -2063,6 +2064,8 @@ class CodexNativeAppServer:
         it to the host janitor; standalone callers keep the safe default.
     :param config_profile: Codex user config-file profile materialized into
         the private user layer before app-server and terminal startup.
+    :param mcp_approved_tools: Explicit managed tool approvals from launch arguments,
+        applied after managed MCP injection on every app-server start.
     :param writable_roots: Absolute ``--add-dir`` directories from the launch
         args, added to the private config's workspace-write roots at start
         because a ``--remote`` TUI cannot carry them.
@@ -2096,6 +2099,7 @@ class CodexNativeAppServer:
     router_hooks_registered: bool = False
     reconcile_process_registry: bool = True
     config_profile: str | None = None
+    mcp_approved_tools: tuple[str, ...] = ()
     session_id: str | None = None
     writable_roots: tuple[str, ...] = ()
     stderr_capture_error_type: str | None = field(default=None, init=False)
@@ -2420,6 +2424,30 @@ class CodexNativeAppServer:
                         await self._trust_policy_hooks(client=startup_client)
                     except Exception as exc:  # noqa: BLE001 - degrade, never block startup
                         self._disable_policy_hook(f"Codex policy hook could not be trusted: {exc}")
+                if self.mcp_approved_tools:
+                    approval_write = await asyncio.wait_for(
+                        startup_client.request(
+                            "config/batchWrite",
+                            {
+                                "filePath": str(self.codex_home / "config.toml"),
+                                "reloadUserConfig": True,
+                                "edits": [
+                                    {
+                                        "keyPath": (
+                                            f"mcp_servers.omnigent.tools.{tool}.approval_mode"
+                                        ),
+                                        "value": "approve",
+                                        "mergeStrategy": "replace",
+                                    }
+                                    for tool in self.mcp_approved_tools
+                                ],
+                            },
+                        ),
+                        timeout=_EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS,
+                    )
+                    result = approval_write.get("result")
+                    if not isinstance(result, dict) or result.get("status") != "ok":
+                        raise RuntimeError("Codex did not apply explicit MCP tool approvals")
             finally:
                 try:
                     await startup_client.close()
@@ -3681,6 +3709,7 @@ def build_codex_native_server(
         env=env,
         config_overrides=config_overrides,
         config_profile=codex_config_profile(terminal_launch_args),
+        mcp_approved_tools=_codex_mcp_approved_tools(terminal_launch_args),
         cwd=cwd,
         bridge_dir=bridge_dir,
         session_id=session_id,
@@ -4566,6 +4595,77 @@ def _codex_config_string(raw_value: str) -> str:
     except Exception:  # noqa: BLE001 - Codex accepts some unquoted CLI config values.
         value = raw_value.strip().strip('"').strip("'")
     return value if isinstance(value, str) else ""
+
+
+def _codex_mcp_approved_tools(terminal_launch_args: Sequence[str]) -> tuple[str, ...]:
+    """Read explicit managed tool leaves, rejecting ambiguous ancestor overrides."""
+    selected: dict[str, None] = {}
+    ancestors: list[tuple[str, ...]] = []
+    args = iter(terminal_launch_args)
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-c", "--config"}:
+            override = next(args, "")
+        elif arg.startswith(("--config=", "-c=")):
+            override = arg.split("=", 1)[1]
+        elif arg.startswith("-c") and len(arg) > 2:
+            override = arg[2:]
+        else:
+            if arg in _CODEX_VALUE_FLAGS:
+                next(args, None)
+            continue
+        key, separator, raw_value = override.partition("=")
+        try:
+            # Parse only the key here: Codex also accepts unquoted string values.
+            node = tomlkit.parse(f"{key} = 0").unwrap()
+            path: list[str] = []
+            while isinstance(node, dict) and len(node) == 1:
+                segment, node = next(iter(node.items()))
+                path.append(segment)
+        except tomlkit.exceptions.TOMLKitError:
+            raise ValueError("Invalid Codex config override key") from None
+        if path[:1] != ["mcp_servers"] or (len(path) > 1 and path[1] != "omnigent"):
+            continue
+        if key.strip() != ".".join(path):
+            raise ValueError("Managed MCP config requires unquoted bare key segments")
+        if not separator:
+            raise ValueError("Missing managed MCP config value")
+        if len(path) == 5 and path[2] == "tools" and path[4] == "approval_mode":
+            if path[3] == "_default" or not re.fullmatch(r"[A-Za-z0-9_-]+", path[3]):
+                raise ValueError("Managed MCP approval requires an exact simple tool name")
+            try:
+                value_document = tomlkit.parse(f"value = {raw_value}")
+                if set(value_document) != {"value"}:
+                    raise ValueError("Managed MCP approval must be a single value")
+            except tomlkit.exceptions.TOMLKitError:
+                if raw_value.strip() != "approve":
+                    raise ValueError("Invalid managed MCP approval value") from None
+            if _codex_config_string(raw_value) != "approve":
+                raise ValueError("Explicit managed MCP tool approval must be approve")
+            selected[path[3]] = None
+        elif "approval_mode" in path[2:]:
+            raise ValueError("Managed MCP approval must be an explicit single-tool leaf")
+        elif len(path) <= 2 or (path[2] == "tools" and len(path) <= 4):
+            ancestors.append(tuple(path))
+            try:
+                value = tomlkit.parse(f"value = {raw_value}").unwrap()["value"]
+            except tomlkit.exceptions.TOMLKitError:
+                continue  # Other native config validation remains Codex's responsibility.
+            if len(path) == 1 and isinstance(value, dict):
+                value = value.get("omnigent", {})
+            pending = [value]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, dict):
+                    if "approval_mode" in item:
+                        raise ValueError(
+                            "Managed MCP approval must be an explicit single-tool leaf"
+                        )
+                    pending.extend(item.values())
+    if any(len(path) < 4 or path[3] in selected for path in ancestors) and selected:
+        raise ValueError("Managed MCP approval conflicts with an ancestor config override")
+    return tuple(selected)
 
 
 def _codex_resume_permission_params(terminal_launch_args: Sequence[str] | None) -> CodexParams:
