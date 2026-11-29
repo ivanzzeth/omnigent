@@ -8508,10 +8508,20 @@ def test_git_metadata_grant_is_creation_owned(conversation_store):
 
 
 def test_git_metadata_authorization_requires_supported_explicit_create():
+    from omnigent.server.routes.hosts import LaunchRunnerRequest
     from omnigent.server.schemas import SessionCreateMetadata, SessionGitOptions
 
     assert SessionGitOptions(branch_name="topic").allow_metadata_write is False
     with pytest.raises(ValueError, match="existing-agent JSON"):
         SessionCreateMetadata.model_validate(
             {"git": {"branch_name": "topic", "allow_metadata_write": True}}
+        )
+
+    with pytest.raises(ValueError, match="existing-agent JSON"):
+        LaunchRunnerRequest.model_validate(
+            {
+                "session_id": "fixture",
+                "workspace": "/repo",
+                "git": {"branch_name": "topic", "allow_metadata_write": True},
+            }
         )
