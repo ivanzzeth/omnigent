@@ -1468,7 +1468,12 @@ class SessionGitOptions(BaseModel):
     base_branch: str | None = None
     existing_worktree: bool = False
     existing_branch: bool = False
-    allow_metadata_write: bool = False
+    allow_metadata_write: bool = Field(
+        default=False,
+        description="Explicit top-level JSON or multipart creation permission for Git metadata; "
+        "requires an external host, workspace and an explicit native permissions profile. "
+        "Bundle contents and session state cannot grant this permission; rebind cannot add it.",
+    )
 
     @model_validator(mode="after")
     def _check_existing_worktree(self) -> SessionGitOptions:
@@ -1921,16 +1926,6 @@ class SessionCreateMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     initial_input: SessionStartupInput | None = None
-
-    @field_validator("git")
-    @classmethod
-    def reject_bundle_git_metadata_grant(
-        cls, value: SessionGitOptions | None
-    ) -> SessionGitOptions | None:
-        """Metadata authorization currently requires the existing-agent JSON route."""
-        if value is not None and value.allow_metadata_write:
-            raise ValueError("Git metadata write requires existing-agent JSON session creation")
-        return value
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:

@@ -777,3 +777,113 @@ async def test_registry_create_persists_overrides_and_worktree_atomically(
     assert initial["labels"] == stored.labels
     assert stored.labels["omnigent.mcp_service.tracker"] == "1"
     assert stored.labels[WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(workspace)
+
+
+@pytest.mark.parametrize("allow_metadata_write", [None, False, True])
+@pytest.mark.parametrize("bind", [False, True])
+async def test_bundle_git_metadata_grant_new_and_cached(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    allow_metadata_write: bool | None,
+    bind: bool,
+) -> None:
+    """Only this request grants; cached bundle identity cannot reuse another grant."""
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    register_worktree_host()
+    bundle = bundle_files(
+        {
+            "config.yaml": json.dumps(
+                {
+                    "spec_version": 1,
+                    "name": "grant-bundle",
+                    "executor": {"type": "omnigent", "config": {"harness": "codex-native"}},
+                    "prompt": "No input is submitted",
+                }
+            ).encode()
+        }
+    )
+    agents = []
+    for index in range(2):
+        branch, profile = f"feature/grant-{index}", f"git-{index}"
+        git: dict[str, Any] = {"branch_name": branch, "existing_worktree": bind}
+        if allow_metadata_write is not None:
+            git["allow_metadata_write"] = allow_metadata_write
+        metadata = {
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "terminal_launch_args": ["-c", f'default_permissions="{profile}"'],
+            "git": git,
+        }
+        response = await client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
+        assert response.status_code == 201, response.text
+        session_id = response.json()["session_id"]
+        agents.append(response.json()["agent_id"])
+        detail = await client.get(f"/v1/sessions/{session_id}")
+        expected = (
+            {
+                "allow_metadata_write": True,
+                "permissions_profile": profile,
+                "source_workspace": _SOURCE_REPO,
+                "worktree_workspace": _SOURCE_REPO
+                if bind
+                else f"{_SOURCE_REPO}-worktrees/feature-grant-{index}",
+                "host_id": _HOST_ID,
+                "branch": branch,
+            }
+            if allow_metadata_write
+            else None
+        )
+        assert detail.json()["git_metadata_grant"] == expected
+        stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert stored is not None
+        assert (
+            stored.git_metadata_grant.model_dump() if stored.git_metadata_grant else None
+        ) == expected
+        snapshot = build_runner_session_init_payload(stored, server_version="test")[
+            "session_init"
+        ]["snapshot"]
+        assert snapshot["git_metadata_grant"] == expected
+    assert agents[0] == agents[1]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"terminal_launch_args": None},
+        {"host_id": None},
+        {"host_id": "f" * 32},
+        {"workspace": "https://example.invalid/repo"},
+        {"parent_session_id": "fixture-parent"},
+        {"git_metadata_grant": {"allow_metadata_write": True}},
+        {"session_state": {"git_metadata_grant": {"allow_metadata_write": True}}},
+    ],
+)
+async def test_bundle_git_grant_rejects_before_worktree(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    override: dict[str, Any],
+) -> None:
+    """Untrusted/incomplete authority cannot create a worktree or agent row."""
+    cap = register_worktree_host()
+    metadata = {
+        "host_id": _HOST_ID,
+        "workspace": _SOURCE_REPO,
+        "terminal_launch_args": ["-c", 'default_permissions="git"'],
+        "git": {"branch_name": "grant", "allow_metadata_write": True},
+        **override,
+    }
+    response = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps(metadata)},
+        files={"bundle": ("agent.tar.gz", _worktree_bundle(), "application/gzip")},
+    )
+    assert response.status_code in (400, 404), response.text
+    assert not cap.create and not cap.launches
+    assert (await client.get("/v1/agents")).json()["data"] == []

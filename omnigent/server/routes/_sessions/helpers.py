@@ -60,6 +60,7 @@ from omnigent.entities import (
 )
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
+    GitMetadataGrant,
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
@@ -10713,6 +10714,45 @@ def _require_cost_control_label_authority(
     )
 
 
+def _session_git_metadata_grant(
+    git: SessionGitOptions | None,
+    workspace: str | None,
+    host_id: str | None,
+    terminal_launch_args: list[str] | None,
+    *,
+    child: bool = False,
+) -> GitMetadataGrant | None:
+    """Capture explicit creation authority before Host worktree relocation.
+
+    Only trusted create routes supply these validated identity/path arguments;
+    bundle contents and public session state never supply a persisted grant.
+    Native consumption still verifies the current Host/Git/profile facts.
+    """
+    if git is None or not git.allow_metadata_write:
+        return None
+    if child or not workspace or not host_id:
+        raise OmnigentError(
+            "Git metadata write requires explicit top-level session creation with host/workspace",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    from omnigent.harnesses.codex_native.app_server import _codex_resume_permission_params
+
+    profile = _codex_resume_permission_params(terminal_launch_args).get("permissions")
+    if not isinstance(profile, str) or not profile:
+        raise OmnigentError(
+            "Git metadata write requires an explicit permissions profile",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return GitMetadataGrant(
+        allow_metadata_write=True,
+        permissions_profile=profile,
+        source_workspace=workspace,
+        worktree_workspace=workspace,
+        host_id=host_id,
+        branch=git.branch_name,
+    )
+
+
 @contextlib.asynccontextmanager
 async def _bundled_session_worktree(
     request: Request, metadata: SessionCreateMetadata
@@ -10770,6 +10810,7 @@ def _persist_stored_session_bundle(
     agent_name: str,
     agent_bundle_location: str,
     agent_description: str | None,
+    git_metadata_grant: GitMetadataGrant | None = None,
     runner_id: str | None = None,
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
@@ -10778,6 +10819,8 @@ def _persist_stored_session_bundle(
     """
     Persist database rows for a bundle already written to artifacts.
 
+    :param git_metadata_grant: Creation-owned authority captured by the route before
+        worktree relocation; never read from the uploaded bundle or public state.
     :param conversation_store: Store that owns the atomic
         conversation-plus-agent transaction.
     :param artifact_store: Store for deleting the bundle on failure.
@@ -10815,6 +10858,7 @@ def _persist_stored_session_bundle(
             reasoning_effort=metadata.reasoning_effort,
             workspace=metadata.workspace,
             git_branch=metadata.git.branch_name if metadata.git else None,
+            git_metadata_grant=git_metadata_grant,
             terminal_launch_args=metadata.terminal_launch_args,
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
@@ -10870,6 +10914,7 @@ def _persist_session_for_uploaded_agent(
     metadata: SessionCreateMetadata,
     agent: Agent,
     *,
+    git_metadata_grant: GitMetadataGrant | None = None,
     runner_id: str | None = None,
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
@@ -10879,6 +10924,8 @@ def _persist_session_for_uploaded_agent(
 
     Other sessions may use the row and its bundle, so a failure here leaves both.
 
+    :param git_metadata_grant: Creation-owned authority captured by the route before
+        worktree relocation; never read from the uploaded bundle or public state.
     :param conversation_store: Store for the new conversation.
     :param metadata: Validated top-level session metadata.
     :param agent: The upload's agent (:func:`omnigent.server.bundles.uploaded_agent_for`).
@@ -10896,6 +10943,7 @@ def _persist_session_for_uploaded_agent(
             host_id=metadata.host_id,
             workspace=metadata.workspace,
             git_branch=metadata.git.branch_name if metadata.git else None,
+            git_metadata_grant=git_metadata_grant,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
             inference_snapshot=inference_snapshot,
