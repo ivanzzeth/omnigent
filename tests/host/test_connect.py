@@ -3402,6 +3402,9 @@ async def test_hello_advertises_installed_version() -> None:
     hello = decode_host_frame(tunnel.sent[0])
     assert isinstance(hello, HostHelloFrame)
     assert hello.version == VERSION
+    from omnigent.host.frames import CAP_NATIVE_TASK_PERMISSIONS
+
+    assert CAP_NATIVE_TASK_PERMISSIONS in hello.capabilities
     # Guard against the old hard-coded literal creeping back.
     assert hello.version != "0.1.0"
 

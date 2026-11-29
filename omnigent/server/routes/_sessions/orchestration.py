@@ -11639,6 +11639,17 @@ async def _create_session_from_existing_agent(
             _create_resolved_harness, agent, harness_override, agent_cache
         )
     )
+    from omnigent.server.native_permissions_compatibility import require_native_permissions_runtime
+
+    require_native_permissions_runtime(
+        selected_harness,
+        None if body.sub_agent_name else body.terminal_launch_args,
+        bool(body.git and body.git.allow_metadata_write),
+        host_id=body.host_id,
+        runner_id=inherited_runner_id,
+        host_registry=getattr(request.app.state, "host_registry", None),
+        tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+    )
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,

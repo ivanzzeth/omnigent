@@ -908,6 +908,18 @@ def create_hosts_router(
             permission_store=permission_store,
         )
         conn = target.conn
+        from omnigent.server.native_permissions_compatibility import (
+            require_session_native_permissions_support,
+        )
+
+        await asyncio.to_thread(
+            require_session_native_permissions_support,
+            target.conv,
+            conn.hello.capabilities,
+            component="host",
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
         if agent_store is not None and agent_cache is not None:
             from omnigent.server.mcp_compatibility import require_session_registry_mcp_support
 

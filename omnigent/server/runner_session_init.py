@@ -199,6 +199,23 @@ class RunnerSessionInitializer:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
         connection = self._registry.get(runner_id)
+        if conversation.terminal_launch_args or conversation.git_metadata_grant:
+            from omnigent.server.native_permissions_compatibility import (
+                require_session_native_permissions_support,
+            )
+
+            async with store_slots or nullcontext():
+                await asyncio.to_thread(
+                    require_session_native_permissions_support,
+                    conversation,
+                    connection.hello.capabilities
+                    if connection is not None and hasattr(connection, "hello")
+                    else (),
+                    component="runner",
+                    agent_store=self._agent_store,
+                    agent_cache=self._agent_cache,
+                )
+            self.require_generation(runner_id, runner_client, generation)
         if (
             connection is not None
             and self._agent_store is not None
