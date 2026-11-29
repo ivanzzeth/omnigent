@@ -474,7 +474,7 @@ async def test_resume_effort_update_times_out_and_closes_client(
         client.request.side_effect = stalled
         client.close.side_effect = stalled
     monkeypatch.setattr(app_server, "client_for_transport", lambda *args, **kwargs: client)
-    monkeypatch.setattr(app_server, "_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(app_server, "_THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(app_server, "_EFFORT_CONNECT_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(app_server, "_EFFORT_CLOSE_TIMEOUT_SECONDS", 0.01)
 

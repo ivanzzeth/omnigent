@@ -1670,7 +1670,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
                 200,
                 json={
                     "workspace": str(worktree),
-                    "terminal_launch_args": None,
+                    "terminal_launch_args": ["-c", 'default_permissions="restricted"'],
                     "model_override": None,
                     "external_session_id": None,
                 },
@@ -1843,6 +1843,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
     assert len(discovery_observations) == 1
     discover_kwargs, observed_state, observed_timeout = discovery_observations[0]
     assert discover_kwargs["bridge_dir"] == bridge_dir
+    assert discover_kwargs["terminal_launch_args"] == ["-c", 'default_permissions="restricted"']
     assert observed_state is None, (
         "fresh Codex launch must clear stale bridge state before the "
         "discovery forwarder publishes the new thread"
@@ -4634,9 +4635,11 @@ async def test_codex_app_server_teardown_forgets_the_launch_bridge_dir(tmp_path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("permissions_fail", [False, True])
 async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cwd(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    permissions_fail: bool,
 ) -> None:
     """
     The fresh-session bridge state must carry the session workspace as ``cwd``.
@@ -4673,13 +4676,24 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
     async def _fake_supervise(**_kwargs: object) -> None:
         return None
 
+    requests: list[tuple[str, dict[str, object]]] = []
+    closed: list[str] = []
+
     class _Client:
+        async def request(self, method: str, params: dict[str, object]) -> dict[str, object]:
+            assert codex_native_bridge.read_bridge_state(tmp_path) is None
+            assert not patch_requests
+            requests.append((method, params))
+            if permissions_fail:
+                raise ValueError("unknown permission profile")
+            return {"result": {}}
+
         async def close(self) -> None:
-            return None
+            closed.append("client")
 
     class _AppServer:
         async def close(self) -> None:
-            return None
+            closed.append("app_server")
 
     monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _fake_wait)
     monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _fake_supervise)
@@ -4699,11 +4713,27 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
             workspace=str(workspace),
             event_client=_Client(),  # type: ignore[arg-type]
             routing_summary="provider 'test' (model=gpt-test)",
+            terminal_launch_args=(
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                'default_permissions="restricted"',
+            ),
             thread_start_timeout_seconds=120.0,
         )
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
 
+    assert requests == [
+        ("thread/settings/update", {"threadId": thread_id, "permissions": "restricted"})
+    ]
+    assert closed == ["client", "app_server"]
+    if permissions_fail:
+        assert not patch_requests
+        assert codex_native_bridge.read_bridge_state(tmp_path) is None
+        failure = codex_native_bridge.read_bridge_startup_error(tmp_path)
+        assert failure is not None and "unknown permission profile" in failure
+        return
     assert len(patch_requests) == 1
     patch_request = patch_requests[0]
     assert patch_request.method == "PATCH"

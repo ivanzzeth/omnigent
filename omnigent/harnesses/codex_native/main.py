@@ -47,6 +47,7 @@ from omnigent.harnesses.claude_native.main import (
 from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerClient,
     CodexNativeAppServer,
+    apply_codex_fresh_thread_permissions,
     build_codex_native_server,
     build_codex_remote_args,
     client_for_transport,
@@ -68,6 +69,7 @@ from omnigent.harnesses.codex_native.bridge import (
     prepare_bridge_dir,
     read_bridge_state,
     socket_path_for_bridge_dir,
+    write_bridge_startup_error,
     write_bridge_state,
 )
 from omnigent.harnesses.codex_native.forwarder import (
@@ -756,6 +758,7 @@ def _run_with_local_server(
                 headers={},
                 prepared=prepared,
                 prompt=prompt,
+                codex_args=codex_args,
             )
             if resolved_session_id is None:
                 # A native ``/new`` rotates ownership to a fresh session, so
@@ -1332,6 +1335,7 @@ async def _attach_with_forwarder(
     headers: dict[str, str],
     prepared: PreparedCodexTerminal,
     prompt: str | None,
+    codex_args: tuple[str, ...] = (),
     recover: Callable[[], Awaitable[None]] | None = None,
     auth: httpx.Auth | None = None,
 ) -> None:
@@ -1342,6 +1346,7 @@ async def _attach_with_forwarder(
     :param headers: HTTP auth headers.
     :param prepared: Prepared terminal details.
     :param prompt: Optional first prompt to send.
+    :param codex_args: Original launch selection, applied only to a fresh thread.
     :param recover: Optional reconnect recovery callback.
     :param auth: Optional long-lived HTTP auth for remote sessions.
     :returns: None.
@@ -1364,6 +1369,7 @@ async def _attach_with_forwarder(
                     base_url=base_url,
                     headers=headers,
                     prepared=prepared,
+                    codex_args=codex_args,
                 )
                 if prepared.app_server is not None:
                     forwarder = _start_codex_forwarder(
@@ -1469,6 +1475,7 @@ async def _initialize_fresh_terminal_thread(
     base_url: str,
     headers: dict[str, str],
     prepared: PreparedCodexTerminal,
+    codex_args: tuple[str, ...] = (),
 ) -> str:
     """
     Wait for an attached fresh Codex TUI to create its app-server thread.
@@ -1489,6 +1496,14 @@ async def _initialize_fresh_terminal_thread(
         raise click.ClickException("Codex event listener was not initialized.")
     app_server_url = _require_codex_app_server_url(prepared)
     thread_id = await _wait_for_thread_started(prepared.event_client)
+    try:
+        await apply_codex_fresh_thread_permissions(prepared.event_client, thread_id, codex_args)
+    except Exception as exc:
+        write_bridge_startup_error(
+            prepared.bridge_dir,
+            f"Could not initialize Codex permissions: {type(exc).__name__}: {exc}",
+        )
+        raise
     from omnigent.cli_auth import open_server_client
 
     async with open_server_client(

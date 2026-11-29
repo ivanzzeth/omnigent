@@ -129,7 +129,7 @@ _CONNECT_RETRY_DELAY_SECONDS = 0.05
 _EFFORT_CATALOG_TIMEOUT_SECONDS = 2.0
 _EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
-_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
+_THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CLOSE_TIMEOUT_SECONDS = 2.0
 # Model discovery is a best-effort side process whose callers fall back to a
 # cached or bundled catalog, so it keeps a short readiness budget.
@@ -4760,6 +4760,23 @@ async def preload_codex_thread_for_resume(
     return None
 
 
+async def apply_codex_fresh_thread_permissions(
+    client: CodexAppServerClient,
+    thread_id: str,
+    terminal_launch_args: Sequence[str] | None,
+) -> None:
+    """Apply the launch-selected profile once, before a fresh bridge becomes ready."""
+    permissions = _codex_resume_permission_params(terminal_launch_args).get("permissions")
+    if permissions is None:
+        return
+    await asyncio.wait_for(
+        client.request(
+            "thread/settings/update", {"threadId": thread_id, "permissions": permissions}
+        ),
+        timeout=_THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS,
+    )
+
+
 async def apply_codex_thread_effort(
     transport: str,
     thread_id: str,
@@ -4803,7 +4820,7 @@ async def apply_codex_thread_effort(
                 "thread/settings/update",
                 {"threadId": thread_id, "effort": applied_effort},
             ),
-            timeout=_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS,
+            timeout=_THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS,
         )
         # The mirror takes a cross-process file lock, so keep it off the event loop.
         if bridge_dir is not None and await asyncio.to_thread(
