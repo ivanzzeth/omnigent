@@ -393,3 +393,127 @@ async def test_native_ensure_rechecks_reconnected_runner(
         runner.post.assert_awaited_once()
     finally:
         app.state.tunnel_registry.deregister(conv.runner_id, session=connection)
+
+
+@pytest.mark.parametrize(
+    "capable,selection",
+    [(False, "profile"), (False, "tool"), (False, "grant"), (False, "none"), (True, "profile")],
+)
+@pytest.mark.parametrize("upload", [False, True])
+async def test_native_permissions_create_before_worktree_or_persistence(
+    client, app, register_worktree_host, monkeypatch, capable, selection, upload
+):
+    from omnigent.host.frames import CAP_NATIVE_TASK_PERMISSIONS
+
+    capture = register_worktree_host(capabilities=[CAP_NATIVE_TASK_PERMISSIONS] if capable else [])
+    source = await create_test_session(
+        client, executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+    )
+    store = get_conversation_store()
+    create = Mock(wraps=store.create_session_with_agent)
+    monkeypatch.setattr(store, "create_session_with_agent", create)
+    args = {
+        "profile": ['--config=default_permissions="task"'],
+        "tool": [
+            '--config=mcp_servers.omnigent.tools.sys_session_get_info.approval_mode="approve"'
+        ],
+        "grant": ['--config=default_permissions="task"'],
+        "none": [],
+    }[selection]
+    metadata = {
+        "host_id": _HOST_ID,
+        "workspace": _SOURCE_REPO,
+        "terminal_launch_args": args,
+        "git": {"branch_name": "native-check", "allow_metadata_write": selection == "grant"},
+    }
+    if upload:
+        bundle = build_agent_bundle(
+            "native-upload", executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+        )
+        response = await client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
+    else:
+        response = await client.post(
+            "/v1/sessions", json={"agent_id": source["agent_id"], **metadata}
+        )
+    if upload and selection == "grant":
+        assert response.status_code == 400, response.text
+        assert "requires existing-agent JSON session creation" in response.text
+        create.assert_not_called()
+        assert not capture.create and not capture.launches
+    elif selection != "none" and not capable:
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == ErrorCode.RUNNER_CAPABILITY_MISMATCH
+        create.assert_not_called()
+        assert not capture.create and not capture.launches
+    else:
+        assert response.status_code == 201, response.text
+        assert len(capture.create) == len(capture.launches) == 1
+
+
+async def test_native_permissions_bind_and_internal_relaunch_refuse_old_runtime(
+    client, app, register_worktree_host, monkeypatch
+):
+    capture = register_worktree_host(capabilities=[])
+    session = await create_test_session(
+        client, executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+    )
+    store = get_conversation_store()
+    sid = session["id"]
+    store.update_conversation(sid, terminal_launch_args=['--config=default_permissions="task"'])
+    store.set_host_id(sid, _HOST_ID, _SOURCE_REPO)
+    store.replace_runner_id(sid, "previous-runner")
+    response = await client.post(
+        f"/v1/hosts/{_HOST_ID}/runners", json={"session_id": sid, "workspace": _SOURCE_REPO}
+    )
+    assert response.status_code == 503, response.text
+    from omnigent.server.routes._sessions.helpers import _launch_runner_on_host_impl
+
+    with pytest.raises(OmnigentError, match="native_task_permissions_v1"):
+        await _launch_runner_on_host_impl(
+            store.get_conversation(sid),
+            store,
+            app.state.host_registry,
+            app.state.host_registry.get(_HOST_ID),
+        )
+    connection = app.state.tunnel_registry.register(
+        "old-runner",
+        Mock(),
+        HelloFrame(runner_version="same-version", frame_protocol_version=1),
+        owner=RESERVED_USER_LOCAL,
+    )
+    response = await client.patch(f"/v1/sessions/{sid}", json={"runner_id": "old-runner"})
+    assert response.status_code == 503, response.text
+    store.update_conversation(sid, terminal_launch_args=[])
+    response = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={
+            "runner_id": "old-runner",
+            "terminal_launch_args": ['--config=default_permissions="task"'],
+        },
+    )
+    assert response.status_code == 503, response.text
+    assert store.get_conversation(sid).terminal_launch_args == []
+    assert store.get_conversation(sid).runner_id == "previous-runner"
+    assert not capture.launches
+    store.update_conversation(sid, terminal_launch_args=['--config=default_permissions="task"'])
+    runner = AsyncMock()
+    runner.post.return_value = httpx.Response(200, json={})
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=runner)
+    )
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+    response = await client.patch(
+        f"/v1/sessions/{sid}", json={"runner_id": "old-runner", "terminal_launch_args": []}
+    )
+    assert response.status_code == 200, response.text
+    assert (
+        runner.post.call_args.kwargs["json"]["session_init"]["snapshot"]["terminal_launch_args"]
+        == []
+    )
+    assert store.get_conversation(sid).terminal_launch_args == []
+    assert store.get_conversation(sid).runner_id == "old-runner"
+    app.state.tunnel_registry.deregister("old-runner", session=connection)

@@ -1360,10 +1360,22 @@ def register_core_routes(
             conversation_store,
         )
         from omnigent.models.model_catalog import spec_harness
+        from omnigent.server.native_permissions_compatibility import (
+            require_native_permissions_runtime,
+        )
         from omnigent.server.routes._session_harness_readiness import (
             validate_create_harness_readiness,
         )
 
+        require_native_permissions_runtime(
+            spec_harness(spec),
+            None if parsed_metadata.parent_session_id else parsed_metadata.terminal_launch_args,
+            bool(parsed_metadata.git and parsed_metadata.git.allow_metadata_write),
+            host_id=parsed_metadata.host_id,
+            runner_id=inherited_runner_id,
+            host_registry=getattr(request.app.state, "host_registry", None),
+            tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+        )
         await validate_create_harness_readiness(
             harness=spec_harness(spec),
             host_id=parsed_metadata.host_id,
@@ -2997,6 +3009,18 @@ def register_core_routes(
                 )
                 if runner_router is not None:
                     await asyncio.to_thread(
+                        runner_router.require_native_permissions_support,
+                        dataclasses.replace(
+                            conv,
+                            runner_id=runner_id,
+                            terminal_launch_args=(
+                                terminal_launch_args
+                                if terminal_launch_args is not None
+                                else conv.terminal_launch_args
+                            ),
+                        ),
+                    )
+                    await asyncio.to_thread(
                         runner_router.require_mcp_registry_support,
                         dataclasses.replace(conv, runner_id=runner_id),
                     )
@@ -3028,6 +3052,8 @@ def register_core_routes(
                 conv = conversation_store.get_conversation(
                     session_id,
                 )
+                if conv is not None and terminal_launch_args is not None:
+                    conv = dataclasses.replace(conv, terminal_launch_args=terminal_launch_args)
                 parent_initialized = False
                 if _runner_client is not None and conv is not None and conv.agent_id is not None:
                     # The versioned snapshot keeps harness_override on rebind.

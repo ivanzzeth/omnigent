@@ -311,6 +311,21 @@ class RunnerRouter:
         """
         return self._registry.get(runner_id) is not None
 
+    def require_native_permissions_support(self, conversation: Conversation) -> None:
+        """Check the current runner before binding permission-bearing sessions."""
+        from omnigent.server.native_permissions_compatibility import (
+            require_session_native_permissions_support,
+        )
+
+        connection = self._registry.get(conversation.runner_id) if conversation.runner_id else None
+        require_session_native_permissions_support(
+            conversation,
+            connection.hello.capabilities if connection is not None else (),
+            component="runner",
+            agent_store=self._agent_store,
+            agent_cache=self._agent_cache,
+        )
+
     def require_mcp_registry_support(self, conversation: Conversation) -> None:
         """Validate the connected runner before sending it a registry-backed agent."""
         from omnigent.host.frames import CAP_MCP_REGISTRY

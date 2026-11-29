@@ -830,3 +830,73 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+@pytest.mark.parametrize(
+    "harness,args,grant,required",
+    [
+        ("codex-native", ['--config=default_permissions="task"'], False, True),
+        (
+            "codex-native",
+            ["-c", "mcp_servers.omnigent.tools.sys_session_get_info.approval_mode=approve"],
+            False,
+            True,
+        ),
+        ("codex-native", None, True, True),
+        ("codex-native", ["--sandbox", "workspace-write"], False, False),
+        ("codex-native", [], False, False),
+        ("claude-native", ['--config=default_permissions="task"'], False, False),
+        (None, ['--config=default_permissions="task"'], False, True),
+    ],
+)
+def test_native_permission_capability_only_explicit_selections(harness, args, grant, required):
+    from omnigent.host.frames import CAP_NATIVE_TASK_PERMISSIONS
+    from omnigent.server.native_permissions_compatibility import require_native_permissions_support
+
+    if required:
+        with pytest.raises(OmnigentError) as error:
+            require_native_permissions_support(harness, args, grant, [], component="runner")
+        assert error.value.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
+    else:
+        require_native_permissions_support(harness, args, grant, [], component="runner")
+    if harness is not None:
+        require_native_permissions_support(
+            harness, args, grant, [CAP_NATIVE_TASK_PERMISSIONS], component="runner"
+        )
+
+
+@pytest.mark.asyncio
+async def test_native_permissions_recheck_cached_and_replacement_runner():
+    from omnigent.host.frames import CAP_NATIVE_TASK_PERMISSIONS
+
+    registry, client = _Registry(), _Client()
+    client.release.set()
+    initializer = RunnerSessionInitializer(registry, server_version="test")
+    conversation = _conversation()
+    conversation.harness_override = "codex-native"
+    conversation.terminal_launch_args = ['--config=default_permissions="task"']
+    registry.connection = None
+    with pytest.raises(OmnigentError, match="native_task_permissions_v1"):
+        await initializer.initialize(conversation, client, timeout=1)
+    assert not client.calls
+    registry.connection = SimpleNamespace(
+        generation=1,
+        hello=HelloFrame(
+            runner_version="same",
+            frame_protocol_version=1,
+            capabilities=[CAP_NATIVE_TASK_PERMISSIONS],
+        ),
+    )
+    await initializer.initialize(conversation, client, timeout=1)
+    await initializer.initialize(conversation, client, timeout=1)
+    assert len(client.calls) == 1
+    registry.connection.hello.capabilities.clear()
+    with pytest.raises(OmnigentError, match="native_task_permissions_v1"):
+        await initializer.initialize(conversation, client, timeout=1)
+    registry.connection.generation = 2
+    with pytest.raises(OmnigentError, match="native_task_permissions_v1"):
+        await initializer.initialize(conversation, client, timeout=1)
+    assert len(client.calls) == 1
+    registry.connection.hello.capabilities.append(CAP_NATIVE_TASK_PERMISSIONS)
+    await initializer.initialize(conversation, client, timeout=1)
+    assert len(client.calls) == 2

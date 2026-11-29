@@ -2066,6 +2066,19 @@ def create_app(
         from omnigent.server.mcp_compatibility import require_session_registry_mcp_support
 
         connection = host_registry.get(host_id)
+        from omnigent.server.native_permissions_compatibility import (
+            require_session_native_permissions_support,
+        )
+
+        conv = conversation_store.get_conversation(session_id)
+        if conv is not None:
+            require_session_native_permissions_support(
+                conv,
+                connection.hello.capabilities if connection is not None else (),
+                component="host",
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
         if connection is not None and CAP_MCP_REGISTRY not in connection.hello.capabilities:
             conv = conversation_store.get_conversation(session_id)
             if conv is not None:
