@@ -1075,3 +1075,95 @@ async def test_codex_native_launch_config_reads_reasoning_effort(
         config = await _codex_native_launch_config(session_id="conv_abc", server_client=client)
 
     assert config.reasoning_effort == expected
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        ([], ()),
+        (["-c", 'mcp_servers.other.tools.foo.approval_mode="approve"'], ()),
+        (["-c", 'mcp_servers.omnigent.command="python"'], ()),
+        (["-c", "mcp_servers.omnigent.tools={}"], ()),
+        (["--model", '-cmcp_servers.omnigent.tools.foo.approval_mode="approve"'], ()),
+        (["--", "-c", 'mcp_servers.omnigent.tools.foo.approval_mode="approve"'], ()),
+        (["-c", 'mcp_servers.omnigent.tools.foo.approval_mode="approve"'], ("foo",)),
+        (["--config=mcp_servers.omnigent.tools.foo.approval_mode='approve'"], ("foo",)),
+        (["-cmcp_servers.omnigent.tools.foo.approval_mode=approve"], ("foo",)),
+        (
+            [
+                "-c",
+                'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+                "-c=mcp_servers.omnigent.tools.foo.approval_mode=approve",
+            ],
+            ("foo",),
+        ),
+    ],
+)
+def test_factory_selects_only_explicit_managed_mcp_tool_leaves(
+    tmp_path: Path, args: list[str], expected: tuple[str, ...]
+) -> None:
+    server = build_codex_native_server(
+        socket_path=tmp_path / "socket",
+        codex_home=tmp_path / "home",
+        cwd=tmp_path,
+        model=None,
+        profile=None,
+        bridge_dir=tmp_path / "bridge",
+        codex_path=sys.executable,
+        terminal_launch_args=args,
+    )
+    assert server.mcp_approved_tools == expected
+    assert not any("mcp_servers" in item for item in server.config_overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ['mcp_servers.omnigent.tools._default.approval_mode="approve"'],
+        ['"mcp_servers"."omnigent".tools."foo-bar".approval_mode="approve"'],
+        ['mcp_servers.omnigent.tools."*".approval_mode="approve"'],
+        ['mcp_servers.omnigent.tools."foo.bar".approval_mode="approve"'],
+        ['mcp_servers.omnigent.approval_mode="approve"'],
+        ['mcp_servers.omnigent.tools={foo={approval_mode="approve"}}'],
+        ['mcp_servers={omnigent={tools={foo={approval_mode="approve"}}}}'],
+        ["mcp_servers.omnigent.tools.foo.approval_mode=true"],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="approve'],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="approve"\nignored="deny"'],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+            'mcp_servers.omnigent.tools.foo.approval_mode="deny',
+        ],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="ask"'],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+            'mcp_servers.omnigent.tools.foo.approval_mode="deny"',
+        ],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="deny"',
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+        ],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+            "mcp_servers.omnigent.tools.foo={}",
+        ],
+        [
+            "mcp_servers.omnigent.tools={}",
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+        ],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="approve"', "mcp_servers={}"],
+    ],
+)
+def test_factory_rejects_broad_or_conflicting_mcp_approval(
+    tmp_path: Path, overrides: list[str]
+) -> None:
+    with pytest.raises(ValueError, match=r"[Mm]anaged MCP"):
+        build_codex_native_server(
+            socket_path=tmp_path / "socket",
+            codex_home=tmp_path / "home",
+            cwd=tmp_path,
+            model=None,
+            profile=None,
+            bridge_dir=tmp_path / "bridge",
+            codex_path=sys.executable,
+            terminal_launch_args=[arg for override in overrides for arg in ("-c", override)],
+        )
