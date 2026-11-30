@@ -837,6 +837,92 @@ def _cleanup_host(host: HostProcess) -> None:
         task.cancel()
 
 
+@pytest.mark.parametrize("via_zygote", [False, True])
+@pytest.mark.parametrize("forged_passthrough", [False, True])
+async def test_managed_host_identity_reaches_runner_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    via_zygote: bool,
+    forged_passthrough: bool,
+) -> None:
+    """Both spawn paths propagate connected identity after caller env filtering."""
+    from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
+
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    config = config_home / "config.yaml"
+    config.write_text("providers: {}\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    monkeypatch.delenv(HOST_ID_ENV_VAR, raising=False)
+    monkeypatch.delenv(HOST_NAME_ENV_VAR, raising=False)
+    if forged_passthrough:
+        monkeypatch.setenv(HOST_ID_ENV_VAR, "ffffffffffffffffffffffffffffffff")
+        monkeypatch.setenv(HOST_NAME_ENV_VAR, "caller-identity")
+        monkeypatch.setenv(
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH", f"{HOST_ID_ENV_VAR},{HOST_NAME_ENV_VAR}"
+        )
+    identity = HostIdentity(host_id="11111111111111111111111111111111", name="managed-host")
+    host = HostProcess(identity, "http://127.0.0.1:1", interactive_shells=["bash"])
+    host._auth_token_factory = lambda: None
+    host._auth_token_factory_resolved = True
+    output = tmp_path / "child.json"
+    original_popen = subprocess.Popen
+    probe = (
+        "import json,time; from pathlib import Path; "
+        "from omnigent.host.identity import load_host_identity_if_present; "
+        "identity=load_host_identity_if_present(); "
+        f"Path({str(output)!r}).write_text(json.dumps("
+        "None if identity is None else [identity.host_id,identity.name])); time.sleep(10)"
+    )
+
+    def spawn_probe(env: dict[str, str]) -> subprocess.Popen[bytes]:
+        return original_popen(
+            [sys.executable, "-P", "-c", probe],
+            env=env,
+            cwd=tmp_path,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    if via_zygote:
+
+        def fork_probe(
+            env: dict[str, str], log_path: str, workspace: str
+        ) -> subprocess.Popen[bytes]:
+            assert env[RUNNER_PARENT_PID_ENV_VAR] == str(os.getpid())
+            assert workspace == str(tmp_path)
+            return spawn_probe(env)
+
+        zygote = SimpleNamespace(pid=os.getpid(), fork_runner=fork_probe)
+        monkeypatch.setattr(host, "_ensure_zygote_started", lambda: zygote)
+    else:
+
+        def direct_probe(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            assert args[-2:] == ["-m", "omnigent.runner._entry"]
+            env = kwargs["env"]
+            assert isinstance(env, dict)
+            return spawn_probe(env)
+
+        monkeypatch.setattr("omnigent.host.connect.subprocess.Popen", direct_probe)
+    try:
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="managed-identity",
+                binding_token="synthetic-binding",
+                workspace=str(tmp_path),
+            )
+        )
+        assert result.status == "launched"
+        for _ in range(100):
+            if output.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert json.loads(output.read_text()) == [identity.host_id, identity.name]
+        assert config.read_text() == "providers: {}\n"
+    finally:
+        _cleanup_host(host)
+
+
 async def test_handle_launch_spawns_subprocess(
     tmp_path: Path,
 ) -> None:

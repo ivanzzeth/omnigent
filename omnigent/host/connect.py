@@ -134,6 +134,7 @@ from omnigent.host.git_worktree import (
     remove_worktree,
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
+from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.inner import _proc
@@ -1992,6 +1993,9 @@ class HostProcess:
             harness_tmp_parent=self._harness_tmp_parent,
             inference_config=frame.inference_config,
         )
+        # The connected Host owns identity; caller passthrough cannot replace it.
+        env[HOST_ID_ENV_VAR] = self._identity.host_id
+        env[HOST_NAME_ENV_VAR] = self._identity.name
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
