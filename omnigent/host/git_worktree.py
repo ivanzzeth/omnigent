@@ -628,8 +628,8 @@ def remove_worktree(
 
 def authorized_git_metadata_paths(
     cwd: Path, grant: GitMetadataGrant, *, env: dict[str, str] | None = None
-) -> tuple[Path, Path]:
-    """Validate creation-owned binding and return its common and worktree Git directories."""
+) -> tuple[Path, Path, Path, Path]:
+    """Validate binding; return common/real Git directories and worktree/source roots."""
     from omnigent.host.identity import load_host_identity_if_present
 
     identity = load_host_identity_if_present()
@@ -671,4 +671,5 @@ def authorized_git_metadata_paths(
         or Path((real / "gitdir").read_text().strip()).resolve() != root / ".git"
     ):
         raise ValueError("Authorized Git directory backlink mismatch")
-    return common, real
+    source_root = Path(git(source, "rev-parse", "--show-toplevel")).resolve()
+    return common, real, root, source_root

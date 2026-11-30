@@ -82,7 +82,7 @@ class SessionGitCredentials:
                 return
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env["GIT_TERMINAL_PROMPT"] = "0"
-            authorized_git_metadata_paths(workspace, grant, env=env)
+            bound_paths = authorized_git_metadata_paths(workspace, grant, env=env)
 
             def git(args: list[str], cwd: Path, data: bytes | None = None) -> bytes:
                 with subprocess.Popen(
@@ -115,12 +115,13 @@ class SessionGitCredentials:
                 return
             root = credential_root()
             native_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
-            for boundary in (workspace, Path(grant.source_workspace), native_home):
+            for boundary in (*bound_paths, native_home):
                 if root.is_relative_to(boundary.resolve()):
                     raise ValueError("Git credentials must be outside workspace and native home")
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.directory = tempfile.TemporaryDirectory(prefix="session-", dir=root)
             folder = Path(self.directory.name)
+            env["GIT_CEILING_DIRECTORIES"] = str(folder.parent)
             try:
                 with bridge_dir_preparation_lock(folder):
                     write_owner_pid_marker(folder)

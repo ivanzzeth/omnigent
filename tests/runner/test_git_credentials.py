@@ -178,11 +178,21 @@ def test_owner_and_creation_authority_fail_closed(git_owner, monkeypatch, change
         monkeypatch.chdir(root)
 
 
-def test_preparation_ignores_repository_and_ambient_helper_injection(git_owner, monkeypatch):
-    root, cwd, grant, _, _ = git_owner
+@pytest.mark.parametrize("placement", ["bound", "foreign"])
+def test_preparation_ignores_repository_and_ambient_helper_injection(
+    git_owner, monkeypatch, placement
+):
+    root, cwd, grant, _, owner_marker = git_owner
     marker = root / "injected"
+    repository = cwd
+    if placement == "foreign":
+        repository = root / "foreign"
+        subprocess.run(["git", "init", "-q", str(repository)], check=True, capture_output=True)
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(repository / "data"))
+    subprocess.run(["git", "-C", str(repository), "config", "credential.helper", ""], check=True)
     subprocess.run(
-        ["git", "-C", str(cwd), "config", "credential.helper", f"!touch {marker}"], check=True
+        ["git", "-C", str(repository), "config", "--add", "credential.helper", f"!touch {marker}"],
+        check=True,
     )
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "credential.helper")
@@ -191,7 +201,7 @@ def test_preparation_ignores_repository_and_ambient_helper_injection(git_owner, 
     resource = SessionGitCredentials()
     try:
         resource.prepare(grant, cwd)
-        assert resource.env and not marker.exists()
+        assert resource.env and owner_marker.exists() and not marker.exists()
     finally:
         resource.close()
         monkeypatch.delenv("GIT_DIR")
@@ -247,3 +257,32 @@ def test_invalid_owner_selection_fails_before_helper(git_owner, value):
         resource.prepare(grant, cwd)
     resource.close()
     assert not marker.exists() and not list(credential_root().glob("session-*"))
+
+
+@pytest.mark.parametrize("location", [None, "workspace", "common", "native"])
+def test_subdirectory_binding_uses_canonical_resource_boundaries(git_owner, monkeypatch, location):
+    root, cwd, grant, _, marker = git_owner
+    source = root / "source"
+    for path in (source / "sub", cwd / "sub"):
+        path.mkdir()
+    grant = grant.model_copy(
+        update={"source_workspace": str(source / "sub"), "worktree_workspace": str(cwd / "sub")}
+    )
+    locations = {
+        "workspace": cwd / ".omnigent/data",
+        "common": source / ".git/data",
+        "native": root / ".codex/data",
+    }
+    if location:
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(locations[location]))
+    resource = SessionGitCredentials()
+    try:
+        if location:
+            with pytest.raises(ValueError, match="outside workspace"):
+                resource.prepare(grant, cwd / "sub")
+            assert not marker.exists() and not list(credential_root().glob("session-*"))
+        else:
+            resource.prepare(grant, cwd / "sub")
+            assert resource.env
+    finally:
+        resource.close()

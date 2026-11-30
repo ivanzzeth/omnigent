@@ -3368,7 +3368,7 @@ def _materialize_git_metadata_grant(
         return []
     from omnigent.host.git_worktree import authorized_git_metadata_paths
 
-    common, real = authorized_git_metadata_paths(cwd, grant)
+    common, real, _, _ = authorized_git_metadata_paths(cwd, grant)
     # argv is rebuilt per process; absent grants cannot leave derived roots in the private home.
     filesystem = profile["filesystem"]
     if any(
