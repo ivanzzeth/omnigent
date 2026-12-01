@@ -98,12 +98,14 @@ class _PreResolvedHarnessElicitation:
         verdict-carrying tombstone without a fingerprint fails closed at
         consume time (dropped, prompt re-published) rather than falling
         back to adopt-by-id.
+    :param cancelled: A successful session stop made this request terminal until TTL expiry.
     """
 
     session_id: str
     created_at: float
     result: ElicitationResult | None = None
     request_fingerprint: str | None = None
+    cancelled: bool = False
 
 
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated

@@ -1175,6 +1175,8 @@ def _consume_pre_resolved_harness_elicitation(
     session_id: str,
     elicitation_id: str,
     request_fingerprint: str | None = None,
+    *,
+    cancelled_request_fingerprint: str | None = None,
 ) -> _PreResolvedHarnessElicitation | None:
     """
     Consume a resolution that arrived before the hook wait registered.
@@ -1192,6 +1194,8 @@ def _consume_pre_resolved_harness_elicitation(
         reused this id. Terminal-side tombstones (``result is None``)
         skip the check: adopting one only fail-asks, and their producer
         has no params to fingerprint.
+    :param cancelled_request_fingerprint: Same question without delivery-attempt metadata;
+        used only for session-stop tombstones.
     :returns: The consumed tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
@@ -1204,6 +1208,8 @@ def _consume_pre_resolved_harness_elicitation(
     if tombstone.session_id != session_id:
         _harness_pre_resolved_elicitations[elicitation_id] = tombstone
         return None
+    if tombstone.cancelled:
+        request_fingerprint = cancelled_request_fingerprint
     if tombstone.result is not None and (
         tombstone.request_fingerprint is None
         or request_fingerprint is None
@@ -1217,6 +1223,9 @@ def _consume_pre_resolved_harness_elicitation(
         # tombstone and let the new prompt be published — the safe cost
         # is one re-ask, never a stale approval gating a new question.
         return None
+    if tombstone.cancelled:
+        # Keep stop decisions terminal across repeated hook re-parks until TTL expiry.
+        _harness_pre_resolved_elicitations[elicitation_id] = tombstone
     return tombstone
 
 
@@ -1282,6 +1291,9 @@ def _signal_harness_elicitation_resolved_by_id(
             code=ErrorCode.INVALID_INPUT,
         )
     _prune_pre_resolved_harness_elicitations()
+    terminal = _harness_pre_resolved_elicitations.get(elicitation_id)
+    if terminal is not None and terminal.session_id == session_id and terminal.cancelled:
+        return
     parked = _harness_parked_elicitations.get(elicitation_id)
     if parked is None:
         _harness_pre_resolved_elicitations[elicitation_id] = _PreResolvedHarnessElicitation(
