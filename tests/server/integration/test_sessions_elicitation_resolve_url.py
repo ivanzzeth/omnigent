@@ -1504,3 +1504,61 @@ def test_mrtr_response_no_session_id_stays_form(monkeypatch: pytest.MonkeyPatch)
     params = body["result"]["inputRequests"]["elicit_abc"]["params"]
     assert params["mode"] == "form"
     assert "url" not in params
+
+
+@pytest.mark.parametrize("failed_stop", [True, False], ids=["failed-stop", "other-session"])
+async def test_stop_does_not_revoke_unaffected_hook(client, monkeypatch, failed_stop):
+    from unittest.mock import AsyncMock
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes import sessions as sessions_route
+    from tests.server.integration.test_sessions_permission_request_hook import (
+        _drain_until_elicitation,
+    )
+
+    agent = await create_test_agent(client, "stop-isolation")
+    session_id = await _create_session(client, agent["id"])
+    other_id = await _create_session(client, agent["id"])
+    payload = {
+        "id": 17,
+        "method": "mcpServer/elicitation/request",
+        "params": {
+            "threadId": "test-thread",
+            "turnId": "test-turn",
+            "serverName": "test",
+            "mode": "form",
+            "message": "approve?",
+            "requestedSchema": {"type": "object"},
+        },
+    }
+    drain = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0)
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/codex-elicitation-request", json=payload)
+    )
+    try:
+        event = await drain
+        # A parent may display a child's request; stopping the parent must not own it.
+        session_stream.publish(
+            other_id, {**event, "params": {**event["params"], "target_session_id": session_id}}
+        )
+        stop = AsyncMock(return_value=True)
+        if failed_stop:
+            stop.side_effect = OmnigentError("stop refused", code=ErrorCode.RUNNER_UNAVAILABLE)
+        monkeypatch.setattr(sessions_route, "_stop_session_via_runner", stop)
+        target = session_id if failed_stop else other_id
+        response = await client.post(
+            f"/v1/sessions/{target}/events", json={"type": "stop_session", "data": {}}
+        )
+        assert response.status_code == (503 if failed_stop else 202), response.text
+        stop.assert_awaited_once()
+        assert not hook.done()
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+            json={"action": "accept"},
+        )
+        assert response.status_code == 202
+        assert (await hook).json()["action"] == "accept"
+    finally:
+        hook.cancel()
+        await asyncio.gather(hook, return_exceptions=True)
