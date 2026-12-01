@@ -599,8 +599,20 @@ async def test_read_grant_allows_get_but_blocks_post_events(
     )
 
 
+@pytest.mark.parametrize(
+    "event_type, data, owner_status",
+    [
+        ("stop_session", {}, 202),
+        ("retry_session", {"resume_interrupted_turn": True}, 400),
+    ],
+)
+@pytest.mark.parametrize("actor", ["user-b", "unshared-user"])
 async def test_edit_grant_blocked_from_stop_session_requires_owner(
     auth_client: httpx.AsyncClient,
+    event_type: str,
+    data: dict[str, bool],
+    owner_status: int,
+    actor: str,
 ) -> None:
     """An editor can post ordinary events but cannot stop the session.
 
@@ -642,25 +654,26 @@ async def test_edit_grant_blocked_from_stop_session_requires_owner(
     # The actual claim: user-b is blocked from stop_session (owner-only).
     resp = await auth_client.post(
         f"/v1/sessions/{session_id}/events",
-        json={"type": "stop_session", "data": {}},
-        headers={"X-Forwarded-Email": "user-b"},
+        json={"type": event_type, "data": data},
+        headers={"X-Forwarded-Email": actor},
     )
-    assert resp.status_code == 403, (
+    assert resp.status_code == (403 if actor == "user-b" else 404), (
         f"user-b with edit grant should be blocked from stop_session "
         f"(requires owner). Got {resp.status_code}. If 202, the owner "
         f"gate on stop_session is missing — an editor could kill the "
         f"owner's session."
     )
 
+    # Explicit continuation of this non-native fixture is 400, not an auth denial.
     # The owner (user-a) is NOT blocked by the gate. No runner is bound
     # in this app, so the forward is a best-effort no-op and the route
     # returns 202 — what matters is that it's not a 403.
     resp = await auth_client.post(
         f"/v1/sessions/{session_id}/events",
-        json={"type": "stop_session", "data": {}},
+        json={"type": event_type, "data": data},
         headers={"X-Forwarded-Email": "user-a"},
     )
-    assert resp.status_code == 202, (
+    assert resp.status_code == owner_status, (
         f"The session owner should pass the stop_session owner gate "
         f"and get 202, got {resp.status_code}: {resp.text}"
     )

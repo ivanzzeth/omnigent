@@ -322,6 +322,20 @@ when the context exits.
   Recovery flags and `recovery_id` remain on the start event; the flags alone do
   not uniquely identify the caller.
 
+For an interrupted top-level native session, its owner may POST to
+`/v1/sessions/{id}/events` with
+`{"type":"retry_session","data":{"resume_interrupted_turn":true}}`.
+The optional flag defaults to false: ordinary native retry restores readiness
+without adding a turn. Explicit continuation uses the existing generation-scoped
+`recovery_id`; the Runner still suppresses duplicate recovery or newer active
+execution. Saved input replay takes precedence. Connected runners, closed or
+archived sessions, intentional stops, and non-native sessions cannot opt in.
+A concurrent ordinary retry is not upgraded: the explicit caller receives HTTP
+409 with `error.code=retry_intent_conflict`, meaning continuation was not accepted.
+Equal explicit requests share the original single flight; a normal request can
+join that flight's readiness. HTTP 202 alone does not prove a resumed turn or
+successful task output; correlate the Runner's recovery decision and tool results.
+
 An interactive native terminal does not establish that the separate runtime
 handshake has run. To investigate delayed initialization, first find the
 connection's decision using the session, runner, and generation. A `defer` decision

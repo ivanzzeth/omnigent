@@ -100,6 +100,7 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.child_session_recovery import _interrupted, _restorable
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -330,9 +331,15 @@ _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
 # One shared Resume attempt per session, split by caller for side chats; see
 # _retry_session_single_flight.
 _RetryFlight = tuple[str, str | None]
-_retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, asyncio.Task[dict[str, bool | str]]] = (
-    WorkspaceScopedCache()
-)
+
+
+@dataclass(frozen=True)
+class _RetryRecovery:
+    task: asyncio.Task[dict[str, bool | str]]
+    resume_interrupted_turn: bool
+
+
+_retry_recovery_tasks: WorkspaceScopedCache[_RetryFlight, _RetryRecovery] = WorkspaceScopedCache()
 
 # POST /events types that arrive per streamed chunk — the harness echoing its
 # own live output back. Their per-call audit row is pure noise (the content is
@@ -439,7 +446,8 @@ def _evict_retry_recovery_task(
     completed_task: asyncio.Task[dict[str, bool | str]],
 ) -> None:
     """Evict a settled retry task without disturbing a newer attempt."""
-    if _retry_recovery_tasks.get(flight) is completed_task:
+    recovery = _retry_recovery_tasks.get(flight)
+    if recovery is not None and recovery.task is completed_task:
         _retry_recovery_tasks.pop(flight, None)
     if not completed_task.cancelled():
         completed_task.exception()
@@ -598,15 +606,21 @@ async def _recover_retry_session(
     runner_router: RunnerRouter | None,
     user_id: str | None,
     permission_store: PermissionStore | None,
+    resume_interrupted_turn: bool = False,
 ) -> dict[str, bool | str]:
     """Recover runner/terminal readiness without creating transcript input."""
     conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     if conv is None:
         raise _session_not_found()
 
+    if resume_interrupted_turn and (not _restorable(conv) or not _interrupted(conv)):
+        raise OmnigentError("Session has no resumable interrupted turn.", code=ErrorCode.CONFLICT)
+
     original_runner_id = conv.runner_id
     runner_client = await _get_runner_client(session_id, runner_router)
     was_connected = runner_client is not None
+    if resume_interrupted_turn and was_connected:
+        raise OmnigentError("Runner is already connected.", code=ErrorCode.CONFLICT)
     runner_relaunched = False
     terminal_ready_from_init = False
     if runner_client is None:
@@ -641,6 +655,10 @@ async def _recover_retry_session(
         if startup
         else []
     )
+    if resume_interrupted_turn:
+        current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if current is None or not _restorable(current):
+            raise OmnigentError("Session was stopped during recovery.", code=ErrorCode.CONFLICT)
     terminal_ready_from_init = await _ensure_runner_session_initialized(
         session_id,
         conv,
@@ -648,6 +666,7 @@ async def _recover_retry_session(
         conversation_store,
         initializer=getattr(request.app.state, "runner_session_initializer", None),
         suppress_recovery_turn=was_connected or bool(saved_inputs),
+        resume_interrupted_turn=resume_interrupted_turn and not saved_inputs,
         require_success=True,
         trigger="retry_session",
     )
@@ -702,6 +721,7 @@ async def _retry_session_single_flight(
     runner_router: RunnerRouter | None,
     user_id: str | None,
     permission_store: PermissionStore | None,
+    resume_interrupted_turn: bool = False,
 ) -> dict[str, bool | str]:
     """Share one in-flight recovery attempt across concurrent callers.
 
@@ -713,8 +733,17 @@ async def _retry_session_single_flight(
     flight: _RetryFlight = (session_id, user_id if is_side_chat else None)
     lock = _retry_recovery_lock(session_id)
     async with lock:
-        task = _retry_recovery_tasks.get(flight)
-        if task is None:
+        recovery = _retry_recovery_tasks.get(flight)
+        if (
+            recovery is not None
+            and resume_interrupted_turn
+            and not recovery.resume_interrupted_turn
+        ):
+            raise OmnigentError(
+                "Ordinary retry is in progress; continuation was not accepted.",
+                code=ErrorCode.RETRY_INTENT_CONFLICT,
+            )
+        if recovery is None:
             task = asyncio.create_task(
                 _recover_retry_session(
                     request=request,
@@ -723,13 +752,15 @@ async def _retry_session_single_flight(
                     runner_router=runner_router,
                     user_id=user_id,
                     permission_store=permission_store,
+                    resume_interrupted_turn=resume_interrupted_turn,
                 )
             )
-            _retry_recovery_tasks[flight] = task
+            recovery = _RetryRecovery(task, resume_interrupted_turn)
+            _retry_recovery_tasks[flight] = recovery
             task.add_done_callback(
                 lambda completed_task: _evict_retry_recovery_task(flight, completed_task)
             )
-    return await asyncio.shield(task)
+    return await asyncio.shield(recovery.task)
 
 
 class _RunnerNotBoundError(OmnigentError):
@@ -1059,6 +1090,14 @@ def register_events_routes(
           the normal message-dispatch relaunch path.
         - ``"retry_session"`` reconnects or relaunches the existing runner
           and retries a failed saved startup input, if one is present.
+          Optional boolean ``data.resume_interrupted_turn`` (default false)
+          lets an owner continue an interrupted top-level native turn. It
+          rejects connected runners and stopped/closed/finished sessions;
+          saved input replay takes precedence. Ordinary native retry adds no turn.
+          An explicit request joining an ordinary retry receives HTTP 409
+          ``retry_intent_conflict``: its continuation was not accepted.
+          Equal intents share one flight; ordinary requests may join an
+          explicit flight without causing another runner launch.
         - ``"message"`` on an ``omnigent claude`` terminal session
           is forwarded to the bound runner for tmux injection only;
           the accepted prompt is persisted later when Claude records
@@ -1324,6 +1363,24 @@ def register_events_routes(
                 code=ErrorCode.CONFLICT,
             )
         if body.type == _RETRY_SESSION_TYPE:
+            resume_interrupted_turn = body.data.get("resume_interrupted_turn", False)
+            if not isinstance(resume_interrupted_turn, bool):
+                raise OmnigentError(
+                    "resume_interrupted_turn must be a boolean.", code=ErrorCode.INVALID_INPUT
+                )
+            if resume_interrupted_turn:
+                await _require_access_and_level(
+                    user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+                )
+                if (
+                    conv.kind != "default"
+                    or _side_chat_source_id(conv) is not None
+                    or not _is_native_terminal_session(conv)
+                ):
+                    raise OmnigentError(
+                        "Explicit continuation requires a top-level native session.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
             startup = getattr(request.app.state, "startup_inputs", None)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),
@@ -1333,6 +1390,7 @@ def register_events_routes(
                 runner_router=runner_router,
                 user_id=user_id,
                 permission_store=permission_store,
+                resume_interrupted_turn=resume_interrupted_turn,
             )
             if startup is not None and await startup.retry(session_id):
                 if conv.host_id is not None:
