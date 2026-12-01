@@ -13303,6 +13303,7 @@ async def test_external_error_item_model_unavailable_card_live_and_after_reload(
         ("stopped", 409, False),
         ("finished", 409, False),
         ("non_native", 400, False),
+        ("side_chat", 400, False),
         ("bad_type", 400, False),
     ],
 )
@@ -13322,12 +13323,31 @@ async def test_retry_explicit_native_continuation(
         client,
         executor={
             "type": "omnigent",
-            "config": {"harness": "codex-native" if case != "non_native" else "openai-agents"},
+            "config": {
+                "harness": "claude-native"
+                if case == "side_chat"
+                else "openai-agents"
+                if case == "non_native"
+                else "codex-native"
+            },
         },
     )
     session = await _create_session(client, agent["id"])
     sid = session["id"]
     store = SqlAlchemyConversationStore(db_uri)
+    if case == "side_chat":
+        from omnigent.stores.conversation_store import (
+            SIDE_CHAT_LABEL_KEY,
+            SIDE_CHAT_SOURCE_LABEL_KEY,
+        )
+
+        sid = store.fork_conversation(
+            sid,
+            extra_labels={
+                SIDE_CHAT_LABEL_KEY: "1",
+                SIDE_CHAT_SOURCE_LABEL_KEY: sid,
+            },
+        ).id
     store.replace_runner_id(sid, "interrupted-runner")
     # Matches task124 pre-retry: failed + typed runner_disconnected (real CLI POC).
     store.set_session_live_status(

@@ -1372,7 +1372,11 @@ def register_events_routes(
                 await _require_access_and_level(
                     user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
                 )
-                if conv.kind != "default" or not _is_native_terminal_session(conv):
+                if (
+                    conv.kind != "default"
+                    or _side_chat_source_id(conv) is not None
+                    or not _is_native_terminal_session(conv)
+                ):
                     raise OmnigentError(
                         "Explicit continuation requires a top-level native session.",
                         code=ErrorCode.INVALID_INPUT,
