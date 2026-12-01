@@ -4493,3 +4493,54 @@ async def test_side_chat_message_rebinds_to_already_relaunched_source_runner(
     side_chat_after = store.get_conversation(side_chat_id)
     assert side_chat_after is not None and side_chat_after.runner_id == replacement
     assert f"/v1/sessions/{side_chat_id}/events" in [path for path, _ in runners.posts]
+
+
+@pytest.mark.parametrize(
+    "first_resume, second_resume", [(False, True), (True, True), (True, False)]
+)
+async def test_retry_single_flight_keeps_explicit_intent(
+    monkeypatch: pytest.MonkeyPatch,
+    first_resume: bool,
+    second_resume: bool,
+) -> None:
+    """Mixed intents never create two launches or silently accept continuation."""
+    from omnigent.errors import OmnigentError
+    from omnigent.server.routes.sessions import routes_events
+
+    started, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def recover(**kwargs: Any) -> dict[str, bool | str]:
+        calls.append(kwargs["resume_interrupted_turn"])
+        started.set()
+        await finish.wait()
+        return {"recovered": True}
+
+    monkeypatch.setattr(routes_events, "_recover_retry_session", recover)
+    kwargs = {
+        "request": None,
+        "session_id": "mixed-retry-intent",
+        "conversation": None,
+        "conversation_store": None,
+        "runner_router": None,
+        "user_id": None,
+        "permission_store": None,
+    }
+    first = asyncio.create_task(
+        routes_events._retry_session_single_flight(**kwargs, resume_interrupted_turn=first_resume)
+    )
+    await started.wait()
+    second = asyncio.create_task(
+        routes_events._retry_session_single_flight(**kwargs, resume_interrupted_turn=second_resume)
+    )
+    await asyncio.sleep(0)
+    finish.set()
+    assert await first == {"recovered": True}
+    if not first_resume and second_resume:
+        with pytest.raises(OmnigentError) as raised:
+            await second
+        assert raised.value.code == "retry_intent_conflict"
+        assert raised.value.http_status == 409
+    else:
+        assert await second == {"recovered": True}
+    assert calls == [first_resume]

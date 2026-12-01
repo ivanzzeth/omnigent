@@ -13286,3 +13286,150 @@ async def test_external_error_item_model_unavailable_card_live_and_after_reload(
         assert shown["message"] == item_data["message"]
         for field, value in card.items():
             assert shown.get(field) == value, (field, shown)
+
+
+@pytest.mark.parametrize(
+    "case, expected_status, resume",
+    [
+        ("default", 202, False),
+        ("explicit_false", 202, False),
+        ("explicit", 202, True),
+        ("saved_input", 202, False),
+        ("connected", 409, False),
+        ("closed_during_launch", 409, False),
+        ("closed", 409, False),
+        ("archived", 409, False),
+        ("cancelled", 409, False),
+        ("stopped", 409, False),
+        ("finished", 409, False),
+        ("non_native", 400, False),
+        ("bad_type", 400, False),
+    ],
+)
+async def test_retry_explicit_native_continuation(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    expected_status: int,
+    resume: bool,
+) -> None:
+    """The HTTP opt-in reaches the real initializer; fences and saved input win."""
+    from omnigent.server.routes.sessions import routes_events
+
+    agent = await create_test_agent(
+        client,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex-native" if case != "non_native" else "openai-agents"},
+        },
+    )
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.replace_runner_id(sid, "interrupted-runner")
+    # Matches task124 pre-retry: failed + typed runner_disconnected (real CLI POC).
+    store.set_session_live_status(
+        sid, "running" if case == "connected" else "idle" if case == "finished" else "failed"
+    )
+    store.set_labels(
+        sid,
+        {
+            "omnigent.last_task_error_code": "runner_disconnected",
+            "omnigent.last_task_error_message": "Disconnected",
+        },
+    )
+    if case == "closed":
+        store.set_labels(sid, {routes_events.CLOSED_LABEL_KEY: routes_events.CLOSED_LABEL_VALUE})
+    if case == "archived":
+        response = await client.patch(f"/v1/sessions/{sid}", json={"archived": True})
+        assert response.status_code == 200
+    if case == "cancelled":
+        routes_events._interrupt_fenced_sessions.add(sid)
+    if case == "stopped":
+        routes_events._intentional_stop_sessions[sid] = "interrupted-runner"
+    routes_events._session_status_cache.pop(sid, None)
+    conv = store.get_conversation(sid)
+    payloads = []
+
+    def initialized(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(
+            201, json={"session_init_protocol_version": 2, "terminal_ready": True}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(initialized), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(
+            routes_events,
+            "_get_runner_client",
+            AsyncMock(return_value=runner if case == "connected" else None),
+        )
+
+        async def reconnect(**_: Any) -> tuple[httpx.AsyncClient, Any]:
+            if case == "closed_during_launch":
+                store.set_labels(
+                    sid, {routes_events.CLOSED_LABEL_KEY: routes_events.CLOSED_LABEL_VALUE}
+                )
+            return runner, conv
+
+        connect = AsyncMock(side_effect=reconnect)
+        monkeypatch.setattr(routes_events, "ensure_runner_connected", connect)
+        monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock()
+        )
+        if case == "saved_input":
+            from omnigent.server.schemas import SessionEventInput
+            from omnigent.server.startup_inputs import ManagedStartupInputs
+
+            startup = ManagedStartupInputs(store, app.state.host_registry)
+            monkeypatch.setattr(app.state, "startup_inputs", startup)
+            saved = await startup.enqueue(
+                sid,
+                SessionEventInput(
+                    type="message",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "saved task"}],
+                    },
+                ),
+                user_id=None,
+                headers=Headers(),
+            )
+            assert store.transition_pending_input(
+                sid, saved.id, expected="in_progress", status="failed"
+            )
+        data = (
+            {}
+            if case == "default"
+            else {
+                "resume_interrupted_turn": False
+                if case == "explicit_false"
+                else "true"
+                if case == "bad_type"
+                else True
+            }
+        )
+        try:
+            response = await client.post(
+                f"/v1/sessions/{sid}/events", json={"type": "retry_session", "data": data}
+            )
+            assert response.status_code == expected_status, response.text
+            if expected_status != 202:
+                assert payloads == []
+                if case == "closed_during_launch":
+                    connect.assert_awaited_once()
+                else:
+                    connect.assert_not_awaited()
+            else:
+                assert len(payloads) == 1
+                envelope = payloads[0]["session_init"]
+                assert envelope["resume_interrupted_turn"] is resume
+                assert bool(envelope.get("recovery_id")) is resume
+                assert response.json()["queued"] is (case == "saved_input")
+        finally:
+            routes_events._interrupt_fenced_sessions.discard(sid)
+            routes_events._intentional_stop_sessions.pop(sid, None)
