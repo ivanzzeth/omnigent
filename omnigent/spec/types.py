@@ -884,6 +884,7 @@ class ToolGroupsConfig:
     use keeps the advertised tool payload under a strict provider's byte
     limit and stops a small model from picking an irrelevant tool.
 
+    :param os: Advertise ``sys_os_*`` tools without changing the OS environment.
     :param browser: The ``browser_*`` embedded-browser tools (5).
     :param scheduled_tasks: The ``sys_scheduled_task_*`` tools (4).
     :param comments: ``list_comments`` and ``update_comment``.
@@ -891,6 +892,7 @@ class ToolGroupsConfig:
     :param agent_discovery: The read-only ``sys_agent_*`` tools (3).
     """
 
+    os: bool = True
     browser: bool = True
     scheduled_tasks: bool = True
     comments: bool = True

@@ -636,6 +636,7 @@ class TestCodexExecutor(unittest.TestCase):
             thread_start_call = session._request.await_args_list[0]
             params = thread_start_call.args[1]
             self.assertNotIn("features.shell_tool", params["config"])
+            self.assertNotIn("features.unified_exec", params["config"])
             if supports_direct_tools:
                 self.assertEqual(
                     params["config"]["features.code_mode.direct_only_tool_namespaces"],
@@ -1223,6 +1224,7 @@ class TestCodexExecutor(unittest.TestCase):
             thread_start_call = session._request.await_args_list[0]
             params = thread_start_call.args[1]
             self.assertEqual(params["config"]["features.shell_tool"], False)
+            self.assertEqual(params["config"]["features.unified_exec"], False)
 
         _run(_t())
 
@@ -4260,7 +4262,7 @@ def test_app_server_negotiates_direct_tools_from_server_version(
                 ):
                     pass
                 config = session._request.await_args_list[1].args[1]["config"]
-                assert config["features.unified_exec"] is False
+                assert "features.unified_exec" not in config
                 key = "features.code_mode.direct_only_tool_namespaces"
                 assert config.get(key) == (["functions"] if direct_tools else None)
             finally:

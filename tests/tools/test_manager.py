@@ -1742,3 +1742,41 @@ def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
         "sys_session_rename",
         "sys_cancel_task",
     } <= names
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("schema_only", [True, False])
+@pytest.mark.parametrize("pre_resolved", [True, False])
+def test_os_tool_group_preserves_environment(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, schema_only: bool, pre_resolved: bool
+) -> None:
+    from omnigent.spec.parser import parse_tool_groups
+    from omnigent.spec.types import OSEnvSpec
+
+    environment = SimpleNamespace()
+    created = []
+
+    def create_environment(spec: OSEnvSpec) -> Any:
+        created.append(spec)
+        return environment
+
+    monkeypatch.setattr("omnigent.inner.os_env.create_os_environment", create_environment)
+    os_spec = OSEnvSpec(type="caller_process", cwd="/tmp/workspace")
+    spec = AgentSpec(
+        spec_version=1,
+        skills_filter="none",
+        os_env=os_spec,
+        tool_groups=parse_tool_groups({"os": enabled}, spawn=False),
+    )
+    manager = ToolManager(
+        spec, os_env=environment if pre_resolved else None, os_env_schema_only=schema_only
+    )
+    names = set(manager.get_tool_names())
+    os_names = {"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"}
+    assert (names & os_names) == (os_names if enabled else set())
+    assert "load_skill" in names
+    assert spec.os_env is os_spec
+    assert spec.os_env.cwd == "/tmp/workspace"
+    assert created == ([] if schema_only or pre_resolved else [os_spec])
+    if not schema_only:
+        assert manager._os_env is environment
