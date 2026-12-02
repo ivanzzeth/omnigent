@@ -627,13 +627,7 @@ class ToolManager:
         os_env = self._pre_resolved_os_env
         if os_env is None and self._spec.os_env is None:
             return
-        tools: list[Tool]
-        if schema_only:
-            tools = [
-                _SchemaOnlyTool(tool_cls.name(), tool_cls.get_schema())
-                for tool_cls in OS_ENV_TOOL_TYPES
-            ]
-        else:
+        if not schema_only:
             if os_env is None:
                 from omnigent.inner.os_env import create_os_environment
 
@@ -641,6 +635,15 @@ class ToolManager:
                 if os_env is None:
                     return
             self._os_env = os_env
+        if not self._spec.tool_groups.os:
+            return
+        if schema_only:
+            tools = [
+                _SchemaOnlyTool(tool_cls.name(), tool_cls.get_schema())
+                for tool_cls in OS_ENV_TOOL_TYPES
+            ]
+        else:
+            assert os_env is not None
             tools = build_os_env_tools(os_env)
         for tool in tools:
             if tool.name() in self._tools:
