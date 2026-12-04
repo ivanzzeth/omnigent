@@ -54,6 +54,7 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostModelOptionsResultFrame,
     HostPluginsResultFrame,
+    HostPrepareRepositoryResultFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
@@ -900,6 +901,19 @@ async def _receive_loop(
                             for entry in frame.entries
                         ],
                         "has_more": frame.has_more,
+                        "error": frame.error,
+                    }
+                )
+            continue
+
+        if isinstance(frame, HostPrepareRepositoryResultFrame):
+            future = conn.pending_prepare_repositories.pop(frame.request_id, None)
+            if future is not None and not future.done():
+                future.set_result(
+                    {
+                        "status": frame.status,
+                        "source": frame.source,
+                        "head": frame.head,
                         "error": frame.error,
                     }
                 )
