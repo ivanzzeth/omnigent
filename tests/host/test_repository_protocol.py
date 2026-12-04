@@ -247,3 +247,26 @@ async def test_cancelled_handler_keeps_git_worker_owned(root: Path, monkeypatch)
         release.set()
         await asyncio.gather(*process._host_subprocess_tasks)
     assert process._owned_subprocess_ops == 0
+
+
+def test_host_resolves_root_locally_and_hello_remains_backward_compatible(tmp_path: Path) -> None:
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(actual, target_is_directory=True)
+    configured = alias / "not-created"
+    process = host(configured)
+    assert process._repository_root == actual / "not-created"
+    assert not configured.exists()
+    frame = HostHelloFrame(
+        version="test",
+        frame_protocol_version=1,
+        name="host",
+        repository_root=str(process._repository_root),
+    )
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    old = decode_host_frame(
+        '{"kind":"host.hello","version":"old","frame_protocol_version":1,"name":"old"}'
+    )
+    assert isinstance(old, HostHelloFrame) and old.repository_root is None
+    assert host(None)._repository_root is None

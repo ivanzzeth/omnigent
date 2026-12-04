@@ -44,8 +44,11 @@ def prepare(root: Path, **overrides: str) -> module.PreparedRepository:
 
 
 def test_clone_fetch_preserves_dirty_checkout(root: Path, git_repo: Path) -> None:
+    layout = module.repository_layout(repository_root=str(root), org_id=ORG, project_id=PROJECT)
+    assert not root.exists()
     first = prepare(root)
     source = Path(first.source)
+    assert first.source == layout.repository_path
     assert source == root / "organizations" / ORG / "projects" / PROJECT / "repository"
     (source / "README.md").write_text("owner changes")
     (source / "untracked").write_text("keep")
@@ -61,6 +64,7 @@ def test_clone_fetch_preserves_dirty_checkout(root: Path, git_repo: Path) -> Non
     worktree = create_worktree(
         repo_path=second.source, branch_name="feature/test", base_branch=_rev_parse(git_repo)
     )
+    assert str(Path(worktree.worktree_path).parent) == layout.worktree_parent_path
     assert (Path(worktree.worktree_path) / "new.txt").read_text() == "new upstream commit"
     remove_worktree(
         worktree_path=worktree.worktree_path, branch="feature/test", delete_branch=True
@@ -179,3 +183,34 @@ def test_same_project_serializes_clone(root: Path, monkeypatch: pytest.MonkeyPat
         assert first.result(timeout=10) == second.result(timeout=10)
     assert calls.count("clone") == 1
     assert calls.count("fetch") == 1
+
+
+def test_layout_is_pure_and_does_not_resolve_server_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("preview touched a filesystem")
+
+    monkeypatch.setattr(Path, "resolve", forbidden)
+    monkeypatch.setattr(Path, "mkdir", forbidden)
+    layout = module.repository_layout(
+        repository_root="/customer/symlink-root", org_id=ORG, project_id=PROJECT
+    )
+    assert (
+        layout.repository_path
+        == f"/customer/symlink-root/organizations/{ORG}/projects/{PROJECT}/repository"
+    )
+    assert layout.worktree_parent_path == layout.repository_path + "-worktrees"
+
+
+@pytest.mark.parametrize(
+    "root,org,project",
+    [
+        ("relative", ORG, PROJECT),
+        ("/root/../other", ORG, PROJECT),
+        ("/root\x00bad", ORG, PROJECT),
+        ("/root", "bad", PROJECT),
+        ("/root", ORG, "bad"),
+    ],
+)
+def test_layout_rejects_invalid_inputs(root: str, org: str, project: str) -> None:
+    with pytest.raises(WorktreeError):
+        module.repository_layout(repository_root=root, org_id=org, project_id=project)

@@ -1209,7 +1209,9 @@ class HostProcess:
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
         """
-        self._repository_root = repository_root
+        self._repository_root = (
+            repository_root.expanduser().resolve() if repository_root is not None else None
+        )
         self._capabilities = list(HOST_CAPABILITIES)
         if repository_root is not None:
             if not repository_root.expanduser().is_absolute():
@@ -4913,6 +4915,9 @@ class HostProcess:
             installation_id=_tel_install_id,
             capabilities=list(self._capabilities),
             connection_id=connection_id,
+            repository_root=str(self._repository_root)
+            if self._repository_root is not None
+            else None,
         )
         try:
             encoded_hello = encode_host_frame(hello)

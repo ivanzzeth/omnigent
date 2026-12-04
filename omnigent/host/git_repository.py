@@ -1,6 +1,7 @@
 """Prepare an isolated repository before the existing Host worktree operation.
 
-No Host route consumes this primitive yet. The root is a local-owner setting;
+The original Host prepare control request consumes this primitive.
+The root is a local-owner setting;
 request-controlled identities select only UUID directories underneath it.
 """
 
@@ -10,7 +11,7 @@ import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit, urlunsplit
 
 from filelock import FileLock, Timeout
@@ -24,6 +25,27 @@ class PreparedRepository:
 
     source: str
     head: str
+
+
+@dataclass(frozen=True)
+class RepositoryLayout:
+    """Pure POSIX paths below an already Host-resolved root; no filesystem I/O."""
+
+    repository_path: str
+    worktree_parent_path: str
+
+
+def repository_layout(*, repository_root: str, org_id: str, project_id: str) -> RepositoryLayout:
+    """Compute display paths without resolving or creating customer directories."""
+    try:
+        org, project = str(uuid.UUID(org_id)), str(uuid.UUID(project_id))
+    except (ValueError, AttributeError) as exc:
+        raise WorktreeError("organization and project must be UUIDs") from exc
+    root = PurePosixPath(repository_root)
+    if not root.is_absolute() or ".." in root.parts or any(ord(c) < 32 for c in repository_root):
+        raise WorktreeError("repository root must be an absolute local path")
+    parent = root / "organizations" / org / "projects" / project
+    return RepositoryLayout(str(parent / "repository"), str(parent / "repository-worktrees"))
 
 
 def _repository_url(value: str) -> str:
@@ -108,20 +130,17 @@ def prepare_repository(
     Git uses the original Host helper and the owner's existing authentication.
     No credentials or global Git configuration are created or changed here.
     """
-    try:
-        org, project = str(uuid.UUID(org_id)), str(uuid.UUID(project_id))
-    except (ValueError, AttributeError) as exc:
-        raise WorktreeError("organization and project must be UUIDs") from exc
     url = _repository_url(url)
     root = repository_root.expanduser()
     if not root.is_absolute():
         raise WorktreeError("repository root must be an absolute local path")
     # The owner may intentionally configure a symlinked root; descendants may
     # not redirect one organization's/project's storage to another location.
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = root.resolve()
+    layout = repository_layout(repository_root=str(root), org_id=org_id, project_id=project_id)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent = root
-    for name in ("organizations", org, "projects", project):
+    for name in Path(layout.repository_path).parent.relative_to(root).parts:
         parent = parent / name
         _directory(parent)
     source = parent / "repository"

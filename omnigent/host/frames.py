@@ -232,6 +232,8 @@ class HostHelloFrame:
         (see ``HOST_CAPABILITIES`` / ``CAP_*``). Empty from an older host that
         predates a given capability, so the server treats absence as "not
         supported" without a version check.
+    :param repository_root: Host-resolved local managed repository root, or None.
+        Informational only; the server never supplies or resolves it.
     :param connection_id: Host-minted identifier for this socket, shared with
         server diagnostics. Absent from older hosts.
     """
@@ -247,6 +249,7 @@ class HostHelloFrame:
     installation_id: str | None = None
     capabilities: list[str] = field(default_factory=list)
     connection_id: str | None = None
+    repository_root: str | None = None
 
 
 @dataclass
@@ -1462,6 +1465,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
                 "connection_id": frame.connection_id,
+                "repository_root": frame.repository_root,
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -2415,6 +2419,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
         connection_id=_optional_nullable_str(msg, "connection_id"),
+        repository_root=_optional_nullable_str(msg, "repository_root"),
     )
 
 
