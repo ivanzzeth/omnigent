@@ -75,6 +75,7 @@ CAP_MCP_TOOLS = "mcp_tools"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_NATIVE_TASK_PERMISSIONS = "native_task_permissions_v1"
+CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -153,6 +154,8 @@ class HostFrameKind(str, Enum):
     STAT_RESULT = "host.stat_result"
     LIST_DIR = "host.list_dir"
     LIST_DIR_RESULT = "host.list_dir_result"
+    PREPARE_REPOSITORY = "host.prepare_repository"
+    PREPARE_REPOSITORY_RESULT = "host.prepare_repository_result"
     CREATE_WORKTREE = "host.create_worktree"
     CREATE_WORKTREE_RESULT = "host.create_worktree_result"
     REMOVE_WORKTREE = "host.remove_worktree"
@@ -595,6 +598,34 @@ class HostListDirResultFrame:
     status: str
     entries: list[HostListDirEntry] = field(default_factory=list)
     has_more: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RepositoryDescriptor:
+    """Trusted caller-supplied identity and URL; never a remote filesystem root."""
+
+    org_id: str
+    project_id: str
+    url: str
+
+
+@dataclass
+class HostPrepareRepositoryFrame:
+    """Resolve a repository on a locally configured Host, before session creation."""
+
+    request_id: str
+    repository: RepositoryDescriptor
+
+
+@dataclass
+class HostPrepareRepositoryResultFrame:
+    """Actual source and HEAD, or a failure; this does not grant metadata writes."""
+
+    request_id: str
+    status: str
+    source: str | None = None
+    head: str | None = None
     error: str | None = None
 
 
@@ -1337,6 +1368,8 @@ HostFrame = (
     | HostStatResultFrame
     | HostListDirFrame
     | HostListDirResultFrame
+    | HostPrepareRepositoryFrame
+    | HostPrepareRepositoryResultFrame
     | HostCreateWorktreeFrame
     | HostCreateWorktreeResultFrame
     | HostRemoveWorktreeFrame
@@ -1562,6 +1595,29 @@ def encode_host_frame(frame: HostFrame) -> str:
                     for entry in frame.entries
                 ],
                 "has_more": frame.has_more,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostPrepareRepositoryFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PREPARE_REPOSITORY.value,
+                "request_id": frame.request_id,
+                "repository": {
+                    "org_id": frame.repository.org_id,
+                    "project_id": frame.repository.project_id,
+                    "url": frame.repository.url,
+                },
+            }
+        )
+    if isinstance(frame, HostPrepareRepositoryResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PREPARE_REPOSITORY_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "source": frame.source,
+                "head": frame.head,
                 "error": frame.error,
             }
         )
@@ -2202,6 +2258,26 @@ def _decode_known_host_frame(
             return _decode_list_dir(msg)
         case HostFrameKind.LIST_DIR_RESULT:
             return _decode_list_dir_result(msg)
+        case HostFrameKind.PREPARE_REPOSITORY:
+            repository = msg.get("repository")
+            if not isinstance(repository, dict):
+                raise ValueError("repository descriptor must be an object")
+            return HostPrepareRepositoryFrame(
+                request_id=_required_str(msg, "request_id"),
+                repository=RepositoryDescriptor(
+                    org_id=_required_str(repository, "org_id"),
+                    project_id=_required_str(repository, "project_id"),
+                    url=_required_str(repository, "url"),
+                ),
+            )
+        case HostFrameKind.PREPARE_REPOSITORY_RESULT:
+            return HostPrepareRepositoryResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                source=_optional_nullable_str(msg, "source"),
+                head=_optional_nullable_str(msg, "head"),
+                error=_optional_nullable_str(msg, "error"),
+            )
         case HostFrameKind.CREATE_WORKTREE:
             return _decode_create_worktree(msg)
         case HostFrameKind.CREATE_WORKTREE_RESULT:

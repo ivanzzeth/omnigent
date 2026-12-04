@@ -63,6 +63,7 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    CAP_PREPARE_REPOSITORY,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
@@ -104,6 +105,8 @@ from omnigent.host.frames import (
     HostModelOptionsResultFrame,
     HostPluginsFrame,
     HostPluginsResultFrame,
+    HostPrepareRepositoryFrame,
+    HostPrepareRepositoryResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
@@ -1193,6 +1196,7 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        repository_root: Path | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1201,9 +1205,16 @@ class HostProcess:
         :param lifecycle_lock: Optional guard binding this daemon's lifetime
             to its registry record. When present, the daemon holds the lock
             and self-terminates once the record is deleted or reassigned.
+        :param repository_root: Optional local-owner repository root; never read from a frame.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
         """
+        self._repository_root = repository_root
+        self._capabilities = list(HOST_CAPABILITIES)
+        if repository_root is not None:
+            if not repository_root.expanduser().is_absolute():
+                raise ValueError("repository root must be an absolute local path")
+            self._capabilities.append(CAP_PREPARE_REPOSITORY)
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         # One reader per workspace, so its registry keeps state between
@@ -3911,6 +3922,32 @@ class HostProcess:
             )
         raise ValueError(f"unknown fs write op: {op!r}")
 
+    async def _handle_prepare_repository(
+        self,
+        frame: HostPrepareRepositoryFrame,
+    ) -> HostPrepareRepositoryResultFrame:
+        from omnigent.host.git_repository import prepare_repository
+
+        root = self._repository_root
+        if root is None:
+            return HostPrepareRepositoryResultFrame(
+                frame.request_id, "failed", error="repository root is not configured on this Host"
+            )
+        try:
+            result = await self._run_host_subprocess_in_thread(
+                lambda: prepare_repository(
+                    repository_root=root,
+                    org_id=frame.repository.org_id,
+                    project_id=frame.repository.project_id,
+                    url=frame.repository.url,
+                )
+            )
+        except (WorktreeError, OSError) as exc:
+            return HostPrepareRepositoryResultFrame(frame.request_id, "failed", error=str(exc))
+        return HostPrepareRepositoryResultFrame(
+            frame.request_id, "ok", source=result.source, head=result.head
+        )
+
     async def _handle_create_worktree(
         self,
         frame: HostCreateWorktreeFrame,
@@ -4874,7 +4911,7 @@ class HostProcess:
             interactive_shells=self._interactive_shells,
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
-            capabilities=list(HOST_CAPABILITIES),
+            capabilities=list(self._capabilities),
             connection_id=connection_id,
         )
         try:
@@ -5233,6 +5270,10 @@ class HostProcess:
             # off the event loop.
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, encode_host_frame(credentials_result))
+        elif isinstance(frame, HostPrepareRepositoryFrame):
+            await self._send_text(
+                ws, encode_host_frame(await self._handle_prepare_repository(frame))
+            )
         elif isinstance(frame, HostCreateWorktreeFrame):
             await self._send_text(ws, encode_host_frame(await self._handle_create_worktree(frame)))
         elif isinstance(frame, HostRemoveWorktreeFrame):
