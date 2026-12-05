@@ -2972,9 +2972,19 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        accessible_project_ids: tuple[str, ...] = (),
+        excluded_project_ids: tuple[str, ...] = (),
+        project_ids: tuple[str, ...] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
+
+        ``accessible_project_ids`` unions trusted project read access with the
+        personal ACL (never with ownership or shared-only). ``excluded_project_ids``
+        denies withdrawn project scope even when an old grant remains.
+        ``project_ids`` selects exact first-class memberships, bypassing the
+        name/legacy-label filter. These server-only injection parameters must
+        come from the application's authoritative project visibility policy.
 
         :param limit: Maximum number of conversations to return.
         :param after: Cursor conversation ID; return
@@ -3069,6 +3079,30 @@ class SqlAlchemyConversationStore(ConversationStore):
         # are filtered directly on the AP query below. The only filters that
         # still require Omnigent-side data are the permission scopes.
         # shared_only (accessible − owned) is a permission scope too.
+        # Trusted store-injection port, never accepted from HTTP query params.
+        # Keep native ACL, search and cursor handling in this single query.
+        def project_members(ids: tuple[str, ...]):
+            return select(SqlConversationMetadata.id).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.project_id.in_(ids),
+            )
+
+        def member_ids(ids: tuple[str, ...]):
+            query = project_members(ids)
+            if self._conv_engine is self._engine:
+                return query
+            with self._session("list_conversations_project_scope") as meta_sess:
+                return list(meta_sess.execute(query).scalars())
+
+        def in_project_scope(ids):
+            # Child sessions delegate access to their root session. Scope the
+            # whole tree even when a child has no explicit project metadata.
+            return or_(SqlConversation.id.in_(ids), SqlConversation.root_conversation_id.in_(ids))
+
+        readable_members = member_ids(accessible_project_ids) if accessible_project_ids else None
+        excluded_members = member_ids(excluded_project_ids) if excluded_project_ids else None
+        exact_members = member_ids(project_ids) if project_ids is not None else None
+
         needs_meta_filter = (accessible_by is not None) or (owned_by is not None) or shared_only
         if shared_only and accessible_by is None:
             raise ValueError("shared_only=True requires accessible_by to be set")
@@ -3117,6 +3151,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         ).scalars()
                     )
+                if accessible_set is not None and accessible_project_ids and not shared_only:
+                    accessible_set.update(readable_members or [])
                 if shared_only:
                     # shared_only = accessible but NOT owned
                     qualifying_ids = list((accessible_set or set()) - (owned_set or set()))
@@ -3149,7 +3185,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
             if qualifying_ids is not None:
-                stmt = stmt.where(SqlConversation.id.in_(qualifying_ids))
+                personal_access = SqlConversation.id.in_(qualifying_ids)
+                stmt = stmt.where(
+                    or_(personal_access, in_project_scope(readable_members))
+                    if readable_members is not None and owned_by is None and not shared_only
+                    else personal_access
+                )
+
+            if excluded_members is not None:
+                stmt = stmt.where(~in_project_scope(excluded_members))
+            if exact_members is not None:
+                stmt = stmt.where(in_project_scope(exact_members))
 
             if acl_pushdown:
                 # Correlated on both PK members so Postgres can drive the
@@ -3158,7 +3204,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # owned_by are intersected (both applied), matching the
                 # prefetch path.
                 if accessible_by is not None:
-                    stmt = stmt.where(
+                    personal_access = (
                         select(SqlSessionPermission.conversation_id)
                         .where(
                             SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
@@ -3166,6 +3212,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlSessionPermission.user_id == accessible_by,
                         )
                         .exists()
+                    )
+                    stmt = stmt.where(
+                        or_(personal_access, in_project_scope(readable_members))
+                        if readable_members is not None and not shared_only
+                        else personal_access
                     )
                 if shared_only:
                     # shared_only = accessible but NOT owned: an anti-semi-join
@@ -3270,7 +3321,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     stmt = stmt.where(~title_match, content_match)
                 else:
                     stmt = stmt.where(or_(title_match, content_match))
-            if project is not None:
+            if project is not None and project_ids is None:
                 # Dual-read by project NAME: a session is "in <name>" if it has
                 # EITHER the first-class membership (metadata.project_id → the
                 # owner's project of that name) OR the legacy ``omni_project``

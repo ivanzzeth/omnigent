@@ -76,7 +76,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.bundles import agent_needs_own_copy, copy_agent_bundle, validate_agent_bundle
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.host_registry import HostRegistry, RunnerExitReports
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, resolved_level
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
 )
@@ -1969,6 +1969,16 @@ def register_core_routes(
             perms_by_conv = {}
             user_is_admin = False
         agent_names_by_id, harnesses_by_id = agent_metadata
+        access_by_conv = (
+            await asyncio.to_thread(
+                permission_store.resolve_access_for_sessions,
+                user_id,
+                {cid: perms_by_conv.get(cid, []) for cid in conv_ids},
+                user_is_admin,
+            )
+            if permission_store is not None
+            else {}
+        )
         # In-memory lookup — no I/O, so batching avoids re-acquiring
         # the index's lock per row but otherwise has no DB cost.
         pending_counts = pending_elicitations.counts_for(conv_ids)
@@ -2005,12 +2015,7 @@ def register_core_routes(
                 and not runner_seen_is_fresh(conv.runner_last_seen)
                 and (
                     permission_store is None
-                    or _permission_level_from_grants(
-                        user_id,
-                        perms_by_conv.get(conv.id, []),
-                        user_is_admin,
-                    )
-                    == LEVEL_OWNER
+                    or resolved_level(access_by_conv[conv.id]) == LEVEL_OWNER
                 )
             ]
             if orphan_suspects:
@@ -2040,6 +2045,7 @@ def register_core_routes(
                 grants=perms_by_conv.get(conv.id, []),
                 user_id=user_id,
                 user_is_admin=user_is_admin,
+                access=access_by_conv.get(conv.id),
                 permissions_enabled=permission_store is not None,
                 pending_count=pending_counts.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],
@@ -2124,18 +2130,20 @@ def register_core_routes(
                 if user_id is not None
                 else False
             )
+            access_by_conv = await asyncio.to_thread(
+                permission_store.resolve_access_for_sessions,
+                user_id,
+                {cid: perms_by_conv.get(cid, []) for cid in watched},
+                user_is_admin,
+            )
             accessible = [
-                cid
-                for cid in watched
-                if _permission_level_from_grants(
-                    user_id, perms_by_conv.get(cid, []), user_is_admin
-                )
-                is not None
+                cid for cid in watched if resolved_level(access_by_conv[cid]) is not None
             ]
         else:
             perms_by_conv = {}
             user_is_admin = False
             accessible = list(watched)
+            access_by_conv = {}
         if not accessible:
             return []
 
@@ -2172,6 +2180,7 @@ def register_core_routes(
                 grants=perms_by_conv.get(conv.id, []),
                 user_id=user_id,
                 user_is_admin=user_is_admin,
+                access=access_by_conv.get(conv.id),
                 permissions_enabled=permission_store is not None,
                 pending_count=pending_counts.get(conv.id, 0),
                 child_session_ids=child_ids_by_parent[conv.id],

@@ -49,7 +49,8 @@ def check_session_access(
     if conversation is not None and conversation.id != conversation_id:
         return False
 
-    if user_id is not None and permission_store.is_admin(user_id):
+    access = permission_store.resolve_access(user_id, conversation_id)
+    if access.is_admin:
         return True
 
     conv = conversation or conversation_store.get_conversation(conversation_id)
@@ -65,7 +66,7 @@ def check_session_access(
             conversation_store,
         )
 
-    return permission_store.check_access(user_id, conversation_id, required_level)
+    return resolved_allows(access, required_level)
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:
