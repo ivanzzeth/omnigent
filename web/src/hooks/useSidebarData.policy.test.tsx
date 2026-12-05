@@ -238,11 +238,11 @@ it.each(["all", "shared"] as const)(
     );
     let refresh!: Promise<unknown>, next!: Promise<unknown>;
     act(() => {
-      refresh = result.current[scope].refetch();
+      refresh = Promise.resolve(result.current[scope].refetch?.());
     });
     await waitFor(() => expect(finish).toBeDefined());
     act(() => {
-      next = result.current[scope].fetchNextPage();
+      next = Promise.resolve(result.current[scope].fetchNextPage());
     });
     await waitFor(() => expect(result.current[scope].isFetchingNextPage).toBe(true));
     view = "mine";
