@@ -39,6 +39,7 @@ from omnigent.entities import (
     ErrorData,
     MessageData,
     NewConversationItem,
+    ResolvedAccess,
     ResourceEventData,
     SlashCommandData,
     TerminalCommandData,
@@ -1181,6 +1182,7 @@ def _build_session_list_item(
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
+    access: ResolvedAccess | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1227,8 +1229,14 @@ def _build_session_list_item(
     """
     # ``conv.agent_id`` is guaranteed non-None by the caller (sessions
     # only); assert for the type checker without a runtime branch.
+    from omnigent.server.permissions import resolved_level
+
     assert conv.agent_id is not None
-    level = _permission_level_from_grants(user_id, grants, user_is_admin)
+    level = (
+        resolved_level(access)
+        if access is not None
+        else _permission_level_from_grants(user_id, grants, user_is_admin)
+    )
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Per-viewer read tracking, embedded so the client hydrates the unread
     # dots straight from the list (no separate fetch). Built per-user here —

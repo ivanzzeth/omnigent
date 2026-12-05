@@ -274,6 +274,32 @@ class PermissionStore(ABC):
         """
         ...
 
+    def resolve_access_for_sessions(
+        self,
+        user_id: str | None,
+        grants_by_session: dict[str, list[SessionPermission]],
+        is_admin: bool,
+    ) -> dict[str, ResolvedAccess]:
+        """Resolve a list/updates batch from its already-fetched native grants.
+
+        Store injections may apply the same external scope as ``resolve_access``
+        here. No synthetic persisted grants or ownership rows are required.
+        """
+        from omnigent.server.auth import RESERVED_USER_PUBLIC
+
+        return {
+            cid: ResolvedAccess(
+                is_admin=is_admin if user_id is not None else False,
+                user_grant_level=next((g.level for g in grants if g.user_id == user_id), None),
+                public_grant_level=next(
+                    (g.level for g in grants if g.user_id == RESERVED_USER_PUBLIC), None
+                )
+                if user_id is not None
+                else None,
+            )
+            for cid, grants in grants_by_session.items()
+        }
+
     @abstractmethod
     def has_any_grants(self, conversation_id: str) -> bool:
         """Check whether a session has any permission rows at all.

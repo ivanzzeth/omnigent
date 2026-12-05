@@ -3094,6 +3094,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             with self._session("list_conversations_project_scope") as meta_sess:
                 return list(meta_sess.execute(query).scalars())
 
+        def in_project_scope(ids):
+            # Child sessions delegate access to their root session. Scope the
+            # whole tree even when a child has no explicit project metadata.
+            return or_(SqlConversation.id.in_(ids), SqlConversation.root_conversation_id.in_(ids))
+
         readable_members = member_ids(accessible_project_ids) if accessible_project_ids else None
         excluded_members = member_ids(excluded_project_ids) if excluded_project_ids else None
         exact_members = member_ids(project_ids) if project_ids is not None else None
@@ -3180,12 +3185,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
             if qualifying_ids is not None:
-                stmt = stmt.where(SqlConversation.id.in_(qualifying_ids))
+                personal_access = SqlConversation.id.in_(qualifying_ids)
+                stmt = stmt.where(
+                    or_(personal_access, in_project_scope(readable_members))
+                    if readable_members is not None and owned_by is None and not shared_only
+                    else personal_access
+                )
 
             if excluded_members is not None:
-                stmt = stmt.where(SqlConversation.id.not_in(excluded_members))
+                stmt = stmt.where(~in_project_scope(excluded_members))
             if exact_members is not None:
-                stmt = stmt.where(SqlConversation.id.in_(exact_members))
+                stmt = stmt.where(in_project_scope(exact_members))
 
             if acl_pushdown:
                 # Correlated on both PK members so Postgres can drive the
@@ -3204,7 +3214,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .exists()
                     )
                     stmt = stmt.where(
-                        or_(personal_access, SqlConversation.id.in_(readable_members))
+                        or_(personal_access, in_project_scope(readable_members))
                         if readable_members is not None and not shared_only
                         else personal_access
                     )
