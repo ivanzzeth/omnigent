@@ -262,7 +262,7 @@ describe("useConversations project filter", () => {
 describe.each([undefined, "updated_at", "created_at"] as const)(
   "fetchConversationsPage sorting %s",
   (sortBy) => {
-    it.each([undefined, "mine", "shared", "archived"] as const)(
+    it.each([undefined, "all", "mine", "shared", "archived"] as const)(
       "sends explicit visibility for %s",
       async (visibility) => {
         fetchMock.mockResolvedValueOnce(
@@ -308,6 +308,7 @@ describe("useSessionSearch", () => {
     expect(params.get("search_query")).toBe("kestrel");
     expect(params.get("search_scope")).toBe(scope);
     expect(params.get("limit")).toBe("8");
+    expect(params.get("visibility")).toBe("all");
   });
 
   it("does not fetch for an empty query", async () => {

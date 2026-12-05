@@ -13,7 +13,7 @@ import {
 } from "./useConversations";
 
 export function useScopeCache(
-  visibility: "mine" | "shared",
+  visibility: "all" | "mine" | "shared",
   refreshIntervalMs: number | false,
   enabled = true,
   maxRefreshSessions = sidebarConfig.maxRefreshSessions,

@@ -340,6 +340,15 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
 });
 
 describe("filtersFromConversationQueryKey", () => {
+  it("decodes the native All scope for live cache overlays", () => {
+    expect(filtersFromConversationQueryKey(["conversations", "", false, null, "all"])).toEqual({
+      searchQuery: "",
+      includeArchived: false,
+      project: undefined,
+      visibility: "all",
+    });
+  });
+
   it("parses current conversation query keys", () => {
     expect(filtersFromConversationQueryKey(["conversations", "needle", true])).toEqual({
       searchQuery: "needle",

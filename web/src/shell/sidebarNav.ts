@@ -179,11 +179,13 @@ export function sessionBelongsToProject(
   conversation: Conversation,
   project: { id: string | null; name: string },
   viewerId: string | null,
+  includeAccessible = false,
 ): boolean {
   return (
-    isOwnedByViewer(conversation, viewerId) &&
-    ((project.id !== null && conversation.project_id === project.id) ||
-      conversation.labels?.[PROJECT_LABEL_KEY] === project.name)
+    (includeAccessible && project.id !== null && conversation.project_id === project.id) ||
+    (isOwnedByViewer(conversation, viewerId) &&
+      ((project.id !== null && conversation.project_id === project.id) ||
+        conversation.labels?.[PROJECT_LABEL_KEY] === project.name))
   );
 }
 

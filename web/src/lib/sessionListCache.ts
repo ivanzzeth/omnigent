@@ -67,7 +67,7 @@ export interface ConversationListFilters {
    * sessions; ``"shared"`` holds accessible-but-not-owned; ``"archived"`` holds
    * only archived sessions. ``undefined`` is the default all-sessions list.
    */
-  visibility?: "mine" | "shared" | "archived";
+  visibility?: "all" | "mine" | "shared" | "archived";
 }
 
 /**
@@ -167,6 +167,7 @@ export function filtersFromConversationQueryKey(key: readonly unknown[]): Conver
   const visibility = key[4];
   if (
     visibility !== undefined &&
+    visibility !== "all" &&
     visibility !== "mine" &&
     visibility !== "shared" &&
     visibility !== "archived"

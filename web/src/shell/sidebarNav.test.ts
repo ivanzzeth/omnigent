@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
 import {
+  sessionBelongsToProject,
   type ActiveChatOverride,
   bareConversationId,
   computeNextActiveOverride,
@@ -790,4 +791,27 @@ it("orders equal-updated_at rows by id whether or not the order is frozen", () =
   // With the pointer outside, arrival order still must not show through.
   expect(first).toEqual(["c", "b", "a"]);
   expect(sortConversations([c, a, b], null).map((row) => row.id)).toEqual(["c", "b", "a"]);
+});
+
+it("files accessible rows only by exact project ID in All, preserving owned legacy folders", () => {
+  const readOnly = {
+    ...conversation("core-read", "Issue 310", new Date()),
+    project_id: "core-dev",
+    owner: "service",
+    permission_level: 1,
+    labels: { omni_project: "dev" },
+  };
+  const project = { id: "core-dev", name: "dev" };
+  expect(sessionBelongsToProject(readOnly, project, "alice")).toBe(false);
+  expect(sessionBelongsToProject(readOnly, project, "alice", true)).toBe(true);
+  expect(sessionBelongsToProject(readOnly, { id: "other-dev", name: "dev" }, "alice", true)).toBe(
+    false,
+  );
+  expect(
+    sessionBelongsToProject(
+      { ...readOnly, owner: "alice", project_id: undefined },
+      project,
+      "alice",
+    ),
+  ).toBe(true);
 });
