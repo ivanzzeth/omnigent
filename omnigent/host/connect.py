@@ -63,6 +63,7 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    CAP_MANAGED_WORKTREE,
     CAP_PREPARE_REPOSITORY,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
@@ -134,11 +135,11 @@ from omnigent.host.git_worktree import (
     WorktreeError,
     create_worktree,
     list_worktrees,
-    remove_worktree,
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
+from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_auth import (
@@ -1216,7 +1217,7 @@ class HostProcess:
         if repository_root is not None:
             if not repository_root.expanduser().is_absolute():
                 raise ValueError("repository root must be an absolute local path")
-            self._capabilities.append(CAP_PREPARE_REPOSITORY)
+            self._capabilities.extend([CAP_PREPARE_REPOSITORY, CAP_MANAGED_WORKTREE])
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         # One reader per workspace, so its registry keeps state between
@@ -1233,6 +1234,7 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._worktree_leases: dict[int, WorktreeLease] = {}
         from omnigent.host.skills import HostSkillDiscovery
 
         self._skill_discovery = HostSkillDiscovery(self._fetch_skill_bundle)
@@ -1497,6 +1499,12 @@ class HostProcess:
         task.add_done_callback(_release)
         return await asyncio.shield(task)
 
+    def _release_worktree_lease(self, proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
+        if proc.poll() is not None:
+            lease = self._worktree_leases.pop(id(proc), None)
+            if lease is not None:
+                lease.release()
+
     def _alive_runner_ids(self) -> list[str]:
         """Return IDs of runners that are still alive.
 
@@ -1506,7 +1514,8 @@ class HostProcess:
         """
         dead = [rid for rid, handle in self._runners.items() if handle.proc.poll() is not None]
         for rid in dead:
-            self._runners.pop(rid)
+            handle = self._runners.pop(rid)
+            self._release_worktree_lease(handle.proc)
         if dead:
             self._trigger_maintenance("runner_exited_during_reconnect")
         return list(self._runners.keys())
@@ -1904,7 +1913,21 @@ class HostProcess:
                     harness=frame.harness,
                 ),
             )
-            return await self._handle_launch_impl(frame)
+            try:
+                lease = acquire_workspace(
+                    self._repository_root, self._identity.host_id, frame.workspace
+                )
+            except (WorktreeError, OSError, ValueError, KeyError) as exc:
+                return self._launch_failed(frame, str(exc))
+            # Cancellation may hide a spawned process: retain the occupancy marker.
+            result = await self._handle_launch_impl(frame)
+            if lease is not None:
+                handle = self._runners.get(result.runner_id or "")
+                if handle is None:
+                    lease.release()
+                else:
+                    self._worktree_leases[id(handle.proc)] = lease
+            return result
 
     async def _handle_launch_impl(
         self,
@@ -2405,6 +2428,7 @@ class HostProcess:
             raise
         finally:
             if stop_task.done():
+                self._release_worktree_lease(proc)
                 self._trigger_maintenance(reason)
 
     @staticmethod
@@ -2525,6 +2549,7 @@ class HostProcess:
             # an intentional termination, not a crash to report.
             return
         self._runners.pop(runner_id)
+        self._release_worktree_lease(handle.proc)
         self._trigger_maintenance("runner_exited")
         had_connected = None
         if handle.connect_marker is not None:
@@ -3963,6 +3988,24 @@ class HostProcess:
         :returns: Result frame with the worktree path and branch on
             success, or ``status: "failed"`` with an error message.
         """
+        if frame.managed is not None:
+            try:
+                if self._repository_root is None:
+                    raise WorktreeError("managed worktree version unsupported; preserved")
+                managed = ManagedWorktree(
+                    self._repository_root, self._identity.host_id, frame.managed
+                )
+                created_managed = await self._run_host_subprocess_in_thread(
+                    lambda: managed.create(
+                        repo_path=frame.repo_path,
+                        branch_name=frame.branch_name,
+                        base_branch=frame.base_branch,
+                        existing_branch=frame.existing_branch,
+                    )
+                )
+                return HostCreateWorktreeResultFrame(frame.request_id, "ok", **created_managed)
+            except (WorktreeError, OSError, ValueError, KeyError) as exc:
+                return HostCreateWorktreeResultFrame(frame.request_id, "failed", error=str(exc))
         try:
             # Pause the orphan reaper: create_worktree runs git via
             # subprocess.run, whose children are direct children of this host
@@ -4008,31 +4051,29 @@ class HostProcess:
         :returns: Result frame with ``status: "ok"`` on success, or
             ``status: "failed"`` with an error message.
         """
-        try:
-            # Pause the orphan reaper while remove_worktree runs git — see
-            # _handle_create_worktree above and _reap_orphans_once (#1782).
-            with self._host_subprocess_op():
-                await asyncio.to_thread(
-                    remove_worktree,
-                    worktree_path=frame.worktree_path,
-                    branch=frame.branch,
-                    delete_branch=frame.delete_branch,
+        if frame.managed is not None:
+            try:
+                if (
+                    self._repository_root is None
+                    or frame.operation_id is None
+                    or frame.delete_branch
+                ):
+                    raise WorktreeError("managed operation unsupported; preserved")
+                managed = ManagedWorktree(
+                    self._repository_root, self._identity.host_id, frame.managed
                 )
-        except WorktreeError as exc:
-            return HostRemoveWorktreeResultFrame(
-                request_id=frame.request_id,
-                status="failed",
-                error=exc.message,
-            )
-        _logger.info(
-            "Removed worktree %s (delete_branch=%s, branch=%s)",
-            frame.worktree_path,
-            frame.delete_branch,
-            frame.branch,
-        )
+                receipt = await self._run_host_subprocess_in_thread(
+                    lambda: managed.inspect_or_remove(
+                        path=frame.worktree_path,
+                        operation_id=frame.operation_id,
+                        inspect=frame.inspect,
+                    )
+                )
+                return HostRemoveWorktreeResultFrame(frame.request_id, "ok", receipt=receipt)
+            except (WorktreeError, OSError, ValueError, KeyError) as exc:
+                return HostRemoveWorktreeResultFrame(frame.request_id, "failed", error=str(exc))
         return HostRemoveWorktreeResultFrame(
-            request_id=frame.request_id,
-            status="ok",
+            frame.request_id, "failed", error="unknown managed identity; preserved"
         )
 
     async def _handle_list_worktrees(
@@ -4573,6 +4614,8 @@ class HostProcess:
                 handle.proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
+        for handle in self._runners.values():
+            self._release_worktree_lease(handle.proc)
         self._runners.clear()
 
     async def _connect_and_serve(self) -> None:

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
+    CAP_MANAGED_WORKTREE,
     CAP_PREPARE_REPOSITORY,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
@@ -227,6 +228,7 @@ async def create_worktree_on_host(
     branch_name: str,
     base_branch: str | None,
     existing_branch: bool = False,
+    managed: dict[str, object] | None = None,
 ) -> CreatedWorktree:
     """
     Send a ``host.create_worktree`` frame and await the result.
@@ -248,6 +250,8 @@ async def create_worktree_on_host(
         or doesn't respond within :data:`_WORKTREE_TIMEOUT_S`.
     :raises WorktreeProxyError: If the host reports a worktree failure.
     """
+    if managed is not None and CAP_MANAGED_WORKTREE not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support managed worktrees; preserved")
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(
         HostCreateWorktreeFrame(
@@ -256,6 +260,7 @@ async def create_worktree_on_host(
             branch_name=branch_name,
             base_branch=base_branch,
             existing_branch=existing_branch,
+            managed=managed,
         )
     )
     result = await _await_host_worktree_result(
@@ -328,6 +333,43 @@ async def remove_worktree_on_host(
         raise WorktreeProxyError(
             f"worktree removal failed: {result.get('error') or 'host reported no detail'}"
         )
+
+
+async def inspect_or_remove_managed_worktree_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    managed: dict[str, object],
+    worktree_path: str,
+    operation_id: str,
+    inspect: bool = True,
+) -> dict[str, object]:
+    """Use the original tunnel; unsupported/offline Hosts never receive deletion."""
+    if CAP_MANAGED_WORKTREE not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support safe removal; preserved")
+    request_id = secrets.token_hex(8)
+    result = await _await_host_worktree_result(
+        host_registry=host_registry,
+        host_conn=host_conn,
+        pending=host_conn.pending_remove_worktrees,
+        request_id=request_id,
+        frame=encode_host_frame(
+            HostRemoveWorktreeFrame(
+                request_id,
+                worktree_path,
+                managed=managed,
+                operation_id=operation_id,
+                inspect=inspect,
+            )
+        ),
+        op="managed worktree inspection/removal",
+    )
+    receipt = result.get("receipt")
+    if result.get("status") != "ok" or not isinstance(receipt, dict):
+        raise WorktreeProxyError(f"managed worktree preserved: {result.get('error')}")
+    if receipt.get("identity") != managed or receipt.get("operation_id") != operation_id:
+        raise WorktreeProxyError("managed worktree receipt identity mismatch")
+    return receipt
 
 
 async def list_worktrees_on_host(

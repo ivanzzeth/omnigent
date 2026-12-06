@@ -432,7 +432,7 @@ def test_remove_worktree_deletes_dir_and_branch(git_repo: Path) -> None:
     remove_worktree(
         worktree_path=created.worktree_path, branch="feature/login", delete_branch=True
     )
-    # Directory gone (git worktree remove --force ran)...
+    # Clean directory gone (non-force git worktree remove ran)...
     assert not Path(created.worktree_path).exists()
     # ...and the branch deleted (git branch -D ran, after the worktree
     # was removed — git would refuse otherwise).
@@ -773,5 +773,6 @@ def test_failed_pinned_checkout_rolls_back_without_hiding_original_error(
     monkeypatch.setattr(git_worktree_module, "_run_git", fail_checkout)
     with pytest.raises(WorktreeError, match="could not check out validated"):
         create_worktree(repo_path=str(source), branch_name="new")
-    assert _branch_exists(git_repo, "new") is rollback_fails
-    assert len(list_worktrees(repo_path=str(git_repo))) == (2 if rollback_fails else 1)
+    # The incomplete checkout looks dirty to Git; never force-delete during rollback.
+    assert _branch_exists(git_repo, "new")
+    assert len(list_worktrees(repo_path=str(git_repo))) == 2
