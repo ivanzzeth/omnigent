@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -567,9 +568,10 @@ async def test_import_with_unowned_or_unknown_project_is_404(
         assert "Project not found" in response.text
 
 
+@pytest.mark.parametrize("encoding", ["json", "multipart", "multipart_reused"])
 @pytest.mark.parametrize("status", ["failed", "passed", "wrong_generation"])
 async def test_complete_preparation_create_store_init_result_and_api(
-    project_create_client, db_uri, status
+    project_create_client, db_uri, status, encoding
 ):
     from omnigent.server.runner_session_init import RunnerSessionInitializer
     from tests.server.test_runner_session_init import _Client, _Registry
@@ -595,18 +597,40 @@ async def test_complete_preparation_create_store_init_result_and_api(
             ],
         },
     }
-    response = await project_create_client.post(
-        "/v1/sessions",
-        headers=_headers(),
-        json={
-            "agent_id": CUSTOM_AGENT_ID,
-            "workspace": "/task/reviewer",
+    if encoding == "json":
+        response = await project_create_client.post(
+            "/v1/sessions",
+            headers=_headers(),
+            json={
+                "agent_id": CUSTOM_AGENT_ID,
+                "workspace": "/task/reviewer",
+                "preparation_binding": declaration,
+                "labels": {"ordinary": "x" * 600},
+            },
+        )
+    else:
+        bundle = build_agent_bundle(name="preparation-upload")
+        payload = {
             "preparation_binding": declaration,
             "labels": {"ordinary": "x" * 600},
-        },
-    )
+            "workspace": "/task/reviewer",
+        }
+        if encoding == "multipart_reused":
+            warmup = await project_create_client.post(
+                "/v1/sessions",
+                headers=_headers(),
+                data={"metadata": "{}"},
+                files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+            )
+            assert warmup.status_code == 201, warmup.text
+        response = await project_create_client.post(
+            "/v1/sessions",
+            headers=_headers(),
+            data={"metadata": json.dumps(payload)},
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
     assert response.status_code == 201, response.text
-    sid = response.json()["id"]
+    sid = response.json()["id" if encoding == "json" else "session_id"]
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.get_conversation(sid)
     assert conversation.labels["ordinary"] == "x" * 256

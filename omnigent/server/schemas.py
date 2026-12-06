@@ -1909,6 +1909,8 @@ class SessionCreateMetadata(BaseModel):
         valid with ``host_type: "managed"``.
     """
 
+    preparation_binding: PreparationBinding | None = None
+
     inference_configuration_revision: str | None = None
 
     mcp_registry_services: list[McpRegistryServiceId] = Field(default_factory=list, max_length=40)
