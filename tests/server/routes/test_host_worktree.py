@@ -90,7 +90,7 @@ async def host_setup() -> AsyncIterator[HostRegistry]:
             frame_text = await conn.outbound_queue.get()
             if frame_text is None:
                 return
-            frame = decode_host_frame(frame_text)
+            frame = decode_host_frame(frame_text.data)
             sent_frames.append(frame)
             if isinstance(frame, HostCreateWorktreeFrame):
                 fut = conn.pending_create_worktrees.pop(frame.request_id, None)
@@ -112,7 +112,7 @@ async def host_setup() -> AsyncIterator[HostRegistry]:
         conn.outbound_queue.put_nowait(None)
         try:
             await asyncio.wait_for(drain_task, timeout=1.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             drain_task.cancel()
 
 
@@ -302,3 +302,41 @@ async def test_create_worktree_timeout_raises_unavailable(
             base_branch=None,
         )
     assert "did not respond" in exc.value.message
+
+
+async def test_managed_operations_reject_unsupported_host_before_send(host_setup):
+    from omnigent.server.routes._host_worktree import inspect_or_remove_managed_worktree_on_host
+
+    conn = host_setup.get(_HOST_ID)
+    with pytest.raises(WorktreeHostUnavailableError, match="preserved"):
+        await inspect_or_remove_managed_worktree_on_host(
+            host_registry=host_setup,
+            host_conn=conn,
+            managed={"version": 1},
+            worktree_path="/unknown",
+            operation_id="operation",
+        )
+    assert host_setup._sent_frames_for_test == []
+
+
+async def test_managed_removal_uses_original_host_queue_and_receipt(host_setup):
+    from omnigent.host.frames import CAP_MANAGED_WORKTREE
+    from omnigent.server.routes._host_worktree import inspect_or_remove_managed_worktree_on_host
+
+    conn = host_setup.get(_HOST_ID)
+    conn.hello.capabilities.append(CAP_MANAGED_WORKTREE)
+    identity = {"version": 1}
+    receipt = {"identity": identity, "operation_id": "operation", "disk_exists": False}
+    host_setup._remove_reply_for_test.update(status="ok", receipt=receipt)
+    result = await inspect_or_remove_managed_worktree_on_host(
+        host_registry=host_setup,
+        host_conn=conn,
+        managed=identity,
+        worktree_path="/owned",
+        operation_id="operation",
+        inspect=False,
+    )
+    assert result == receipt
+    sent = host_setup._sent_frames_for_test[0]
+    assert isinstance(sent, HostRemoveWorktreeFrame)
+    assert sent.managed == identity and sent.inspect is False

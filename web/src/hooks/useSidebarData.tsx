@@ -1,4 +1,4 @@
-import { replaceEqualDeep } from "@tanstack/react-query";
+import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   useCallback,
@@ -8,6 +8,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import {
+  DEFAULT_SIDEBAR_VIEW,
+  readSidebarViewPreferences,
+  writeSidebarViewPreferences,
+  type SidebarViewPreferences,
+} from "@/lib/sidebarViewPreferences";
 import type { SessionFilter } from "@/lib/sessionFilterPreferences";
 import { dedupeSessionRows, mergeScopeRows, sessionRowsPage } from "@/lib/sidebarData";
 import {
@@ -22,7 +30,9 @@ import { sumPendingApprovals } from "@/lib/inbox";
 import { useCommentInbox } from "./useCommentInbox";
 import {
   usePinnedConversations,
+  PINNED_CONVERSATIONS_KEY,
   type Conversation,
+  type SessionSortBy,
   type useConversations,
 } from "./useConversations";
 import { useScopeCache } from "./useScopeCache";
@@ -33,6 +43,34 @@ export type SidebarListQuery = Pick<
 > & { fetchNextPage: () => unknown; refetch?: () => unknown };
 
 function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
+  const client = useQueryClient();
+  const serverInfo = useServerInfo();
+  const [storedView, setView] = useState(readSidebarViewPreferences);
+  const view = isFeatureEnabled(serverInfo, "sidebar_grouping_ui")
+    ? storedView
+    : DEFAULT_SIDEBAR_VIEW;
+  const sortBy: SessionSortBy = view.ordering === "created" ? "created_at" : "updated_at";
+  const updateView = useCallback(
+    (patch: Partial<SidebarViewPreferences>) => {
+      const next = { ...storedView, ...patch };
+      writeSidebarViewPreferences(next);
+      if (next.ordering !== storedView.ordering) {
+        // Clear the destination snapshots before observers switch to the selected order.
+        for (const queryKey of [["conversations", "", false, null], ["project-sessions"]]) {
+          void client.invalidateQueries({ queryKey, refetchType: "none" });
+          void client.resetQueries({
+            queryKey,
+            predicate: ({ queryKey: key }) =>
+              (key[0] === "conversations" ? key[5] : key[2]) ===
+              (next.ordering === "created" ? "created_at" : undefined),
+          });
+        }
+        void client.resetQueries({ queryKey: PINNED_CONVERSATIONS_KEY });
+      }
+      setView(next);
+    },
+    [storedView, client],
+  );
   const [selectedView, registerView] = useState<SessionFilter | null>(null);
   const viewNeedsShared = selectedView === "all" || selectedView === "shared";
   const sharedActive = config.sharedAvailable && (viewNeedsShared || config.inboxIncludesShared);
@@ -44,6 +82,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     config.maxRefreshSessions,
     selectedView === "mine" || selectedView === "all" ? selectedView : null,
     config.sessionPageSize,
+    sortBy,
   );
   const shared = useScopeCache(
     "shared",
@@ -52,20 +91,47 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     config.maxRefreshSessions,
     viewNeedsShared ? selectedView : null,
     config.sessionPageSize,
+    sortBy,
+  );
+  const allActive = selectedView === "all";
+  const nativeAll = useScopeCache(
+    "all",
+    config.mineRefreshMs,
+    allActive,
+    config.maxRefreshSessions,
+    allActive ? "all" : null,
+    config.sessionPageSize,
+    sortBy,
+  );
+  const allRows = useMemo(
+    () => (allActive ? (nativeAll.data?.pages.flatMap((p) => p.data) ?? []) : []),
+    [nativeAll.data, allActive],
   );
   const pinned = usePinnedConversations(pinsIncludeShared, config.pinCap);
   const [folders, setFolders] = useState<Map<string, Conversation[]>>(() => new Map());
-  const registerFolder = useCallback((name: string, rows: Conversation[] | null) => {
-    setFolders((previous) => {
-      if (rows === null && !previous.has(name)) return previous;
-      if (rows !== null && replaceEqualDeep(previous.get(name), rows) === previous.get(name))
-        return previous;
-      const next = new Map(previous);
-      if (rows === null) next.delete(name);
-      else next.set(name, rows);
-      return next;
-    });
-  }, []);
+  const [accessibleFolders, setAccessibleFolders] = useState<Set<string>>(() => new Set());
+  const registerFolder = useCallback(
+    (name: string, rows: Conversation[] | null, visibility: "mine" | "all" = "mine") => {
+      setAccessibleFolders((previous) => {
+        const accessible = rows !== null && visibility === "all";
+        if (previous.has(name) === accessible) return previous;
+        const next = new Set(previous);
+        if (accessible) next.add(name);
+        else next.delete(name);
+        return next;
+      });
+      setFolders((previous) => {
+        if (rows === null && !previous.has(name)) return previous;
+        if (rows !== null && replaceEqualDeep(previous.get(name), rows) === previous.get(name))
+          return previous;
+        const next = new Map(previous);
+        if (rows === null) next.delete(name);
+        else next.set(name, rows);
+        return next;
+      });
+    },
+    [],
+  );
   const mineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
   const sharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
@@ -73,7 +139,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const pinnedRows = pinned.data?.conversations;
   const viewerId = useViewerId();
-  const loadedRows = useMemo(
+  const scopedRows = useMemo(
     () =>
       dedupeSessionRows([
         ...(pinnedRows ?? []),
@@ -85,12 +151,23 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       ]).filter((row) => !row.archived),
     [mineRows, sharedRows, pinnedRows, folders, sharedActive, viewerId],
   );
+  const loadedRows = useMemo(
+    () =>
+      dedupeSessionRows([
+        ...scopedRows,
+        ...allRows,
+        ...[...folders.entries()]
+          .filter(([name]) => accessibleFolders.has(name))
+          .flatMap(([, rows]) => rows),
+      ]).filter((row) => !row.archived),
+    [scopedRows, allRows, folders, accessibleFolders],
+  );
   const inboxRows = useMemo(
     () =>
       config.inboxIncludesShared
-        ? loadedRows
-        : loadedRows.filter((row) => sessionVisibility(row, viewerId) === "mine"),
-    [loadedRows, config.inboxIncludesShared, viewerId],
+        ? scopedRows
+        : scopedRows.filter((row) => sessionVisibility(row, viewerId) === "mine"),
+    [scopedRows, config.inboxIncludesShared, viewerId],
   );
   const comments = useCommentInbox(inboxRows);
   const inboxCount = sumPendingApprovals(inboxRows) + comments.items.length;
@@ -106,6 +183,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         sharedActive && shared.hasNextPage,
         mineCursor,
         sharedCursor,
+        sortBy,
       ),
     [
       mineRows,
@@ -115,6 +193,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       sharedActive,
       mineCursor,
       sharedCursor,
+      sortBy,
     ],
   );
   const hasNextPage = mine.hasNextPage || (sharedActive && shared.hasNextPage);
@@ -134,7 +213,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
         : undefined,
     [mine.data, shared.data, sharedActive, merged.rows, hasNextPage],
   );
-  const all: SidebarListQuery = {
+  const ownedAndShared: SidebarListQuery = {
     data: allData,
     hasNextPage,
     fetchNextPage,
@@ -148,13 +227,18 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   };
   const loadedData = useMemo(
     () =>
-      mine.data !== undefined || (sharedActive && shared.data !== undefined)
+      (allActive && nativeAll.data !== undefined) ||
+      mine.data !== undefined ||
+      (sharedActive && shared.data !== undefined)
         ? { pages: [sessionRowsPage(loadedRows)], pageParams: [undefined] }
         : undefined,
-    [mine.data, shared.data, sharedActive, loadedRows],
+    [allActive, nativeAll.data, mine.data, shared.data, sharedActive, loadedRows],
   );
   return {
     config,
+    view,
+    updateView,
+    sortBy,
     identityReady,
     sharedAvailable: config.sharedAvailable,
     sharedActive,
@@ -163,8 +247,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     pinsIncludeShared,
     mine,
     shared,
-    all,
-    inbox: config.inboxIncludesShared ? all : mine,
+    all: allActive ? nativeAll : ownedAndShared,
+    inbox: config.inboxIncludesShared ? ownedAndShared : mine,
     pinned,
     loadedRows,
     loadedData,

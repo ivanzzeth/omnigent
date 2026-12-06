@@ -340,6 +340,15 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
 });
 
 describe("filtersFromConversationQueryKey", () => {
+  it("decodes the native All scope for live cache overlays", () => {
+    expect(filtersFromConversationQueryKey(["conversations", "", false, null, "all"])).toEqual({
+      searchQuery: "",
+      includeArchived: false,
+      project: undefined,
+      visibility: "all",
+    });
+  });
+
   it("parses current conversation query keys", () => {
     expect(filtersFromConversationQueryKey(["conversations", "needle", true])).toEqual({
       searchQuery: "needle",
@@ -355,6 +364,12 @@ describe("filtersFromConversationQueryKey", () => {
       includeArchived: true,
       project: "Design",
     });
+  });
+
+  it("accepts creation-order caches for live updates and optimistic mutations", () => {
+    expect(
+      filtersFromConversationQueryKey(["conversations", "", false, null, "mine", "created_at"]),
+    ).toEqual({ searchQuery: "", includeArchived: false, project: undefined, visibility: "mine" });
   });
 
   it("rejects non-canonical conversation query keys", () => {

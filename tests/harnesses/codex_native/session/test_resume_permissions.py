@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -49,9 +50,11 @@ def test_clear_bridge_state_removes_stale_runtime_state(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("retain_client", [False, True])
+@pytest.mark.parametrize("model_provider", [None, "omnigent_databricks"])
 def test_preload_codex_thread_for_resume_manages_subscription(
     monkeypatch: pytest.MonkeyPatch,
     retain_client: bool,
+    model_provider: str | None,
 ) -> None:
     """
     Preloading uses Codex ``thread/resume`` before bridge state is exposed.
@@ -92,6 +95,7 @@ def test_preload_codex_thread_for_resume_manages_subscription(
                 'approvals_reviewer="auto_review"',
             ],
             retain_client=retain_client,
+            model_provider=model_provider,
         )
     )
 
@@ -105,6 +109,7 @@ def test_preload_codex_thread_for_resume_manages_subscription(
                 "permissions": ":danger-full-access",
                 "approvalPolicy": "never",
                 "approvalsReviewer": "auto_review",
+                **({"modelProvider": model_provider} if model_provider is not None else {}),
             },
         )
     ]
@@ -172,6 +177,19 @@ def test_preload_codex_thread_closes_client_on_failure(
         ),
         (
             codex_native_app_server.CodexAppServerResponseError(
+                {
+                    "code": -32600,
+                    "message": (
+                        "invalid paginated history lineage for "
+                        "019e96aa-0be2-7343-8d3b-6f914d60936d: "
+                        "source rollout is not paginated"
+                    ),
+                }
+            ),
+            True,
+        ),
+        (
+            codex_native_app_server.CodexAppServerResponseError(
                 {"code": -32603, "message": "internal error: something unrelated"}
             ),
             False,
@@ -187,7 +205,8 @@ def test_preload_codex_thread_closes_client_on_failure(
 )
 def test_is_unreadable_thread_error(exc: BaseException, expected: bool) -> None:
     """
-    Only codex's thread-store read failure counts as an unreadable thread.
+    Only codex's thread-store read failure and its unpaginated-lineage
+    rejection count as an unreadable thread.
 
     A refused resume (another writer holds the thread) and a plain runtime
     error must keep failing loud rather than silently starting a fresh thread.
@@ -580,3 +599,60 @@ def test_remote_resume_preserves_settings_not_applied_by_preload(args: tuple[str
         thread_id="thread_test",
         remote_url="ws://127.0.0.1:9876",
     ) == [*args, "resume", "--remote", "ws://127.0.0.1:9876", "thread_test"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (None, None),
+        (("--sandbox", "read-only"), None),
+        (("-c", 'default_permissions="restricted"'), "restricted"),
+        (("--sandbox", "workspace-write", "-c", 'default_permissions="restricted"'), "restricted"),
+        (("-c", 'default_permissions=":read-only"'), ":read-only"),
+    ],
+)
+async def test_fresh_permissions_only_apply_original_launch_selection(
+    args: tuple[str, ...] | None,
+    expected: str | None,
+) -> None:
+    client = AsyncMock(spec=codex_native_app_server.CodexAppServerClient)
+    await codex_native_app_server.apply_codex_fresh_thread_permissions(client, "fresh", args)
+    if expected is None:
+        client.request.assert_not_awaited()
+    else:
+        client.request.assert_awaited_once_with(
+            "thread/settings/update", {"threadId": "fresh", "permissions": expected}
+        )
+    client.connect.assert_not_awaited()
+    client.close.assert_not_awaited()  # The fresh lifecycle owns its connected listener.
+
+
+@pytest.mark.parametrize(
+    "failure", [ValueError("unknown profile"), ConnectionError("disconnected")]
+)
+async def test_fresh_permissions_propagate_native_errors(failure: Exception) -> None:
+    client = AsyncMock(spec=codex_native_app_server.CodexAppServerClient)
+    client.request.side_effect = failure
+    with pytest.raises(type(failure), match=str(failure)):
+        await codex_native_app_server.apply_codex_fresh_thread_permissions(
+            client, "fresh", ("-c", 'default_permissions="restricted"')
+        )
+    client.request.assert_awaited_once()
+    client.close.assert_not_awaited()
+
+
+async def test_fresh_permissions_update_timeout_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = AsyncMock(spec=codex_native_app_server.CodexAppServerClient)
+
+    async def stalled(*_args: object) -> None:
+        await asyncio.Event().wait()
+
+    client.request.side_effect = stalled
+    monkeypatch.setattr(codex_native_app_server, "_THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(TimeoutError):
+        await codex_native_app_server.apply_codex_fresh_thread_permissions(
+            client, "fresh", ("-c", 'default_permissions="restricted"')
+        )
+    client.close.assert_not_awaited()

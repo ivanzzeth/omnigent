@@ -47,6 +47,7 @@ def _to_response(project: Project) -> dict[str, Any]:
         "created_at": project.created_at,
         "updated_at": project.updated_at,
         "config": project.config,
+        "session_list_visibility": project.session_list_visibility,
     }
 
 

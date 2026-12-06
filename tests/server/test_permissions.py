@@ -73,6 +73,15 @@ class _StubPermissionStore:
         """Return whether ``user_id`` is in the admin set."""
         return user_id in self._admins
 
+    def resolve_access(self, user_id, conversation_id):
+        own = self.get(user_id, conversation_id) if user_id is not None else None
+        public = self.get(RESERVED_USER_PUBLIC, conversation_id) if user_id is not None else None
+        return ResolvedAccess(
+            is_admin=user_id in self._admins,
+            user_grant_level=own.level if own else None,
+            public_grant_level=public.level if public else None,
+        )
+
     # -- helpers for test setup --
 
     def add_grant(self, user_id: str, conversation_id: str, level: int) -> None:
@@ -940,21 +949,13 @@ def test_resolved_allows_public_grant_satisfies_access() -> None:
     assert resolved_allows(access, LEVEL_EDIT) is False
 
 
-def test_resolved_level_prefers_user_grant_over_public() -> None:
-    """The displayed level is the user's own grant, NOT a higher public one.
-
-    This is the asymmetry between access and displayed level: with a low
-    user grant and a higher public grant, ``resolved_allows`` is satisfied
-    by the public grant, but ``resolved_level`` reports the user's own
-    grant — exactly matching ``get_permission_level`` so the combined
-    helper does not change the displayed level.
-    """
+def test_resolved_level_caps_corrupt_public_grant() -> None:
+    """A malformed public Manage grant cannot bypass the default Read ceiling."""
     access = ResolvedAccess(
         is_admin=False, user_grant_level=LEVEL_READ, public_grant_level=LEVEL_MANAGE
     )
-    # Access at EDIT is granted via the public (manage) grant ...
-    assert resolved_allows(access, LEVEL_EDIT) is True
-    # ... but the level shown to the UI is the user's own read grant.
+    assert resolved_allows(access, LEVEL_EDIT) is False
+    assert resolved_allows(access, LEVEL_MANAGE) is False
     assert resolved_level(access) == LEVEL_READ
 
 
@@ -969,3 +970,23 @@ def test_resolved_level_none_when_no_access() -> None:
     access = ResolvedAccess(is_admin=False, user_grant_level=None, public_grant_level=None)
     assert resolved_level(access) is None
     assert resolved_allows(access, LEVEL_READ) is False
+
+
+def test_scoped_resolution_cannot_be_bypassed_by_unscoped_admin(
+    perm_store, conv_store, monkeypatch
+):
+    perm_store.add_admin("admin@example.com")
+    conv_store.add(_make_conversation("managed"))
+    monkeypatch.setattr(
+        perm_store, "resolve_access", lambda user, cid: ResolvedAccess(False, LEVEL_READ, None)
+    )
+    assert check_session_access("admin@example.com", "managed", LEVEL_READ, perm_store, conv_store)
+    assert not check_session_access(
+        "admin@example.com", "managed", LEVEL_OWNER, perm_store, conv_store
+    )
+    monkeypatch.setattr(
+        perm_store, "resolve_access", lambda user, cid: ResolvedAccess(False, None, None)
+    )
+    assert not check_session_access(
+        "admin@example.com", "managed", LEVEL_READ, perm_store, conv_store
+    )

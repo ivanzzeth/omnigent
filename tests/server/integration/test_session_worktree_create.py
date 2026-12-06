@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,8 +23,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.host.frames import (
+    HOST_CAPABILITIES,
     HostCreateWorktreeFrame,
     HostHelloFrame,
+    HostLaunchRunnerFrame,
     HostRemoveWorktreeFrame,
     HostStatFrame,
     decode_host_frame,
@@ -31,6 +34,7 @@ from omnigent.host.frames import (
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
 from omnigent.stores.host_store import HostStore
+from tests._helpers.session import bundle_files
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -61,11 +65,131 @@ class _HostCapture:
 
     create: list[HostCreateWorktreeFrame] = field(default_factory=list)
     remove: list[HostRemoveWorktreeFrame] = field(default_factory=list)
+    launches: list[HostLaunchRunnerFrame] = field(default_factory=list)
 
 
 # Factory yielded by the ``register_worktree_host`` fixture:
 # register(*, create_status=, create_error=) -> _HostCapture.
 RegisterHost = Callable[..., _HostCapture]
+
+
+def _worktree_bundle() -> bytes:
+    return bundle_files(
+        {
+            "config.yaml": json.dumps(
+                {
+                    "spec_version": 1,
+                    "name": "worktree-bundle",
+                    "executor": {"type": "omnigent", "config": {"harness": "claude-sdk"}},
+                    "prompt": "Worktree fixture",
+                }
+            ).encode()
+        }
+    )
+
+
+@pytest.mark.parametrize("mode", ["create", "existing_branch", "existing_worktree"])
+async def test_bundle_worktree_and_reused_upload(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    mode: str,
+) -> None:
+    cap = register_worktree_host()
+    git = {"branch_name": "feature/bundle"}
+    if mode != "create":
+        git[mode] = True
+    bundle = _worktree_bundle()
+    agent_ids = []
+    for _ in range(2):
+        response = await client.post(
+            "/v1/sessions",
+            data={
+                "metadata": json.dumps(
+                    {
+                        "host_id": _HOST_ID,
+                        "workspace": _SOURCE_REPO,
+                        "git": git,
+                    }
+                )
+            },
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
+        assert response.status_code == 201, response.text
+        agent_ids.append(response.json()["agent_id"])
+        snapshot = (await client.get("/v1/sessions/" + response.json()["session_id"])).json()
+        assert snapshot["git_branch"] == "feature/bundle"
+        assert snapshot["workspace"] == (
+            _SOURCE_REPO
+            if mode == "existing_worktree"
+            else _SOURCE_REPO + "-worktrees/feature-bundle"
+        )
+    assert agent_ids[0] == agent_ids[1]
+    assert len(cap.create) == (0 if mode == "existing_worktree" else 2)
+
+
+@pytest.mark.parametrize("mode", ["create", "existing_branch", "existing_worktree"])
+async def test_bundle_worktree_persistence_failure(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from omnigent.server.routes.sessions import routes_core
+
+    cap = register_worktree_host()
+    git = {"branch_name": "feature/bundle-failure"}
+    if mode != "create":
+        git[mode] = True
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("bundle persistence failed")
+
+    monkeypatch.setattr(routes_core, "_create_session_from_bundle", fail)
+    with pytest.raises(RuntimeError, match="bundle persistence failed"):
+        await client.post(
+            "/v1/sessions",
+            data={
+                "metadata": json.dumps(
+                    {
+                        "host_id": _HOST_ID,
+                        "workspace": _SOURCE_REPO,
+                        "git": git,
+                    }
+                )
+            },
+            files={"bundle": ("agent.tar.gz", _worktree_bundle(), "application/gzip")},
+        )
+    assert len(cap.remove) == (0 if mode == "existing_worktree" else 1)
+    if cap.remove:
+        assert cap.remove[0].delete_branch == (mode == "create")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"host_id": None}, {"parent_session_id": "another"}, {"git": {"branch_name": "../invalid"}}],
+)
+async def test_bundle_git_rejects_invalid_metadata_before_host(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    overrides: dict[str, Any],
+) -> None:
+    cap = register_worktree_host()
+    response = await client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {
+                    "host_id": _HOST_ID,
+                    "workspace": _SOURCE_REPO,
+                    "git": {"branch_name": "valid"},
+                    **overrides,
+                }
+            )
+        },
+        files={"bundle": ("agent.tar.gz", _worktree_bundle(), "application/gzip")},
+    )
+    assert response.status_code == 400, response.text
+    assert not cap.create and not cap.launches
 
 
 @pytest_asyncio.fixture()
@@ -97,12 +221,18 @@ async def register_worktree_host(
         create_status: str = "ok",
         create_error: str | None = None,
         workspace: str | None = None,
+        capabilities: list[str] | None = None,
     ) -> _HostCapture:
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
             host_id=_HOST_ID,
             ws=_FakeWebSocket(),  # type: ignore[arg-type] — duck-typed
-            hello=HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="wt-host"),
+            hello=HostHelloFrame(
+                version="0.1.0-test",
+                frame_protocol_version=1,
+                name="wt-host",
+                capabilities=HOST_CAPABILITIES if capabilities is None else capabilities,
+            ),
             owner=RESERVED_USER_LOCAL,
         )
         cap = _HostCapture()
@@ -113,7 +243,7 @@ async def register_worktree_host(
                 frame_text = await conn.outbound_queue.get()
                 if frame_text is None:
                     return
-                frame = decode_host_frame(frame_text)
+                frame = decode_host_frame(frame_text.data)
                 if isinstance(frame, HostStatFrame):
                     fut = conn.pending_stats.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
@@ -155,6 +285,11 @@ async def register_worktree_host(
                     fut = conn.pending_remove_worktrees.pop(frame.request_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result({"status": "ok", "error": None})
+                elif isinstance(frame, HostLaunchRunnerFrame):
+                    cap.launches.append(frame)
+                    fut = conn.pending_launches.pop(frame.request_id, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result({"status": "launched", "error": None})
 
         conn._drain_task_for_test = asyncio.create_task(_drain())  # type: ignore[attr-defined]
         conns.append(conn)
@@ -230,6 +365,12 @@ async def test_create_passes_branch_and_base_branch_to_host(
     assert body["git_branch"] == "feature/login"
     assert body["workspace"] == f"{_SOURCE_REPO}-worktrees/feature-login"
 
+    rejected = await _create_git_session(
+        client, agent["id"], {"branch_name": "no-profile", "allow_metadata_write": True}
+    )
+    assert rejected.status_code == 400 and "explicit permissions profile" in rejected.text
+    assert len(cap.create) == 1
+
 
 async def test_create_without_base_branch_sends_none(
     register_worktree_host: RegisterHost,
@@ -284,9 +425,12 @@ async def test_create_with_invalid_base_branch_fails_400(
     assert "base branch does not exist" in body["error"]["message"]
 
 
+@pytest.mark.parametrize("select_registry", [False, True])
 async def test_create_with_existing_worktree_persists_without_creating(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,
+    app: FastAPI,
+    select_registry: bool,
 ) -> None:
     """Starting in an existing worktree persists its branch, creates nothing.
 
@@ -297,6 +441,23 @@ async def test_create_with_existing_worktree_persists_without_creating(
     """
     cap = register_worktree_host()
     agent = await create_test_agent(client, name="wt-existing-agent")
+    if select_registry:
+        from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+
+        app.state.mcp_registry = McpRegistry(
+            McpRegistryConfig(
+                services=[
+                    McpService(
+                        id="tracker",
+                        title="Tracker",
+                        url="https://example.test/mcp",
+                        auth="none",
+                        tools=["read_ticket"],
+                    )
+                ]
+            ),
+            None,
+        )
 
     resp = await client.post(
         "/v1/sessions",
@@ -305,6 +466,7 @@ async def test_create_with_existing_worktree_persists_without_creating(
             "host_id": _HOST_ID,
             "workspace": _SOURCE_REPO,
             "git": {"branch_name": "feature/existing", "existing_worktree": True},
+            **({"mcp_registry_services": ["tracker"]} if select_registry else {}),
         },
     )
     assert resp.status_code == 201, resp.text
@@ -315,8 +477,15 @@ async def test_create_with_existing_worktree_persists_without_creating(
     # The existing worktree's branch is persisted; the workspace is the
     # supplied directory verbatim (no worktree-path rewrite).
     body = resp.json()
+    assert body["agent_id"] == agent["id"]
     assert body["git_branch"] == "feature/existing"
     assert body["workspace"] == _SOURCE_REPO
+    if select_registry:
+        assert body["labels"]["omnigent.mcp_service.tracker"] == "1"
+        selected = await client.get(f"/v1/sessions/{body['id']}/agent")
+        assert selected.status_code == 200, selected.text
+        assert selected.json()["mcp_servers"][0]["name"] == "tracker"
+        assert selected.json()["mcp_servers"][0]["url"] is None
 
 
 async def test_create_with_invalid_existing_worktree_branch_fails_400(
@@ -493,7 +662,8 @@ async def test_create_preserves_selected_subdirectory(
             "agent_id": agent["id"],
             "host_id": _HOST_ID,
             "workspace": f"{_SOURCE_REPO}/packages/app",
-            "git": {"branch_name": "worktree-1234abcd"},
+            "terminal_launch_args": ["-c", 'default_permissions="git"'],
+            "git": {"branch_name": "worktree-1234abcd", "allow_metadata_write": True},
         },
     )
     assert response.status_code == 201, response.text
@@ -511,6 +681,18 @@ async def test_create_preserves_selected_subdirectory(
         f"{_SOURCE_REPO}-worktrees/worktree-1234abcd"
     )
 
+    assert detail.json()["git_metadata_grant"] == {
+        "permissions_profile": "git",
+        "allow_metadata_write": True,
+        "source_workspace": f"{_SOURCE_REPO}/packages/app",
+        "worktree_workspace": workspace,
+        "host_id": _HOST_ID,
+        "branch": "worktree-1234abcd",
+    }
+
+    rejected = await client.post(f"/v1/sessions/{response.json()['id']}/fork", json={})
+    assert rejected.status_code == 400 and "cannot be forked" in rejected.text
+
 
 async def test_create_rejects_forged_worktree_identity(
     client: httpx.AsyncClient,
@@ -524,3 +706,184 @@ async def test_create_rejects_forged_worktree_identity(
         json={"agent_id": agent["id"], "labels": {WORKTREE_ROOT_LABEL_KEY: "forged"}},
     )
     assert response.status_code == 400, response.text
+
+
+async def test_registry_create_persists_overrides_and_worktree_atomically(
+    register_worktree_host, client, app, monkeypatch
+):
+    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
+    from omnigent.server.routes._host_worktree import (
+        WORKTREE_ROOT_LABEL_KEY,
+        worktree_root_fingerprint,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    app.state.mcp_registry = McpRegistry(
+        McpRegistryConfig(
+            services=[
+                McpService(
+                    id="tracker",
+                    title="Tracker",
+                    url="https://example.test/mcp",
+                    auth="none",
+                    tools=["read_ticket"],
+                )
+            ]
+        ),
+        None,
+    )
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="registry-worktree-atomic")
+    persisted = []
+    original_create = SqlAlchemyConversationStore.create_conversation
+
+    def capture(self, **kwargs):
+        result = original_create(self, **kwargs)
+        persisted.append((kwargs, self.get_conversation(result.id)))
+        return result
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "create_conversation", capture)
+    overrides = {
+        "cost_control_mode_override": "off",
+        "subagent_routing_override": "off",
+        "harness_override": "openai-agents",
+    }
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "git": {"branch_name": "feature/registry"},
+            "mcp_registry_services": ["tracker"],
+            **overrides,
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert len(cap.create) == len(persisted) == 1
+    assert not cap.remove
+    initial, stored = persisted[0]
+    assert stored.id == response.json()["id"]
+    workspace = f"{_SOURCE_REPO}-worktrees/feature-registry"
+    for key, value in {
+        "agent_id": agent["id"],
+        "host_id": _HOST_ID,
+        "workspace": workspace,
+        "git_branch": "feature/registry",
+        **overrides,
+    }.items():
+        assert initial[key] == value
+        assert getattr(stored, key) == value
+    assert initial["labels"] == stored.labels
+    assert stored.labels["omnigent.mcp_service.tracker"] == "1"
+    assert stored.labels[WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(workspace)
+
+
+@pytest.mark.parametrize("allow_metadata_write", [None, False, True])
+@pytest.mark.parametrize("bind", [False, True])
+async def test_bundle_git_metadata_grant_new_and_cached(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    allow_metadata_write: bool | None,
+    bind: bool,
+) -> None:
+    """Only this request grants; cached bundle identity cannot reuse another grant."""
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    register_worktree_host()
+    bundle = bundle_files(
+        {
+            "config.yaml": json.dumps(
+                {
+                    "spec_version": 1,
+                    "name": "grant-bundle",
+                    "executor": {"type": "omnigent", "config": {"harness": "codex-native"}},
+                    "prompt": "No input is submitted",
+                }
+            ).encode()
+        }
+    )
+    agents = []
+    for index in range(2):
+        branch, profile = f"feature/grant-{index}", f"git-{index}"
+        git: dict[str, Any] = {"branch_name": branch, "existing_worktree": bind}
+        if allow_metadata_write is not None:
+            git["allow_metadata_write"] = allow_metadata_write
+        metadata = {
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "terminal_launch_args": ["-c", f'default_permissions="{profile}"'],
+            "git": git,
+        }
+        response = await client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(metadata)},
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
+        assert response.status_code == 201, response.text
+        session_id = response.json()["session_id"]
+        agents.append(response.json()["agent_id"])
+        detail = await client.get(f"/v1/sessions/{session_id}")
+        expected = (
+            {
+                "allow_metadata_write": True,
+                "permissions_profile": profile,
+                "source_workspace": _SOURCE_REPO,
+                "worktree_workspace": _SOURCE_REPO
+                if bind
+                else f"{_SOURCE_REPO}-worktrees/feature-grant-{index}",
+                "host_id": _HOST_ID,
+                "branch": branch,
+            }
+            if allow_metadata_write
+            else None
+        )
+        assert detail.json()["git_metadata_grant"] == expected
+        stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert stored is not None
+        assert (
+            stored.git_metadata_grant.model_dump() if stored.git_metadata_grant else None
+        ) == expected
+        snapshot = build_runner_session_init_payload(stored, server_version="test")[
+            "session_init"
+        ]["snapshot"]
+        assert snapshot["git_metadata_grant"] == expected
+    assert agents[0] == agents[1]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"terminal_launch_args": None},
+        {"host_id": None},
+        {"host_id": "f" * 32},
+        {"workspace": "https://example.invalid/repo"},
+        {"parent_session_id": "fixture-parent"},
+        {"git_metadata_grant": {"allow_metadata_write": True}},
+        {"session_state": {"git_metadata_grant": {"allow_metadata_write": True}}},
+    ],
+)
+async def test_bundle_git_grant_rejects_before_worktree(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+    override: dict[str, Any],
+) -> None:
+    """Untrusted/incomplete authority cannot create a worktree or agent row."""
+    cap = register_worktree_host()
+    metadata = {
+        "host_id": _HOST_ID,
+        "workspace": _SOURCE_REPO,
+        "terminal_launch_args": ["-c", 'default_permissions="git"'],
+        "git": {"branch_name": "grant", "allow_metadata_write": True},
+        **override,
+    }
+    response = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps(metadata)},
+        files={"bundle": ("agent.tar.gz", _worktree_bundle(), "application/gzip")},
+    )
+    assert response.status_code in (400, 404), response.text
+    assert not cap.create and not cap.launches
+    assert (await client.get("/v1/agents")).json()["data"] == []

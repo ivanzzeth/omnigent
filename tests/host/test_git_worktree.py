@@ -263,10 +263,54 @@ def test_create_worktree_from_base_branch(git_repo: Path) -> None:
     assert _rev_parse(Path(created.worktree_path)) != _rev_parse(git_repo, "main")
 
 
-def test_create_worktree_unknown_base_branch_fails(git_repo: Path) -> None:
+def test_create_worktree_fetches_unseen_full_commit(git_repo: Path, tmp_path: Path) -> None:
+    """A reviewer clone fetches a commit pushed after that clone was created."""
+    origin = tmp_path / "origin.git"
+    reviewer = tmp_path / "reviewer"
+    _git(tmp_path, "clone", "--bare", str(git_repo), str(origin))
+    _git(tmp_path, "clone", str(origin), str(reviewer))
+    _git(git_repo, "remote", "add", "origin", str(origin))
+    _git(git_repo, "checkout", "-b", "review-head")
+    (git_repo / "later.txt").write_text("review commit")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-m", "review head")
+    _git(git_repo, "push", "origin", "review-head")
+    head = _rev_parse(git_repo)
+    assert (
+        git_worktree_module._run_git(["cat-file", "-e", head], cwd=str(reviewer)).returncode != 0
+    )
+    with patch.object(git_worktree_module, "_run_git", wraps=git_worktree_module._run_git) as run:
+        created = create_worktree(repo_path=str(reviewer), branch_name="review", base_branch=head)
+    assert sum(call.args[0] == ["fetch"] for call in run.call_args_list) == 1
+    assert _rev_parse(Path(created.worktree_path)) == head
+    remove_worktree(worktree_path=created.worktree_path, branch="review", delete_branch=True)
+    assert _worktree_count(reviewer) == 1
+
+
+@pytest.mark.parametrize("base", ["main", "commit", "tag"])
+def test_create_worktree_present_commit_needs_no_fetch(git_repo: Path, base: str) -> None:
+    """Local branch, full commit and annotated tag resolve without contacting a remote."""
+    if base == "commit":
+        base = _rev_parse(git_repo)
+    elif base == "tag":
+        _git(git_repo, "tag", "-a", "local-tag", "-m", "local tag")
+        base = "local-tag"
+    with patch.object(git_worktree_module, "_run_git", wraps=git_worktree_module._run_git) as run:
+        created = create_worktree(repo_path=str(git_repo), branch_name="local", base_branch=base)
+    assert not any(call.args[0] == ["fetch"] for call in run.call_args_list)
+    assert _rev_parse(Path(created.worktree_path)) == _rev_parse(git_repo)
+
+
+@pytest.mark.parametrize("base", ["missing-name", "missing-commit", "blob"])
+def test_create_worktree_unknown_base_branch_fails(git_repo: Path, base: str) -> None:
     """An unresolvable base ref fails loud (after the best-effort fetch)."""
+    base = {
+        "missing-name": "nope-not-a-branch",
+        "missing-commit": "0" * 40,
+        "blob": _rev_parse(git_repo, "HEAD:README.md"),
+    }[base]
     with pytest.raises(WorktreeError) as exc:
-        create_worktree(repo_path=str(git_repo), branch_name="x", base_branch="nope-not-a-branch")
+        create_worktree(repo_path=str(git_repo), branch_name="x", base_branch=base)
     # Proves _ensure_base_resolvable rejects rather than silently
     # branching from HEAD when the requested base is missing.
     assert "base branch does not exist" in exc.value.message
@@ -388,7 +432,7 @@ def test_remove_worktree_deletes_dir_and_branch(git_repo: Path) -> None:
     remove_worktree(
         worktree_path=created.worktree_path, branch="feature/login", delete_branch=True
     )
-    # Directory gone (git worktree remove --force ran)...
+    # Clean directory gone (non-force git worktree remove ran)...
     assert not Path(created.worktree_path).exists()
     # ...and the branch deleted (git branch -D ran, after the worktree
     # was removed — git would refuse otherwise).
@@ -729,5 +773,6 @@ def test_failed_pinned_checkout_rolls_back_without_hiding_original_error(
     monkeypatch.setattr(git_worktree_module, "_run_git", fail_checkout)
     with pytest.raises(WorktreeError, match="could not check out validated"):
         create_worktree(repo_path=str(source), branch_name="new")
-    assert _branch_exists(git_repo, "new") is rollback_fails
-    assert len(list_worktrees(repo_path=str(git_repo))) == (2 if rollback_fails else 1)
+    # The incomplete checkout looks dirty to Git; never force-delete during rollback.
+    assert _branch_exists(git_repo, "new")
+    assert len(list_worktrees(repo_path=str(git_repo))) == 2

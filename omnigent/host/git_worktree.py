@@ -367,7 +367,8 @@ def _ensure_base_resolvable(repo_root: str, base_branch: str) -> None:
     # rev-parse treats args after "--" as pathspecs, not revs.
     if (
         _run_git(
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{base_branch}^{{commit}}"],
+            cwd=repo_root,
         ).returncode
         == 0
     ):
@@ -376,7 +377,8 @@ def _ensure_base_resolvable(repo_root: str, base_branch: str) -> None:
     _run_git(["fetch"], cwd=repo_root)
     if (
         _run_git(
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{base_branch}^{{commit}}"],
+            cwd=repo_root,
         ).returncode
         != 0
     ):
@@ -586,7 +588,7 @@ def remove_worktree(
 ) -> None:
     """Remove a git worktree and optionally delete its branch.
 
-    Removes the directory with ``--force``, then (if requested) deletes
+    Removes a clean directory without force, then (if requested) deletes
     the branch — in that order, since git refuses to delete a branch
     still checked out in a linked worktree. ``git worktree remove``
     refuses to remove the main work tree.
@@ -612,7 +614,7 @@ def remove_worktree(
     if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
         raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
     remove_result = _run_git(
-        ["worktree", "remove", "--force", root.stdout.strip()],
+        ["worktree", "remove", "--", root.stdout.strip()],
         cwd=main_repo,
     )
     if remove_result.returncode != 0:

@@ -15,8 +15,10 @@ export function sessionVisibility(
 
 export function filterSessionScope(
   rows: Conversation[],
-  scope: "mine" | "shared",
+  scope: "all" | "mine" | "shared",
   viewerId: string | null,
 ): Conversation[] {
-  return rows.filter((row) => !row.archived && sessionVisibility(row, viewerId) === scope);
+  return rows.filter(
+    (row) => !row.archived && (scope === "all" || sessionVisibility(row, viewerId) === scope),
+  );
 }

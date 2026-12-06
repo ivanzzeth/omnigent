@@ -17,11 +17,16 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
+    CAP_MANAGED_WORKTREE,
+    CAP_PREPARE_REPOSITORY,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
+    HostPrepareRepositoryFrame,
     HostRemoveWorktreeFrame,
+    RepositoryDescriptor,
     encode_host_frame,
 )
+from omnigent.host.git_repository import PreparedRepository
 from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _logger = logging.getLogger(__name__)
@@ -162,7 +167,7 @@ async def _await_host_worktree_result(
             ) from exc
         try:
             return await asyncio.wait_for(future, timeout=_WORKTREE_TIMEOUT_S)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise WorktreeHostUnavailableError(
                 f"host '{host_conn.host_id}' did not respond to {op} within "
                 f"{_WORKTREE_TIMEOUT_S:.0f}s (it may be running an older version "
@@ -170,6 +175,49 @@ async def _await_host_worktree_result(
             ) from exc
     finally:
         pending.pop(request_id, None)
+
+
+async def prepare_repository_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    repository: RepositoryDescriptor,
+) -> PreparedRepository:
+    """Obtain actual source before the existing session/grant/worktree flow.
+
+    The caller must authorize the descriptor; the Host's local setting owns
+    the filesystem root. Older or unconfigured Hosts fail before any send.
+    """
+    if CAP_PREPARE_REPOSITORY not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support managed repository preparation")
+    request_id = secrets.token_hex(8)
+    try:
+        result = await _await_host_worktree_result(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            pending=host_conn.pending_prepare_repositories,
+            request_id=request_id,
+            frame=encode_host_frame(HostPrepareRepositoryFrame(request_id, repository)),
+            op="repository preparation",
+        )
+    except ConnectionError as exc:
+        raise WorktreeHostUnavailableError(
+            "Host disconnected during repository preparation"
+        ) from exc
+    if result.get("status") != "ok":
+        raise WorktreeProxyError(
+            f"repository preparation failed: {result.get('error') or 'no detail'}"
+        )
+    source, head = result.get("source"), result.get("head")
+    if (
+        not isinstance(source, str)
+        or not (PurePosixPath(source).is_absolute() or PureWindowsPath(source).is_absolute())
+        or not isinstance(head, str)
+        or len(head) not in (40, 64)
+        or any(c not in "0123456789abcdef" for c in head)
+    ):
+        raise WorktreeProxyError("Host returned an incomplete repository result")
+    return PreparedRepository(source=source, head=head)
 
 
 async def create_worktree_on_host(
@@ -180,6 +228,7 @@ async def create_worktree_on_host(
     branch_name: str,
     base_branch: str | None,
     existing_branch: bool = False,
+    managed: dict[str, object] | None = None,
 ) -> CreatedWorktree:
     """
     Send a ``host.create_worktree`` frame and await the result.
@@ -201,6 +250,8 @@ async def create_worktree_on_host(
         or doesn't respond within :data:`_WORKTREE_TIMEOUT_S`.
     :raises WorktreeProxyError: If the host reports a worktree failure.
     """
+    if managed is not None and CAP_MANAGED_WORKTREE not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support managed worktrees; preserved")
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(
         HostCreateWorktreeFrame(
@@ -209,6 +260,7 @@ async def create_worktree_on_host(
             branch_name=branch_name,
             base_branch=base_branch,
             existing_branch=existing_branch,
+            managed=managed,
         )
     )
     result = await _await_host_worktree_result(
@@ -281,6 +333,43 @@ async def remove_worktree_on_host(
         raise WorktreeProxyError(
             f"worktree removal failed: {result.get('error') or 'host reported no detail'}"
         )
+
+
+async def inspect_or_remove_managed_worktree_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    managed: dict[str, object],
+    worktree_path: str,
+    operation_id: str,
+    inspect: bool = True,
+) -> dict[str, object]:
+    """Use the original tunnel; unsupported/offline Hosts never receive deletion."""
+    if CAP_MANAGED_WORKTREE not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support safe removal; preserved")
+    request_id = secrets.token_hex(8)
+    result = await _await_host_worktree_result(
+        host_registry=host_registry,
+        host_conn=host_conn,
+        pending=host_conn.pending_remove_worktrees,
+        request_id=request_id,
+        frame=encode_host_frame(
+            HostRemoveWorktreeFrame(
+                request_id,
+                worktree_path,
+                managed=managed,
+                operation_id=operation_id,
+                inspect=inspect,
+            )
+        ),
+        op="managed worktree inspection/removal",
+    )
+    receipt = result.get("receipt")
+    if result.get("status") != "ok" or not isinstance(receipt, dict):
+        raise WorktreeProxyError(f"managed worktree preserved: {result.get('error')}")
+    if receipt.get("identity") != managed or receipt.get("operation_id") != operation_id:
+        raise WorktreeProxyError("managed worktree receipt identity mismatch")
+    return receipt
 
 
 async def list_worktrees_on_host(
