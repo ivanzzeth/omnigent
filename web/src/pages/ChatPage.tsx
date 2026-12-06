@@ -1,5 +1,5 @@
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
-import { PreparationStatus } from "@/components/chat/PreparationStatus";
+import { SessionLayout } from "@/components/chat/SessionLayout";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useConversationRedirect } from "@/hooks/useConversationRedirect";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
@@ -1245,11 +1245,11 @@ export function ChatPage() {
 
   return (
     <SessionSharedContext.Provider value={isSessionShared}>
-      <PreparationStatus
+      <SessionLayout
+        mainAgent={mainAgent}
         binding={activeSession?.preparationBinding}
         result={activeSession?.preparationResult}
       />
-      <SessionLayout mainAgent={mainAgent} />
       <ReconnectSessionDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
@@ -1288,32 +1288,6 @@ export function ChatPage() {
         />
       )}
     </SessionSharedContext.Provider>
-  );
-}
-
-interface SessionLayoutProps {
-  mainAgent: React.ReactNode;
-}
-
-/**
- * Inside a conversation: wraps the chat surface. The terminals panel
- * and right rail are managed by AppShell and rendered outside this
- * component as flex siblings.
- *
- * The embedded browser pane is NOT here — it lives as the "Browser"
- * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
- * mid-page column.
- */
-function SessionLayout({ mainAgent }: SessionLayoutProps) {
-  return (
-    <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* `relative`: positions MainAgentSurface's persistent terminal overlay
-          and the composer's file-drop overlay (both absolute inset-0) against
-          the main column. */}
-      <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
-        {mainAgent}
-      </div>
-    </div>
   );
 }
 
