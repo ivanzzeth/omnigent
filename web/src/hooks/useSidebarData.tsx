@@ -109,17 +109,29 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   );
   const pinned = usePinnedConversations(pinsIncludeShared, config.pinCap);
   const [folders, setFolders] = useState<Map<string, Conversation[]>>(() => new Map());
-  const registerFolder = useCallback((name: string, rows: Conversation[] | null) => {
-    setFolders((previous) => {
-      if (rows === null && !previous.has(name)) return previous;
-      if (rows !== null && replaceEqualDeep(previous.get(name), rows) === previous.get(name))
-        return previous;
-      const next = new Map(previous);
-      if (rows === null) next.delete(name);
-      else next.set(name, rows);
-      return next;
-    });
-  }, []);
+  const [accessibleFolders, setAccessibleFolders] = useState<Set<string>>(() => new Set());
+  const registerFolder = useCallback(
+    (name: string, rows: Conversation[] | null, visibility: "mine" | "all" = "mine") => {
+      setAccessibleFolders((previous) => {
+        const accessible = rows !== null && visibility === "all";
+        if (previous.has(name) === accessible) return previous;
+        const next = new Set(previous);
+        if (accessible) next.add(name);
+        else next.delete(name);
+        return next;
+      });
+      setFolders((previous) => {
+        if (rows === null && !previous.has(name)) return previous;
+        if (rows !== null && replaceEqualDeep(previous.get(name), rows) === previous.get(name))
+          return previous;
+        const next = new Map(previous);
+        if (rows === null) next.delete(name);
+        else next.set(name, rows);
+        return next;
+      });
+    },
+    [],
+  );
   const mineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
   const sharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
@@ -140,8 +152,15 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     [mineRows, sharedRows, pinnedRows, folders, sharedActive, viewerId],
   );
   const loadedRows = useMemo(
-    () => dedupeSessionRows([...scopedRows, ...allRows]),
-    [scopedRows, allRows],
+    () =>
+      dedupeSessionRows([
+        ...scopedRows,
+        ...allRows,
+        ...[...folders.entries()]
+          .filter(([name]) => accessibleFolders.has(name))
+          .flatMap(([, rows]) => rows),
+      ]).filter((row) => !row.archived),
+    [scopedRows, allRows, folders, accessibleFolders],
   );
   const inboxRows = useMemo(
     () =>

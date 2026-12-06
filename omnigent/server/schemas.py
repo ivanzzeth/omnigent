@@ -5247,6 +5247,7 @@ class ProjectObject(BaseModel):
     id: str
     object: Literal["project"] = "project"
     name: str
+    session_list_visibility: Literal["mine", "all"] | None = None
     created_at: int
     updated_at: int | None = None
     config: dict[str, Any] = Field(default_factory=dict)
@@ -5279,6 +5280,7 @@ class SessionProjectSummary(BaseModel):
 
     id: str | None = None
     name: str
+    session_list_visibility: Literal["mine", "all"] | None = None
     icon: str | None = None
 
 

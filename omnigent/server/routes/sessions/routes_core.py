@@ -1546,6 +1546,7 @@ def register_core_routes(
                     by_name[proj.name] = SessionProjectSummary(
                         id=proj.id,
                         name=proj.name,
+                        session_list_visibility=proj.session_list_visibility,
                         icon=icon if isinstance(icon, str) else None,
                     )
             # Legacy path: label-derived projects (id=None unless already first-class).

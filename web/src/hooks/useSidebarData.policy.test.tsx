@@ -697,3 +697,16 @@ it("loads Core-only read sessions through native All, dev folder pagination and 
   rerender();
   expect(result.current.sidebar.watchedIds).not.toContain("issue-310");
 });
+
+it("watches accessible folder rows on Mine without adding them to Inbox", async () => {
+  identity.viewerId = "alice";
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
+  const readOnly = { ...row("managed-read", true), owner: "service", project_id: "dev" };
+  await act(async () => result.current.registerFolder("dev", [readOnly], "all"));
+  expect(result.current.watchedIds).toContain("managed-read");
+  expect(result.current.inboxRows.map((r) => r.id)).not.toContain("managed-read");
+  expect(listCalls("all")).toHaveLength(0);
+  await act(async () => result.current.registerFolder("dev", null));
+  expect(result.current.watchedIds).not.toContain("managed-read");
+});

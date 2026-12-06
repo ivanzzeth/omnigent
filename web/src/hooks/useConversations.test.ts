@@ -2498,39 +2498,39 @@ describe("useProjectSessions", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each(["updated_at", "created_at"] as const)(
-    "fetches active project sessions by %s",
-    async (sortBy) => {
-      fetchMock.mockResolvedValueOnce(
-        mockResponse({
-          data: [
-            { id: "conv_a", object: "conversation", title: "A", created_at: 0, updated_at: 9 },
-          ],
-          first_id: "conv_a",
-          last_id: "conv_a",
-          has_more: false,
-        }),
-      );
-      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      const wrapper = ({ children }: { children: ReactNode }) =>
-        createElement(QueryClientProvider, { client: queryClient }, children);
-      const { result } = renderHook(() => useProjectSessions("Sprint 42", true, sortBy), {
-        wrapper,
-      });
+  it.each([
+    ["updated_at", "mine"],
+    ["created_at", "mine"],
+    ["updated_at", "all"],
+    ["created_at", "all"],
+  ] as const)("fetches active project sessions by %s with scope %s", async (sortBy, visibility) => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        data: [{ id: "conv_a", object: "conversation", title: "A", created_at: 0, updated_at: 9 }],
+        first_id: "conv_a",
+        last_id: "conv_a",
+        has_more: false,
+      }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useProjectSessions("Sprint 42", true, sortBy, visibility), {
+      wrapper,
+    });
 
-      await waitFor(() => expect(result.current.isSuccess).toBe(true));
-      const url = fetchMock.mock.calls[0][0] as string;
-      expect(url).toContain("/v1/sessions?");
-      expect(url).toContain("project=Sprint+42");
-      expect(url).toContain("order=desc");
-      expect(url).toContain(`sort_by=${sortBy}`);
-      expect(url).toContain("limit=20");
-      expect(url).toContain("visibility=mine");
-      // Folders show active sessions only — archived ones leave the sidebar.
-      expect(url).not.toContain("include_archived");
-      expect(result.current.data?.pages[0]?.data[0]?.id).toBe("conv_a");
-    },
-  );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    const url = fetchMock.mock.calls[0][0] as string;
+    expect(url).toContain("/v1/sessions?");
+    expect(url).toContain("project=Sprint+42");
+    expect(url).toContain("order=desc");
+    expect(url).toContain(`sort_by=${sortBy}`);
+    expect(url).toContain("limit=20");
+    expect(url).toContain(`visibility=${visibility}`);
+    // Folders show active sessions only — archived ones leave the sidebar.
+    expect(url).not.toContain("include_archived");
+    expect(result.current.data?.pages[0]?.data[0]?.id).toBe("conv_a");
+  });
 });
 
 describe("fetchProjectSessionIds", () => {
