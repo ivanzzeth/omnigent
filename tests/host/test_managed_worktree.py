@@ -331,3 +331,34 @@ def test_replacement_symlink_preserves_target(managed):
     with pytest.raises(WorktreeError, match="symbolic"):
         operate(managed)
     assert (held / "tracked").read_text() == "initial"
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+@pytest.mark.asyncio
+async def test_hidden_index_changes_preserved_by_host_handler(managed, flag):
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.identity import HostIdentity
+
+    path = Path(managed.load()["path"])
+    _git(path, "update-index", flag, "tracked")
+    (path / "tracked").write_text("unique uncommitted reviewer data")
+    before = _run_git(["ls-files", "-v", "-z"], cwd=str(path)).stdout
+    assert _run_git(["status", "--porcelain"], cwd=str(path)).stdout == ""
+    host = HostProcess(
+        identity=HostIdentity(managed.identity["host_id"], "test"),
+        server_url="http://localhost:1",
+        repository_root=managed.root,
+    )
+    for inspect in (True, False):
+        frame = HostRemoveWorktreeFrame(
+            "hidden-index",
+            str(path),
+            managed=managed.identity,
+            operation_id=str(uuid.uuid4()),
+            inspect=inspect,
+        )
+        result = await host._handle_remove_worktree(frame)
+        assert result.status == "failed"
+        assert "index flags" in result.error
+        assert (path / "tracked").read_text() == "unique uncommitted reviewer data"
+        assert _run_git(["ls-files", "-v", "-z"], cwd=str(path)).stdout == before

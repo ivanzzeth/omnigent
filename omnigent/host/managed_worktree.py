@@ -254,6 +254,12 @@ class ManagedWorktree:
                 ],
                 cwd=str(target),
             )
+            flags = _run_git(["ls-files", "-v", "-z"], cwd=str(target))
+            if flags.returncode or any(
+                entry and (entry[0].islower() or entry[0] == "S")
+                for entry in flags.stdout.split("\0")
+            ):
+                raise WorktreeError("index flags hide disk changes; preserved")
             index = _run_git(["ls-files", "--stage", "-z"], cwd=str(target))
             if dirty.returncode or index.returncode:
                 raise WorktreeError("worktree status query failed; preserved")
