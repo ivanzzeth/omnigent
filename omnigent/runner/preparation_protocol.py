@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PREPARATION_LABEL = "lingxiao_preparation"
 
@@ -51,6 +50,19 @@ class PreparationBinding(BaseModel):
     role: str
     definition: PreparationDefinition
 
+    @model_validator(mode="after")
+    def check_storage_limit(self) -> Self:
+        if (
+            len(
+                json.dumps(
+                    self.model_dump(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                ).encode()
+            )
+            > PREPARATION_MAX_BYTES
+        ):
+            raise ValueError("preparation binding exceeds storage limit")
+        return self
+
 
 def preparation_digest(value: object) -> str:
     return hashlib.sha256(
@@ -58,8 +70,32 @@ def preparation_digest(value: object) -> str:
     ).hexdigest()
 
 
-def preparation_timeout(labels: Mapping[str, str], default: float) -> float:
-    raw = labels.get(PREPARATION_LABEL)
-    if raw is None:
+class PreparationResult(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    schema_version: Literal[1]
+    status: Literal["pending", "failed", "unsupported", "passed", "unknown"]
+    session_id: str
+
+
+PREPARATION_MAX_BYTES = 65536
+PREPARATION_RESULT_MAX_BYTES = 262144
+
+
+def encode_preparation(value: dict[str, object] | None, *, binding: bool = False) -> str | None:
+    if value is None:
+        return None
+    if binding:
+        value = PreparationBinding.model_validate(value).model_dump()
+    else:
+        value = PreparationResult.model_validate(value).model_dump()
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    limit = PREPARATION_MAX_BYTES if binding else PREPARATION_RESULT_MAX_BYTES
+    if len(raw.encode("utf-8")) > limit:
+        raise ValueError("preparation metadata exceeds storage limit")
+    return raw
+
+
+def preparation_timeout(binding: dict[str, object] | None, default: float) -> float:
+    if binding is None:
         return default
-    return max(default, PreparationBinding.model_validate_json(raw).definition.timeout + 10.0)
+    return max(default, PreparationBinding.model_validate(binding).definition.timeout + 10.0)

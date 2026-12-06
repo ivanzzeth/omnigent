@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from types import SimpleNamespace
 from typing import Any
@@ -104,7 +103,7 @@ async def test_preparation_is_required_before_original_forward(protocol: str) ->
             },
         }
     )
-    conversation.labels["lingxiao_preparation"] = task.model_dump_json()
+    conversation.preparation_binding = task.model_dump()
     prepared = {
         "schema_version": 1,
         "status": "failed" if protocol == "failed" else "passed",
@@ -135,29 +134,23 @@ async def test_preparation_is_required_before_original_forward(protocol: str) ->
 
 
 async def test_preparation_timeout_is_bounded_by_declared_budget_and_rechecks_disk() -> None:
-    from omnigent.runner.preparation_protocol import PREPARATION_LABEL
-
     conversation = _conversation()
-    conversation.labels[PREPARATION_LABEL] = json.dumps(
-        {
-            "org_id": "org",
-            "project_id": "project",
-            "connection_id": "connection",
-            "connection_revision": 1,
-            "run_id": "run",
-            "generation": 1,
-            "agent_id": "agent",
-            "host_id": "host",
-            "role": "reviewer",
-            "definition": {
-                "schema_version": 1,
-                "timeout": 180,
-                "components": [
-                    {"name": "component", "locks": ["lock"], "check": {"argv": ["tool"]}}
-                ],
-            },
-        }
-    )
+    conversation.preparation_binding = {
+        "org_id": "org",
+        "project_id": "project",
+        "connection_id": "connection",
+        "connection_revision": 1,
+        "run_id": "run",
+        "generation": 1,
+        "agent_id": "agent",
+        "host_id": "host",
+        "role": "reviewer",
+        "definition": {
+            "schema_version": 1,
+            "timeout": 180,
+            "components": [{"name": "component", "locks": ["lock"], "check": {"argv": ["tool"]}}],
+        },
+    }
     client = _Client()
     client.release.set()
     initializer = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]

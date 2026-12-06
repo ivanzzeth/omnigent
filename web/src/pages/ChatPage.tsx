@@ -1245,7 +1245,10 @@ export function ChatPage() {
 
   return (
     <SessionSharedContext.Provider value={isSessionShared}>
-      <PreparationStatus labels={activeConv?.labels} />
+      <PreparationStatus
+        binding={activeSession?.preparationBinding}
+        result={activeSession?.preparationResult}
+      />
       <SessionLayout mainAgent={mainAgent} />
       <ReconnectSessionDialog
         open={dialogOpen}

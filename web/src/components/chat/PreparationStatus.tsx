@@ -1,15 +1,13 @@
 /** The original initializer's observation, never a second readiness check. */
-export function PreparationStatus({ labels }: { labels?: Record<string, string> }) {
-  if (!labels?.lingxiao_preparation) return null;
-  let observed: Record<string, unknown> | null = null;
-  try {
-    const value: unknown = JSON.parse(labels.lingxiao_preparation_result ?? "null");
-    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      observed = value as Record<string, unknown>;
-    }
-  } catch {
-    // An old or malformed observation cannot claim readiness.
-  }
+export function PreparationStatus({
+  binding,
+  result,
+}: {
+  binding?: Record<string, unknown> | null;
+  result?: Record<string, unknown> | null;
+}) {
+  if (!binding && !result) return null;
+  const observed = result ?? null;
   const status =
     observed === null ? "pending" : observed.schema_version === 1 ? observed.status : "unsupported";
   const display =

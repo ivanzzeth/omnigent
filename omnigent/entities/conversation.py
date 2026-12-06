@@ -262,6 +262,8 @@ class Conversation:
     session_todos: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None
     model_override: str | None = None
+    preparation_binding: dict[str, Any] | None = None
+    preparation_result: dict[str, Any] | None = None
     inference_snapshot: dict[str, Any] | None = None
     reported_model: str | None = None
     cost_control_mode_override: str | None = None

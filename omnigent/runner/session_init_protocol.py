@@ -10,7 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.runner.preparation_protocol import (
-    PREPARATION_LABEL,
     PreparationBinding,
 )
 
@@ -105,8 +104,8 @@ def build_runner_session_init_payload(
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
             preparation=(
-                PreparationBinding.model_validate_json(conversation.labels[PREPARATION_LABEL])
-                if PREPARATION_LABEL in conversation.labels
+                PreparationBinding.model_validate(conversation.preparation_binding)
+                if conversation.preparation_binding is not None
                 else None
             ),
         ),

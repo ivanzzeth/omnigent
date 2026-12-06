@@ -151,6 +151,8 @@ interface SessionResponseWire {
    * Optional on the wire (the server omits it when unset).
    */
   title?: string | null;
+  preparation_binding?: Record<string, unknown> | null;
+  preparation_result?: Record<string, unknown> | null;
   labels?: Record<string, string>;
   project_id?: string | null;
   /** Canonical working directory; ``null`` when unbound. */
@@ -334,6 +336,8 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     backgroundTasks: parseBackgroundTasks(wire.background_tasks),
     createdAt: wire.created_at,
     title: wire.title ?? null,
+    preparationBinding: wire.preparation_binding,
+    preparationResult: wire.preparation_result,
     labels: wire.labels,
     projectId: wire.project_id ?? null,
     workspace: wire.workspace ?? null,
