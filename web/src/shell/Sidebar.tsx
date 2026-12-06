@@ -1432,6 +1432,7 @@ type ProjectHeaderDrag = ReturnType<typeof useSortable>;
 function ProjectFolder({
   name,
   projectId,
+  sessionListVisibility,
   icon,
   windowConversations,
   activeConversationId,
@@ -1461,6 +1462,7 @@ function ProjectFolder({
   name: string;
   /** First-class project id, or null for a label-only folder. */
   projectId: string | null;
+  sessionListVisibility?: "mine" | "all" | null;
   /** Chosen emoji icon (unicode grapheme), or null/absent for the default
       folder glyph. */
   icon?: string | null;
@@ -1495,14 +1497,15 @@ function ProjectFolder({
   onConversationsLoaded?: (name: string, conversations: Conversation[]) => void;
 }) {
   const { registerFolder, sortBy, selectedView } = useSidebarData();
-  const query = useProjectSessions(name, expanded, sortBy, selectedView === "all" ? "all" : "mine");
+  const folderVisibility = sessionListVisibility ?? (selectedView === "all" ? "all" : "mine");
+  const query = useProjectSessions(name, expanded, sortBy, folderVisibility);
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
     [query.data],
   );
   useEffect(() => {
-    if (expanded) registerFolder(name, watchedRows);
-  }, [expanded, name, watchedRows, registerFolder]);
+    if (expanded) registerFolder(name, watchedRows, folderVisibility);
+  }, [expanded, name, watchedRows, registerFolder, folderVisibility]);
   useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
   const pinnedSet = useMemo(() => new Set(pinnedConversationIds), [pinnedConversationIds]);
   const conversations = useMemo(() => {
@@ -1954,19 +1957,25 @@ function ConversationList({
       id: string | null;
       name: string;
       icon?: string | null;
+      session_list_visibility?: "mine" | "all" | null;
       conversations: Conversation[];
-    }[] = (grouped ? [] : projects).map(({ id, name, icon }) => {
+    }[] = (grouped ? [] : projects).map(({ id, name, icon, session_list_visibility }) => {
       // Name-only membership remains owner-scoped even in All.
       const inProject = notArchived.filter(
         (c) =>
-          sessionBelongsToProject(c, { id, name }, viewerId, activeTab === "all") &&
-          !pinnedIdSet.has(c.id),
+          sessionBelongsToProject(
+            c,
+            { id, name },
+            viewerId,
+            session_list_visibility === "all" || activeTab === "all",
+          ) && !pinnedIdSet.has(c.id),
       );
       inProject.forEach((c) => filedIds.add(c.id));
       return {
         id,
         name,
         icon,
+        session_list_visibility,
         conversations: sortConversations(inProject, activeOverride, frozenKeys, sortBy),
       };
     });
@@ -2849,6 +2858,7 @@ function ConversationList({
                             }}
                             name={group.name}
                             projectId={group.id}
+                            sessionListVisibility={group.session_list_visibility}
                             icon={group.icon}
                             windowConversations={group.conversations}
                             activeConversationId={displayedActiveId}

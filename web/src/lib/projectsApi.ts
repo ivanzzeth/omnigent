@@ -63,6 +63,7 @@ export interface ProjectConfig {
 export interface Project {
   id: string;
   name: string;
+  session_list_visibility?: "mine" | "all" | null;
   /** Owner user id; `null` in single-user / OSS mode. */
   user_id?: string | null;
   created_at?: number;

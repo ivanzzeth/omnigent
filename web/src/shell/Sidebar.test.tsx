@@ -51,12 +51,16 @@ const {
   pinnedIdsRef,
   projectSessionsMock,
   projectSessionsLoadingRef,
+  projectQuerySpy,
   useHostsMock,
   usePullRequestInfoMock,
   useSessionWorktreesMock,
 } = vi.hoisted(() => ({
   projectsMock: [] as string[],
-  projectRowsRef: { current: undefined as { id: string; name: string }[] | undefined },
+  projectRowsRef: {
+    current: undefined as
+      { id: string; name: string; session_list_visibility?: "all" }[] | undefined,
+  },
   moveToProjectSpy: vi.fn(),
   deleteProjectSpy: vi.fn(),
   renameProjectSpy: vi.fn(),
@@ -81,6 +85,7 @@ const {
   // prove a folder fetches its members independently of the global window.
   projectSessionsMock: { current: {} as Record<string, unknown[]> },
   projectSessionsLoadingRef: { current: false },
+  projectQuerySpy: vi.fn(),
   useHostsMock: vi.fn(),
   usePullRequestInfoMock: vi.fn(),
   useSessionWorktreesMock: vi.fn(),
@@ -132,7 +137,8 @@ vi.mock("@/hooks/useConversations", async () => {
       data:
         projectRowsRef.current ?? projectsMock.map((name: string) => ({ id: `p_${name}`, name })),
     }),
-    useProjectSessions: (project: string, enabled: boolean) => {
+    useProjectSessions: (project: string, enabled: boolean, sortBy: string, visibility: string) => {
+      projectQuerySpy(project, enabled, sortBy, visibility);
       const override = projectSessionsMock.current[project];
       const loading = enabled && projectSessionsLoadingRef.current;
       const rows = !enabled
@@ -2174,6 +2180,32 @@ describe("Sidebar load-more vs collapsed Sessions", () => {
 // query passes `visibility` to the server so the server paginates only the
 // relevant sessions (proper fix for OMNI-6002).
 describe("Sidebar visibility filter (server-side mine/shared split)", () => {
+  it.each([null, "mine"])(
+    "discovers managed dev from default preference %s without global All",
+    (preference) => {
+      if (preference) localStorage.setItem("omnigent:session-filter", preference);
+      projectRowsRef.current = [{ id: "p_dev", name: "dev", session_list_visibility: "all" }];
+      const readOnly = conv("issue-310-default", "Claude Code", {
+        owner: "service",
+        permission_level: 1,
+        project_id: "p_dev",
+      });
+      mockConversations([readOnly]);
+      renderSidebar();
+      fireEvent.click(screen.getByRole("button", { name: /^dev/ }));
+      const projectSection = screen.getByText("dev").closest("section")!;
+      expect(within(projectSection).getByText("issue-310-default")).toBeInTheDocument();
+      expect(screen.getAllByText("issue-310-default")).toHaveLength(1);
+      expect(projectQuerySpy).toHaveBeenCalledWith("dev", true, "updated_at", "all");
+      expect(
+        useConvMock.mock.calls.some(
+          (args) => args[4] === "all" && (args[2] as { enabled?: boolean })?.enabled,
+        ),
+      ).toBe(false);
+      expect(localStorage.getItem("omnigent:session-filter")).toBe(preference);
+    },
+  );
+
   it("renders a Core-only read session in its exact-ID dev folder from All", () => {
     projectsMock.push("dev");
     const readOnly = conv("issue-310-read", "Claude Code", {

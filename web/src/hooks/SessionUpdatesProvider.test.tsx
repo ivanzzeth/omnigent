@@ -317,27 +317,35 @@ describe("SessionUpdatesProvider project folders", () => {
     expect(lastWatched()).toEqual(["conv_a", "conv_filed"]);
   });
 
-  it("patches a project folder row in place from a changed frame", () => {
-    const client = new QueryClient();
-    seedProjectFolder(client, "Sprint 42", ["conv_filed"]);
-    renderProvider(client, ["/"]);
-    const handler = frameHandler();
+  it.each(["mine", "all"] as const)(
+    "patches a %s project folder row from a changed frame",
+    (scope) => {
+      const client = new QueryClient();
+      seedProjectFolder(client, "Sprint 42", ["conv_filed"]);
+      const key =
+        scope === "all"
+          ? ["project-sessions", "Sprint 42", undefined, "all"]
+          : ["project-sessions", "Sprint 42"];
+      if (scope === "all") {
+        client.setQueryData(key, client.getQueryData(["project-sessions", "Sprint 42"]));
+        client.removeQueries({ queryKey: ["project-sessions", "Sprint 42"], exact: true });
+      }
+      renderProvider(client, ["/"]);
+      const handler = frameHandler();
 
-    // A pending-elicitation bump must reach the folder's own cache so the row
-    // flips to "Needs response" without a refetch.
-    act(() =>
-      handler({
-        type: "changed",
-        items: [{ ...conv("conv_filed"), pending_elicitations_count: 1 }],
-      }),
-    );
+      // A pending-elicitation bump must reach the folder's own cache so the row
+      // flips to "Needs response" without a refetch.
+      act(() =>
+        handler({
+          type: "changed",
+          items: [{ ...conv("conv_filed"), pending_elicitations_count: 1 }],
+        }),
+      );
 
-    const folder = client.getQueryData<ConversationsInfiniteData>([
-      "project-sessions",
-      "Sprint 42",
-    ]);
-    expect(folder!.pages[0].data[0]!.pending_elicitations_count).toBe(1);
-  });
+      const folder = client.getQueryData<ConversationsInfiniteData>(key);
+      expect(folder!.pages[0].data[0]!.pending_elicitations_count).toBe(1);
+    },
+  );
 
   it("evicts a removed session from a project folder's cache", () => {
     const client = new QueryClient();
