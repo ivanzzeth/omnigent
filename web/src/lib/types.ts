@@ -338,6 +338,8 @@ export interface Session {
    * `omnigent.ui` markers the picker reads, and
    * `omnigent.fork.source_id` on an unbound coding clone).
    */
+  preparationBinding?: Record<string, unknown> | null;
+  preparationResult?: Record<string, unknown> | null;
   labels?: Record<string, string>;
   /**
    * Canonical working directory the runner starts in, e.g.

@@ -90,6 +90,7 @@ from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.runner.preparation_protocol import encode_preparation
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
@@ -269,6 +270,12 @@ def _to_conversation(
         session_state=session_state,
         git_metadata_grant=_read_git_metadata_grant(meta.git_metadata_grant if meta else None),
         session_usage=session_usage,
+        preparation_binding=json.loads(meta.preparation_binding)
+        if meta and meta.preparation_binding
+        else None,
+        preparation_result=json.loads(meta.preparation_result)
+        if meta and meta.preparation_result
+        else None,
         session_todos=session_todos,
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
@@ -1037,6 +1044,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         git_metadata_grant: GitMetadataGrant | None = None,
         conversation_id: str | None = None,
         project_id: str | None = None,
+        preparation_binding: dict[str, Any] | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         labels: dict[str, str] | None = None,
         reasoning_effort: str | None = None,
@@ -1114,6 +1122,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_terminal_launch_args = (
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         )
+        encoded_preparation_binding = encode_preparation(preparation_binding, binding=True)
         encoded_inference_snapshot = (
             json.dumps(inference_snapshot) if inference_snapshot is not None else None
         )
@@ -1212,6 +1221,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     git_metadata_grant=git_metadata_grant.model_dump_json()
                     if git_metadata_grant
                     else None,
+                    preparation_binding=encoded_preparation_binding,
                     inference_snapshot=encoded_inference_snapshot,
                     project_id=project_id,
                 )
@@ -1596,6 +1606,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.session_state = _encode_session_state(state, todos)
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
+
+    def set_preparation_result(
+        self, conversation_id: str, binding: dict[str, Any] | None, result: dict[str, Any] | None
+    ) -> None:
+        if result is not None and result.get("session_id") != conversation_id:
+            raise ValueError("preparation result belongs to another session")
+        encoded_binding = encode_preparation(binding, binding=True)
+        encoded_result = encode_preparation(result)
+
+        def write(session: Session) -> None:
+            changed = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.id == conversation_id,
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.preparation_binding == encoded_binding,
+                    )
+                    .values(preparation_result=encoded_result)
+                ),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("preparation binding changed; retry the original task")
+
+        run_write_transaction(self._session_immediate, "set_preparation_result", write)
 
     def set_session_usage(
         self,

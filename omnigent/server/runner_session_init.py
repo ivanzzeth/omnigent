@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from contextlib import nullcontext
@@ -46,11 +45,11 @@ def runner_inference_verified(conversation: Conversation, response: httpx.Respon
 
 
 def runner_preparation_verified(conversation: Conversation, response: httpx.Response) -> bool:
-    raw = conversation.labels.get(PREPARATION_LABEL)
+    raw = conversation.preparation_binding
     if raw is None:
-        return True
+        return PREPARATION_LABEL not in conversation.labels
     try:
-        binding = PreparationBinding.model_validate_json(raw)
+        binding = PreparationBinding.model_validate(raw)
         prepared = response.json()["preparation"]
         from omnigent.server.routes._sessions.helpers import _resolve_harness
 
@@ -194,7 +193,10 @@ class RunnerSessionInitializer:
 
     def is_initialized(self, conversation: Conversation, runner_client: httpx.AsyncClient) -> bool:
         """Whether initialization accepted this session on its current tunnel."""
-        if PREPARATION_LABEL in conversation.labels:
+        if (
+            conversation.preparation_binding is not None
+            or PREPARATION_LABEL in conversation.labels
+        ):
             return False  # A previous response cannot prove current on-disk fingerprints.
         runner_id, agent_id = conversation.runner_id, conversation.agent_id
         if runner_id is None or agent_id is None:
@@ -237,7 +239,15 @@ class RunnerSessionInitializer:
         if generation is None:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
-        timeout = preparation_timeout(conversation.labels, timeout)
+        if conversation.preparation_binding is None and PREPARATION_LABEL in conversation.labels:
+            return httpx.Response(
+                409,
+                json={
+                    "error": "legacy_preparation_unsupported",
+                    "next_step": "Rebind the original task with a current SDK and typed metadata.",
+                },
+            )
+        timeout = preparation_timeout(conversation.preparation_binding, timeout)
         connection = self._registry.get(runner_id)
         if conversation.terminal_launch_args or conversation.git_metadata_grant:
             from omnigent.server.native_permissions_compatibility import (
@@ -279,16 +289,24 @@ class RunnerSessionInitializer:
             conversation.id,
             agent_id,
             (
-                preparation_digest(
-                    [conversation.sub_agent_name, conversation.labels[PREPARATION_LABEL]]
+                preparation_digest([conversation.sub_agent_name, conversation.preparation_binding])
+                if (
+                    conversation.preparation_binding is not None
+                    or PREPARATION_LABEL in conversation.labels
                 )
-                if PREPARATION_LABEL in conversation.labels
                 else conversation.sub_agent_name
             ),
             resume_interrupted_turn,
         )
         task = self._tasks.get(key)
-        if PREPARATION_LABEL in conversation.labels and task is not None and task.done():
+        if (
+            (
+                conversation.preparation_binding is not None
+                or PREPARATION_LABEL in conversation.labels
+            )
+            and task is not None
+            and task.done()
+        ):
             self._tasks.pop(key, None)
             task = None
         if task is None and self._agent_store is not None:
@@ -335,24 +353,23 @@ class RunnerSessionInitializer:
 
             async def post_session_init() -> httpx.Response:
                 if (
-                    PREPARATION_LABEL in conversation.labels
-                    and self._conversation_store is not None
-                ):
+                    conversation.preparation_binding is not None
+                    or PREPARATION_LABEL in conversation.labels
+                ) and self._conversation_store is not None:
                     await asyncio.to_thread(
-                        self._conversation_store.set_labels,
+                        self._conversation_store.set_preparation_result,
                         conversation.id,
-                        {
-                            "lingxiao_preparation_result": json.dumps(
-                                {
-                                    "schema_version": 1,
-                                    "status": "pending",
-                                    "session_id": conversation.id,
-                                    "binding": PreparationBinding.model_validate_json(
-                                        conversation.labels[PREPARATION_LABEL]
-                                    ).model_dump(exclude={"definition"}),
-                                }
-                            )
-                        },
+                        conversation.preparation_binding,
+                        (
+                            {
+                                "schema_version": 1,
+                                "status": "pending",
+                                "session_id": conversation.id,
+                                "binding": PreparationBinding.model_validate(
+                                    conversation.preparation_binding
+                                ).model_dump(exclude={"definition"}),
+                            }
+                        ),
                     )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
@@ -427,14 +444,17 @@ class RunnerSessionInitializer:
                 self._tasks.pop(key, None)
             raise
         self.require_generation(runner_id, runner_client, generation)
-        if PREPARATION_LABEL in conversation.labels and self._conversation_store is not None:
+        if (
+            conversation.preparation_binding is not None
+            or PREPARATION_LABEL in conversation.labels
+        ) and self._conversation_store is not None:
             current = await asyncio.to_thread(
                 self._conversation_store.get_conversation, conversation.id
             )
             if (
                 current is None
                 or current.runner_id != conversation.runner_id
-                or current.labels.get(PREPARATION_LABEL) != conversation.labels[PREPARATION_LABEL]
+                or current.preparation_binding != conversation.preparation_binding
                 or current.workspace != conversation.workspace
                 or current.host_id != conversation.host_id
                 or current.harness_override != conversation.harness_override
@@ -461,10 +481,22 @@ class RunnerSessionInitializer:
                         "then retry the original task."
                     ),
                 }
+            if summary.get("status") == "passed" and not runner_preparation_verified(
+                conversation, response
+            ):
+                summary = {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "session_id": conversation.id,
+                    "validation_status": "unknown",
+                    "reason": "runner_preparation_binding_mismatch",
+                    "next_step": "Rebind the original task and inspect the Runner response.",
+                }
             await asyncio.to_thread(
-                self._conversation_store.set_labels,
+                self._conversation_store.set_preparation_result,
                 conversation.id,
-                {"lingxiao_preparation_result": json.dumps(summary)},
+                conversation.preparation_binding,
+                summary,
             )
         if not runner_preparation_verified(conversation, response):
             response = httpx.Response(

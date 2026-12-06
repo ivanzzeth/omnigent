@@ -11,7 +11,6 @@ it("does not claim readiness for the unchanged legacy path", () => {
 
 it.each([
   [undefined, "Waiting for preparation"],
-  ["invalid-json", "Waiting for preparation"],
   [JSON.stringify({ status: "passed" }), "Preparation unsupported"],
   [JSON.stringify({ schema_version: 1, status: "unsupported" }), "Preparation unsupported"],
   [
@@ -29,14 +28,7 @@ it.each([
     "Validation ready",
   ],
 ])("renders the original observation %s", (result, expected) => {
-  render(
-    <PreparationStatus
-      labels={{
-        lingxiao_preparation: "{}",
-        ...(result ? { lingxiao_preparation_result: result } : {}),
-      }}
-    />,
-  );
+  render(<PreparationStatus binding={{}} result={result ? JSON.parse(result) : undefined} />);
   expect(screen.getByRole("status")).toHaveTextContent(expected);
   expect(screen.getByText(/Source availability/)).toBeInTheDocument();
 });

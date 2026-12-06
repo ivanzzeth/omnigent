@@ -501,6 +501,7 @@ class ConversationStore(ABC):
         git_metadata_grant: GitMetadataGrant | None = None,
         conversation_id: str | None = None,
         project_id: str | None = None,
+        preparation_binding: dict[str, Any] | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         labels: dict[str, str] | None = None,
         reasoning_effort: str | None = None,
@@ -1299,6 +1300,12 @@ class ConversationStore(ABC):
             Serialized as JSON. Empty dict is stored as ``"{}"``.
         """
         ...
+
+    def set_preparation_result(
+        self, conversation_id: str, binding: dict[str, Any] | None, result: dict[str, Any] | None
+    ) -> None:
+        """Persist an observation only while its complete binding remains current."""
+        raise NotImplementedError
 
     @abstractmethod
     def set_session_usage(

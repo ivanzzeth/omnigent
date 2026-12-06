@@ -1531,6 +1531,8 @@ def _build_session_response(
         native_usage_baseline=native_usage_baseline,
         last_task_error=last_task_error,
         external_session_id=conv.external_session_id,
+        preparation_binding=conv.preparation_binding,
+        preparation_result=conv.preparation_result,
         terminal_launch_args=conv.terminal_launch_args,
         # Replay outstanding approval prompts into the snapshot.
         # The live SSE stream has no buffer, so a prompt emitted
@@ -5759,7 +5761,9 @@ async def _ensure_runner_session_initialized(
             resp = await initializer.initialize(
                 conv,
                 runner_client,
-                timeout=preparation_timeout(conv.labels, _RUNNER_SESSION_INIT_TIMEOUT_S),
+                timeout=preparation_timeout(
+                    conv.preparation_binding, _RUNNER_SESSION_INIT_TIMEOUT_S
+                ),
                 suppress_recovery_turn=suppress_recovery_turn,
                 resume_interrupted_turn=resume_interrupted_turn,
                 trigger=trigger,
@@ -5775,7 +5779,9 @@ async def _ensure_runner_session_initialized(
                     suppress_recovery_turn=suppress_recovery_turn,
                     resume_interrupted_turn=resume_interrupted_turn,
                 ),
-                timeout=preparation_timeout(conv.labels, _RUNNER_SESSION_INIT_TIMEOUT_S),
+                timeout=preparation_timeout(
+                    conv.preparation_binding, _RUNNER_SESSION_INIT_TIMEOUT_S
+                ),
             )
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,
@@ -5816,6 +5822,7 @@ async def _ensure_runner_session_initialized(
         if (
             require_success
             or conv.inference_snapshot is not None
+            or conv.preparation_binding is not None
             or "lingxiao_preparation" in conv.labels
         ):
             raise OmnigentError(
@@ -11893,6 +11900,9 @@ async def _create_session_from_existing_agent(
         )
         with creation_stage("create_persistence_ms"):
             conv = conversation_store.create_conversation(
+                preparation_binding=body.preparation_binding.model_dump()
+                if body.preparation_binding
+                else None,
                 agent_id=agent.id,
                 title=body.title,
                 parent_conversation_id=body.parent_session_id,
