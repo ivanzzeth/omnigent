@@ -222,21 +222,6 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
     return procs
 
 
-def _process_start_stamp(proc: psutil.Process) -> float:
-    """Return ``proc``'s creation time on a clock that wall-clock steps can't move.
-
-    Linux ``create_time()`` adds ``/proc/stat`` btime, which shifts when NTP or a
-    hypervisor steps the clock; psutil 7 exposes the boot-relative start instead.
-    """
-    platform_create_time = getattr(getattr(proc, "_proc", None), "create_time", None)
-    if callable(platform_create_time):
-        with suppress(TypeError):  # psutil < 7 and non-Linux take no monotonic flag
-            stamp = platform_create_time(monotonic=True)
-            if isinstance(stamp, float):
-                return stamp
-    return proc.create_time()
-
-
 def _snapshot_identities(pid: int) -> dict[int, float]:
     """Snapshot a process tree using PID plus creation time identity."""
     identities: dict[int, float] = {}
@@ -244,7 +229,7 @@ def _snapshot_identities(pid: int) -> dict[int, float]:
         if proc.pid <= 1 or proc.pid == os.getpid():
             continue
         with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-            identities[proc.pid] = _process_start_stamp(proc)
+            identities[proc.pid] = proc.create_time()
     return identities
 
 
@@ -274,7 +259,7 @@ def _signal_identities(identities: dict[int, float], *, force: bool) -> None:
             continue
         try:
             proc = psutil.Process(pid)
-            if _process_start_stamp(proc) != create_time:
+            if proc.create_time() != create_time:
                 continue
             if force:
                 proc.kill()
@@ -291,7 +276,7 @@ def _identity_in_group(identities: dict[int, float], pgid: int) -> bool:
     for pid, create_time in identities.items():
         try:
             proc = psutil.Process(pid)
-            if _process_start_stamp(proc) == create_time and _getpgid_fn(pid) == pgid:
+            if proc.create_time() == create_time and _getpgid_fn(pid) == pgid:
                 return True
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
             continue
@@ -452,21 +437,8 @@ def capture_process_tree(process: _ProcessLike | None) -> dict[int, float]:
     """Capture stable identities for a process and all observable descendants."""
     if process is None or process.pid is None:
         return {}
-    identities: dict[int, float] = {}
-    try:
-        root = psutil.Process(process.pid)
-        observed = [root, *root.children(recursive=True)]
-    except psutil.NoSuchProcess:
-        return identities
-    except psutil.AccessDenied:
-        observed = []
-
-    for proc in observed:
-        try:
-            identities[proc.pid] = proc.create_time()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    return identities
+    refresh_process_tree(process)
+    return _remember_identities(process, {})
 
 
 def process_identities_alive(identities: dict[int, float]) -> bool:
