@@ -2,7 +2,7 @@ import { useConversations } from "@/hooks/useConversations";
 
 // Reuse component tests' session-list fixtures at the scope-cache boundary.
 export function useScopeCache(
-  visibility: "mine" | "shared",
+  visibility: "all" | "mine" | "shared",
   refreshIntervalMs: number | false,
   enabled = true,
 ) {

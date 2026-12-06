@@ -1494,8 +1494,8 @@ function ProjectFolder({
       action. */
   onConversationsLoaded?: (name: string, conversations: Conversation[]) => void;
 }) {
-  const { registerFolder, sortBy } = useSidebarData();
-  const query = useProjectSessions(name, expanded, sortBy);
+  const { registerFolder, sortBy, selectedView } = useSidebarData();
+  const query = useProjectSessions(name, expanded, sortBy, selectedView === "all" ? "all" : "mine");
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
     [query.data],
@@ -1946,15 +1946,9 @@ function ConversationList({
     const pinned = orderByPinnedTimestamp(notArchived.filter((c) => pinnedSet.has(c.id)));
     const pinnedIdSet = new Set(pinned.map((c) => c.id));
 
-    // The Projects section renders the same folders on every filter (scope to
-    // notArchived, not tabScoped, so folders don't empty out on Shared or
-    // Archived). Filing is owner-only, though — UNLIKE pins — so membership is
-    // gated on ownership: a folder only ever holds the viewer's OWNED sessions.
-    // Without the guard the legacy label arm would match a shared session by
-    // project name alone, pulling a foreign session into the viewer's folder
-    // (and out of the flat Shared list via filedIds). Each folder holds its
-    // non-pinned sessions — pinning a project's last one leaves it empty.
-    // Grouped views drop the folders: filed sessions join the groups instead.
+    // All may include accessible project sessions without ownership. Only exact
+    // project IDs identify those rows; legacy names still require ownership.
+    // Grouped views drop the folders so filed sessions join the groups instead.
     const filedIds = new Set<string>();
     const projectGroups: {
       id: string | null;
@@ -1962,11 +1956,11 @@ function ConversationList({
       icon?: string | null;
       conversations: Conversation[];
     }[] = (grouped ? [] : projects).map(({ id, name, icon }) => {
-      // Dual-read membership: a session belongs to this folder if it has
-      // the first-class id OR the legacy omni_project label of this name,
-      // and (filing being owner-only) the viewer owns it.
+      // Name-only membership remains owner-scoped even in All.
       const inProject = notArchived.filter(
-        (c) => sessionBelongsToProject(c, { id, name }, viewerId) && !pinnedIdSet.has(c.id),
+        (c) =>
+          sessionBelongsToProject(c, { id, name }, viewerId, activeTab === "all") &&
+          !pinnedIdSet.has(c.id),
       );
       inProject.forEach((c) => filedIds.add(c.id));
       return {

@@ -64,7 +64,7 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 );
 const cached = () => client.getQueryData<ScopeCacheData>(key)!;
 
-it.each(["mine", "shared"] as const)(
+it.each(["all", "mine", "shared"] as const)(
   "refreshes the complete loaded %s window in one request",
   async (scope) => {
     const { result } = renderHook(() => useScopeCache(scope, 60_000), { wrapper });
@@ -230,7 +230,7 @@ it("deduplicates load-more clicks and discards a pending page when disabled", as
   expect(cached().pages[0].data).toHaveLength(30);
 });
 
-it.each(["mine", "shared"] as const)(
+it.each(["all", "mine", "shared"] as const)(
   "queues one %s page behind refresh and uses the refreshed cursor",
   async (scope) => {
     const { result } = renderHook(() => ({ ...useScopeCache(scope, 60_000) }), { wrapper });
@@ -393,7 +393,7 @@ it("rechecks ownership automatically when identity resolves after the lists", as
   expect(fetchPage).toHaveBeenCalledTimes(2);
 });
 
-it.each(["mine", "shared"] as const)(
+it.each(["all", "mine", "shared"] as const)(
   "uses configured page sizes and refresh growth for %s",
   async (scope) => {
     const { result, rerender } = renderHook(

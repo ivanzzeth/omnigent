@@ -2174,6 +2174,35 @@ describe("Sidebar load-more vs collapsed Sessions", () => {
 // query passes `visibility` to the server so the server paginates only the
 // relevant sessions (proper fix for OMNI-6002).
 describe("Sidebar visibility filter (server-side mine/shared split)", () => {
+  it("renders a Core-only read session in its exact-ID dev folder from All", () => {
+    projectsMock.push("dev");
+    const readOnly = conv("issue-310-read", "Claude Code", {
+      owner: "service",
+      permission_level: 1,
+      project_id: "p_dev",
+    });
+    mockConversations([]);
+    useConvMock.mockImplementation(
+      (...args) =>
+        ({
+          data: { pages: [{ data: args[4] === "all" ? [readOnly] : [], has_more: false }] },
+          isLoading: false,
+          isFetching: false,
+          isError: false,
+          hasNextPage: false,
+          fetchNextPage: vi.fn(),
+          refetch: vi.fn(),
+        }) as unknown as ReturnType<typeof useConversations>,
+    );
+    renderSidebar();
+    expect(screen.queryByText("issue-310-read")).toBeNull();
+    selectSessionFilter("all");
+    fireEvent.click(screen.getByRole("button", { name: /^dev/ }));
+    const projectSection = screen.getByText("dev").closest("section")!;
+    expect(within(projectSection).getByText("issue-310-read")).toBeInTheDocument();
+    expect(screen.getAllByText("issue-310-read")).toHaveLength(1);
+  });
+
   it('calls useConversations with visibility="mine" when on the mine tab', () => {
     mockConversations([conv("conv_mine", "Claude Code")]);
     renderSidebar();
@@ -2200,18 +2229,15 @@ describe("Sidebar visibility filter (server-side mine/shared split)", () => {
     expect((sharedCall![2] as { enabled?: boolean }).enabled).toBe(true);
   });
 
-  it("disables the tab-scoped query when on the all tab", () => {
+  it("enables the native All scope when on the all tab", () => {
     mockConversations([conv("conv_mine", "Claude Code")]);
     renderSidebar();
     selectSessionFilter("all");
 
     const calls = useConvMock.mock.calls;
-    // No call should pass visibility="mine" or "shared" — the tab-scoped query
-    // is disabled (enabled=false) when the active tab is "all".
-    const disabledTabCalls = calls.filter(
-      (args) => (args[2] as { enabled?: boolean })?.enabled === false,
-    );
-    expect(disabledTabCalls.length).toBeGreaterThan(0);
+    expect(
+      calls.some((args) => args[4] === "all" && (args[2] as { enabled?: boolean })?.enabled),
+    ).toBe(true);
   });
 
   it("renders sessions from the tab-scoped query on the mine tab", () => {

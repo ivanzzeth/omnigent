@@ -436,7 +436,7 @@ function withRecentlyCreated(
   project: string | undefined,
   includeArchived: boolean,
   queryClient: QueryClient,
-  visibility?: "mine" | "shared" | "archived",
+  visibility?: "all" | "mine" | "shared" | "archived",
 ): ConversationsPage {
   // Recently-created sessions are always owned (active, not archived), so skip
   // injection for "shared" and "archived" filters where they would not belong.
@@ -528,7 +528,7 @@ export async function fetchConversationsPage({
   searchScope?: SessionSearchScope;
   includeArchived: boolean;
   project?: string;
-  visibility?: "mine" | "shared" | "archived";
+  visibility?: "all" | "mine" | "shared" | "archived";
   queryClient: QueryClient;
   signal?: AbortSignal;
   limit?: number;
@@ -617,7 +617,7 @@ let initialListLoadTimed = false;
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,
-  visibility: "mine" | "shared" | "archived" | undefined,
+  visibility: "all" | "mine" | "shared" | "archived" | undefined,
   fetchPage: () => Promise<ConversationsPage>,
 ): Promise<ConversationsPage> {
   if (
@@ -643,7 +643,7 @@ export function useConversations(
   includeArchived = false,
   options: UseConversationsOptions = {},
   project?: string,
-  visibility?: "mine" | "shared" | "archived",
+  visibility?: "all" | "mine" | "shared" | "archived",
 ) {
   // Live updates arrive over the `WS /v1/sessions/updates` push stream
   // (SessionUpdatesProvider), which patches this cache in place as watched
@@ -2554,16 +2554,18 @@ async function fetchProjectSessionsPage(
   after?: string,
   limit = 20,
   sortBy: SessionSortBy = "updated_at",
+  visibility: "mine" | "all" = "mine",
+  signal?: AbortSignal,
 ): Promise<ConversationsPage> {
   const params = new URLSearchParams({
     order: "desc",
     sort_by: sortBy,
     limit: String(limit),
-    visibility: "mine",
+    visibility,
     project,
   });
   if (after) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
+  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
   // Carries the server's `code`, so a dead cursor stays recognizable.
   if (!res.ok) throw await apiErrorFromResponse(res);
   return applySessionTombstones((await res.json()) as ConversationsPage, true);
@@ -2583,12 +2585,25 @@ export function useProjectSessions(
   project: string,
   enabled: boolean,
   sortBy: SessionSortBy = "updated_at",
+  visibility: "mine" | "all" = "mine",
 ) {
-  const queryKey = ["project-sessions", project, ...(sortBy === "created_at" ? [sortBy] : [])];
+  const queryKey = [
+    "project-sessions",
+    project,
+    ...(sortBy === "created_at" ? [sortBy] : visibility === "all" ? [undefined] : []),
+    ...(visibility === "all" ? ["all"] : []),
+  ];
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam }) =>
-      fetchProjectSessionsPage(project, pageParam as string | undefined, 20, sortBy),
+    queryFn: ({ pageParam, signal }) =>
+      fetchProjectSessionsPage(
+        project,
+        pageParam as string | undefined,
+        20,
+        sortBy,
+        visibility,
+        signal,
+      ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
       lastPage.has_more ? (lastPage.last_id ?? undefined) : undefined,
