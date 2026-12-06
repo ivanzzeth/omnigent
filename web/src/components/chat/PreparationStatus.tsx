@@ -10,6 +10,7 @@ export function PreparationStatus({
   const observed = result ?? null;
   const status =
     observed === null ? "pending" : observed.schema_version === 1 ? observed.status : "unsupported";
+  const historical = !binding && observed !== null;
   const display =
     status === "passed" && observed?.validation_status === "passed"
       ? "Validation ready (last initialization)"
@@ -23,12 +24,15 @@ export function PreparationStatus({
   return (
     <details className="border-b p-2 text-sm" aria-label="Project preparation">
       <summary>
-        <span role="status">{display}</span>
+        <span role="status">
+          {historical ? "Historical preparation observation — not current READY" : display}
+        </span>
       </summary>
       <p>
         Source availability, validation readiness and native permission effects are separate
         observations.
       </p>
+      {historical && <p>{display}. The execution binding has been revoked.</p>}
       {observed ? (
         <pre className="overflow-auto whitespace-pre-wrap text-xs">
           {JSON.stringify(observed, null, 2)}
