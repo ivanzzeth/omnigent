@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ from omnigent.db.utils import generate_agent_id
 from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
+from omnigent.runner.preparation_protocol import PreparationBinding, preparation_digest
 from omnigent.runner.session_init_protocol import (
     build_runner_session_init_payload,
     parse_runner_session_init_envelope,
@@ -68,6 +70,101 @@ def _conversation() -> Conversation:
         workspace="/tmp/workspace",
         labels={"example": "value"},
     )
+
+
+@pytest.mark.parametrize(
+    "protocol", ["old", "failed", "wrong_generation", "wrong_mode", "current"]
+)
+async def test_preparation_is_required_before_original_forward(protocol: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _ensure_runner_session_initialized
+    from omnigent.server.runner_session_init import runner_preparation_verified
+
+    conversation = _conversation()
+    conversation.harness_override = "codex-native"
+    task = PreparationBinding.model_validate(
+        {
+            "org_id": "org",
+            "project_id": "project",
+            "connection_id": "connection",
+            "connection_revision": 1,
+            "run_id": "run",
+            "generation": 1,
+            "agent_id": "agent",
+            "host_id": "host",
+            "role": "reviewer",
+            "definition": {
+                "schema_version": 1,
+                "components": [
+                    {
+                        "name": "component",
+                        "locks": ["lock"],
+                        "check": {"argv": ["tool", "--check"]},
+                    }
+                ],
+            },
+        }
+    )
+    conversation.labels["lingxiao_preparation"] = task.model_dump_json()
+    prepared = {
+        "schema_version": 1,
+        "status": "failed" if protocol == "failed" else "passed",
+        "validation_status": "passed",
+        "session_id": conversation.id,
+        "workspace": conversation.workspace,
+        "binding": task.model_dump(exclude={"definition"}),
+        "definition_hash": preparation_digest(task.definition.model_dump()),
+        "mode_hash": preparation_digest(["codex-native", conversation.terminal_launch_args]),
+    }
+    if protocol == "wrong_generation":
+        prepared["binding"]["generation"] = 2
+    if protocol == "wrong_mode":
+        prepared["mode_hash"] = "old-mode"
+    payload = {} if protocol == "old" else {"preparation": prepared}
+    assert runner_preparation_verified(conversation, httpx.Response(201, json=payload)) == (
+        protocol == "current"
+    )
+    if protocol != "current":
+        client = _Client()
+        client.response_json = payload
+        client.release.set()
+        initializer = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+        with pytest.raises(OmnigentError):
+            await _ensure_runner_session_initialized(
+                conversation.id, conversation, client, Mock(), initializer
+            )  # type: ignore[arg-type]
+
+
+async def test_preparation_timeout_is_bounded_by_declared_budget_and_rechecks_disk() -> None:
+    from omnigent.runner.preparation_protocol import PREPARATION_LABEL
+
+    conversation = _conversation()
+    conversation.labels[PREPARATION_LABEL] = json.dumps(
+        {
+            "org_id": "org",
+            "project_id": "project",
+            "connection_id": "connection",
+            "connection_revision": 1,
+            "run_id": "run",
+            "generation": 1,
+            "agent_id": "agent",
+            "host_id": "host",
+            "role": "reviewer",
+            "definition": {
+                "schema_version": 1,
+                "timeout": 180,
+                "components": [
+                    {"name": "component", "locks": ["lock"], "check": {"argv": ["tool"]}}
+                ],
+            },
+        }
+    )
+    client = _Client()
+    client.release.set()
+    initializer = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+    assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
+    await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+    await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+    assert len(client.calls) == 2
 
 
 @pytest.mark.asyncio

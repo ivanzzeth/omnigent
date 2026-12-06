@@ -20,6 +20,43 @@ from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 
 
+async def test_cancellation_during_cleanup_cannot_return_passed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner import project_prepare
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = project_prepare.terminate_subprocess
+
+    async def parked_cleanup(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(project_prepare, "terminate_subprocess", parked_cleanup)
+    task = asyncio.create_task(
+        run_prepare_command(
+            (sys.executable, "-c", "pass"),
+            workspace=tmp_path,
+            relative_cwd=".",
+            timeout=5,
+            env={},
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 @pytest.mark.parametrize("code", [0, 7])
 async def test_prepare_observes_exit_and_actual_workspace(tmp_path: Path, code: int) -> None:
     result = await run_prepare_command(

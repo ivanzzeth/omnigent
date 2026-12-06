@@ -1,4 +1,5 @@
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
+import { PreparationStatus } from "@/components/chat/PreparationStatus";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useConversationRedirect } from "@/hooks/useConversationRedirect";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
@@ -1244,6 +1245,7 @@ export function ChatPage() {
 
   return (
     <SessionSharedContext.Provider value={isSessionShared}>
+      <PreparationStatus labels={activeConv?.labels} />
       <SessionLayout mainAgent={mainAgent} />
       <ReconnectSessionDialog
         open={dialogOpen}

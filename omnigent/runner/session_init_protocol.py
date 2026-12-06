@@ -9,6 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import GitMetadataGrant
+from omnigent.runner.preparation_protocol import (
+    PREPARATION_LABEL,
+    PreparationBinding,
+)
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -36,6 +40,7 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     parent_session_id: str | None = None
     root_session_id: str | None = None
     inference_config: dict[str, object] | None = None
+    preparation: PreparationBinding | None = None
 
 
 class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any
@@ -99,6 +104,11 @@ def build_runner_session_init_payload(
             parent_session_id=conversation.parent_conversation_id,
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
+            preparation=(
+                PreparationBinding.model_validate_json(conversation.labels[PREPARATION_LABEL])
+                if PREPARATION_LABEL in conversation.labels
+                else None
+            ),
         ),
     )
     return {

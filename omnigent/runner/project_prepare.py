@@ -34,6 +34,7 @@ class PrepareCommandResult:
     cwd: str
     started_at: float
     finished_at: float
+    invocation: str | None = None
 
 
 async def run_prepare_command(
@@ -68,20 +69,21 @@ async def run_prepare_command(
         executable: str | None,
     ) -> PrepareCommandResult:
         return PrepareCommandResult(
-            status, reason, exit_code, executable, str(cwd), started, time.time()
+            status, reason, exit_code, executable, str(cwd), started, time.time(), invocation
         )
 
     # Resolve against the exact environment and cwd that exec will use.
     command = argv[0]
     if os.sep in command:
-        executable = str((cwd / command).resolve())
+        invocation = str((cwd / command).absolute())
     else:
-        executable = shutil.which(command, path=env.get("PATH", ""))
-    if executable is None:
+        invocation = shutil.which(command, path=env.get("PATH", ""))
+    if invocation is None:
         return result("failed", "tool_missing", None, None)
+    executable = str(Path(invocation).resolve())
     try:
         process = await asyncio.create_subprocess_exec(
-            executable,
+            invocation,
             *argv[1:],
             cwd=cwd,
             env=env,
@@ -114,4 +116,8 @@ async def run_prepare_command(
             return result("failed", "command_timeout", None, executable)
         return result("passed" if code == 0 else "failed", "command_exit", code, executable)
     finally:
+        current = asyncio.current_task()
+        cancellations = current.cancelling() if current is not None else 0
         await await_cleanup_task(asyncio.create_task(cleanup()))
+        if current is not None and current.cancelling() > cancellations:
+            raise asyncio.CancelledError
