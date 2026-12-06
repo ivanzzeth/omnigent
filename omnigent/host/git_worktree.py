@@ -367,7 +367,8 @@ def _ensure_base_resolvable(repo_root: str, base_branch: str) -> None:
     # rev-parse treats args after "--" as pathspecs, not revs.
     if (
         _run_git(
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{base_branch}^{{commit}}"],
+            cwd=repo_root,
         ).returncode
         == 0
     ):
@@ -376,7 +377,8 @@ def _ensure_base_resolvable(repo_root: str, base_branch: str) -> None:
     _run_git(["fetch"], cwd=repo_root)
     if (
         _run_git(
-            ["rev-parse", "--verify", "--quiet", "--end-of-options", base_branch], cwd=repo_root
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{base_branch}^{{commit}}"],
+            cwd=repo_root,
         ).returncode
         != 0
     ):

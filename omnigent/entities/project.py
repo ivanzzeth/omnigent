@@ -10,7 +10,7 @@ conversation's metadata row (``project_id``), not here.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass
@@ -40,3 +40,6 @@ class Project:
     created_at: int
     updated_at: int | None = None
     config: dict[str, Any] = field(default_factory=dict)
+
+    # Derived response hint; never persisted or used to authorize session access.
+    session_list_visibility: Literal["mine", "all"] | None = None

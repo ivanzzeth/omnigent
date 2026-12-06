@@ -17,11 +17,15 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
+    CAP_PREPARE_REPOSITORY,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
+    HostPrepareRepositoryFrame,
     HostRemoveWorktreeFrame,
+    RepositoryDescriptor,
     encode_host_frame,
 )
+from omnigent.host.git_repository import PreparedRepository
 from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _logger = logging.getLogger(__name__)
@@ -162,7 +166,7 @@ async def _await_host_worktree_result(
             ) from exc
         try:
             return await asyncio.wait_for(future, timeout=_WORKTREE_TIMEOUT_S)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise WorktreeHostUnavailableError(
                 f"host '{host_conn.host_id}' did not respond to {op} within "
                 f"{_WORKTREE_TIMEOUT_S:.0f}s (it may be running an older version "
@@ -170,6 +174,49 @@ async def _await_host_worktree_result(
             ) from exc
     finally:
         pending.pop(request_id, None)
+
+
+async def prepare_repository_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    repository: RepositoryDescriptor,
+) -> PreparedRepository:
+    """Obtain actual source before the existing session/grant/worktree flow.
+
+    The caller must authorize the descriptor; the Host's local setting owns
+    the filesystem root. Older or unconfigured Hosts fail before any send.
+    """
+    if CAP_PREPARE_REPOSITORY not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support managed repository preparation")
+    request_id = secrets.token_hex(8)
+    try:
+        result = await _await_host_worktree_result(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            pending=host_conn.pending_prepare_repositories,
+            request_id=request_id,
+            frame=encode_host_frame(HostPrepareRepositoryFrame(request_id, repository)),
+            op="repository preparation",
+        )
+    except ConnectionError as exc:
+        raise WorktreeHostUnavailableError(
+            "Host disconnected during repository preparation"
+        ) from exc
+    if result.get("status") != "ok":
+        raise WorktreeProxyError(
+            f"repository preparation failed: {result.get('error') or 'no detail'}"
+        )
+    source, head = result.get("source"), result.get("head")
+    if (
+        not isinstance(source, str)
+        or not (PurePosixPath(source).is_absolute() or PureWindowsPath(source).is_absolute())
+        or not isinstance(head, str)
+        or len(head) not in (40, 64)
+        or any(c not in "0123456789abcdef" for c in head)
+    ):
+        raise WorktreeProxyError("Host returned an incomplete repository result")
+    return PreparedRepository(source=source, head=head)
 
 
 async def create_worktree_on_host(

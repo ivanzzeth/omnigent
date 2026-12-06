@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+import tomlkit
+from cachetools import TTLCache
 
 try:
     import tomllib
 except ImportError:  # pragma: no cover - Python < 3.11
     import tomli as tomllib  # type: ignore[no-redef]
+from omnigent.errors import ErrorCategory, ErrorImpact, classify_exception
 from omnigent.harnesses.codex_native.app_server import (
+    CodexDatabricksProfileMissingError,
     build_codex_native_server,
     codex_terminal_env,
 )
+from omnigent.runner.native.orchestration import _native_terminal_start_error_payload
 from tests.harnesses.codex_native.app_server._support import (
     _disable_codex_startup_rpc,
     _test_app_server,
@@ -44,7 +52,7 @@ def test_build_codex_native_server_profile_error_names_profile(
     )
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "missing-databrickscfg"))
 
-    with pytest.raises(OSError, match="profile 'oss'"):
+    with pytest.raises(OSError, match="profile 'oss'") as caught:
         build_codex_native_server(
             socket_path=tmp_path / "codex.sock",
             codex_home=tmp_path / "codex-home",
@@ -55,6 +63,15 @@ def test_build_codex_native_server_profile_error_names_profile(
             ap_server_url=None,
             ap_auth_headers={},
         )
+
+    # The person must fix the profile, so the failure is attributed to config
+    # and its message names the fix.
+    assert isinstance(caught.value, CodexDatabricksProfileMissingError)
+    assert classify_exception(caught.value) == (ErrorCategory.CONFIG, ErrorImpact.BLOCKING)
+    assert "databricks auth login --profile oss" in str(caught.value)
+    payload = _native_terminal_start_error_payload(caught.value, "Codex", session_id="conv_1")
+    assert str(caught.value) in payload["message"]
+    assert "see the runner log" not in payload["message"]
 
 
 def test_build_codex_native_server_uses_profile_host_without_static_token(
@@ -112,6 +129,233 @@ def test_build_codex_native_server_uses_profile_host_without_static_token(
 
     overrides = "\n".join(app_server.config_overrides)
     assert "https://example.cloud.databricks.com/ai-gateway/codex/v1" in overrides
+    assert 'databricks auth token --profile \\"oss\\"' in overrides
+
+
+_UCODE_HOST = "https://example.cloud.databricks.com"
+# Differs from the profile-derived gateway so the tests tell the two routes apart.
+_UCODE_BASE_URL = "https://ucode-gateway.example.com/codex/v1"
+_UCODE_AUTH = f"ug auth-token --host {_UCODE_HOST} --profile ug-oauth-example"
+
+
+def _ucode_codex_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: dict[str, Any] | None
+) -> str:
+    """
+    Build a native Codex server for the ``oss`` profile with *codex* as ucode's entry.
+
+    :param tmp_path: Per-test directory for the profile file and ucode state.
+    :param monkeypatch: Fixture used to isolate the profile, ucode state, and discovery.
+    :param codex: ucode's ``codex`` agent entry for the profile host, or ``None``
+        for no ucode state at all.
+    :returns: The server's config overrides joined by newlines.
+    """
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._find_codex_cli",
+        lambda: sys.executable,
+    )
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        f"[oss]\nhost = {_UCODE_HOST}\nauth_type = databricks-cli\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    state_path = tmp_path / "ucode-state.json"
+    if codex is not None:
+        state = {"workspaces": {_UCODE_HOST: {"agents": {"codex": codex}}}}
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr("omnigent.onboarding.ucode_state._STATE_PATH", state_path)
+
+    def _discovery_offline(_profile: str | None) -> object:
+        raise RuntimeError("model discovery is offline in this test")
+
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        _discovery_offline,
+    )
+    app_server = build_codex_native_server(
+        socket_path=tmp_path / "codex.sock",
+        codex_home=tmp_path / "codex-home",
+        cwd=tmp_path,
+        model="test-model",
+        profile="oss",
+        bridge_dir=tmp_path / "bridge",
+        ap_server_url=None,
+        ap_auth_headers={},
+    )
+    return "\n".join(app_server.config_overrides)
+
+
+def test_build_codex_native_server_takes_gateway_and_auth_from_ucode_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    ucode's ``codex`` entry supplies the gateway, auth command, and refresh cadence.
+
+    ucode is the source of truth for Databricks routing, as it already is for
+    native Claude, so a profile whose workspace ucode configured uses ucode's
+    gateway and login instead of ``databricks auth token --profile``.
+    """
+    overrides = _ucode_codex_overrides(
+        tmp_path,
+        monkeypatch,
+        {
+            "base_url": _UCODE_BASE_URL,
+            "auth_command": _UCODE_AUTH,
+            # ucode writes Codex's cadence inside its ``auth`` table.
+            "auth": {"refresh_interval_ms": 60000},
+        },
+    )
+
+    assert json.dumps(_UCODE_BASE_URL) in overrides
+    assert json.dumps(_UCODE_AUTH) in overrides
+    assert "refresh_interval_ms=60000" in overrides
+    assert "databricks auth token" not in overrides
+
+
+def test_build_codex_native_server_defaults_cadence_without_one_in_ucode_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ucode entry without a refresh cadence keeps the default cadence."""
+    overrides = _ucode_codex_overrides(
+        tmp_path, monkeypatch, {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH}
+    )
+
+    assert json.dumps(_UCODE_AUTH) in overrides
+    assert "refresh_interval_ms=900000" in overrides
+
+
+def test_build_codex_native_server_preserves_structured_ucode_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The native launch retains ucode's direct argv and OAuth refresh deadline."""
+    auth = {
+        "command": "/opt/tools with spaces/ug",
+        "args": ["auth-token", "--profile", 'gateway "profile"', "--host", _UCODE_HOST],
+        "timeout_ms": 180000,
+        "refresh_interval_ms": 60000,
+    }
+    overrides = _ucode_codex_overrides(
+        tmp_path,
+        monkeypatch,
+        {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH, "auth": auth},
+    )
+    provider = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]
+    assert provider["auth"] == auth
+    assert provider["base_url"] == _UCODE_BASE_URL
+
+
+def test_build_codex_native_server_preserves_legacy_auth_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy shell helper can also supply its own refresh deadline."""
+    overrides = _ucode_codex_overrides(
+        tmp_path,
+        monkeypatch,
+        {
+            "base_url": _UCODE_BASE_URL,
+            "auth_command": _UCODE_AUTH,
+            "auth": {"timeout_ms": 180000},
+        },
+    )
+    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
+    assert auth == {
+        "command": "sh",
+        "args": ["-c", _UCODE_AUTH],
+        "timeout_ms": 180000,
+        "refresh_interval_ms": 900000,
+    }
+
+
+@pytest.mark.parametrize("timeout", [None, 0, -1, True, "180000", 1.5])
+def test_build_codex_native_server_defaults_invalid_ucode_auth_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: object
+) -> None:
+    """Malformed state cannot emit an invalid Codex auth deadline."""
+    overrides = _ucode_codex_overrides(
+        tmp_path,
+        monkeypatch,
+        {
+            "base_url": _UCODE_BASE_URL,
+            "auth_command": _UCODE_AUTH,
+            "auth": {"timeout_ms": timeout},
+        },
+    )
+    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
+    assert auth["timeout_ms"] == 15000
+
+
+@pytest.mark.parametrize(
+    "structured",
+    [
+        {"command": "", "args": []},
+        {"command": 1, "args": []},
+        {"command": "ug", "args": "auth-token"},
+        {"command": "ug", "args": ["auth-token", None]},
+    ],
+)
+def test_build_codex_native_server_falls_back_from_malformed_auth_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, structured: dict[str, object]
+) -> None:
+    """An invalid structured command keeps the working legacy shell helper."""
+    overrides = _ucode_codex_overrides(
+        tmp_path,
+        monkeypatch,
+        {"base_url": _UCODE_BASE_URL, "auth_command": _UCODE_AUTH, "auth": structured},
+    )
+    auth = tomllib.loads(overrides)["model_providers"]["omnigent_databricks"]["auth"]
+    assert auth["command"] == "sh"
+    assert auth["args"] == ["-c", _UCODE_AUTH]
+
+
+def test_build_codex_native_server_keeps_profile_path_when_ucode_state_is_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unreadable ucode state file falls back to the profile path without a traceback."""
+
+    def _unreadable(_workspace_url: str) -> object:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr("omnigent.onboarding.ucode_state.read_ucode_state", _unreadable)
+    with caplog.at_level(logging.INFO, logger="omnigent.harnesses.codex_native.app_server"):
+        overrides = _ucode_codex_overrides(tmp_path, monkeypatch, None)
+
+    assert f"{_UCODE_HOST}/ai-gateway/codex/v1" in overrides
+    assert 'databricks auth token --profile \\"oss\\"' in overrides
+    # The gateway lookup's warning names the host; discovery's own fallback names the profile.
+    warnings = [
+        r
+        for r in caplog.records
+        if f"could not read ucode state for {_UCODE_HOST!r}" in r.getMessage()
+    ]
+    assert warnings
+    assert not any(r.exc_info for r in warnings)
+
+
+@pytest.mark.parametrize(
+    "codex",
+    [None, {}, {"base_url": _UCODE_BASE_URL}, {"auth_command": _UCODE_AUTH}],
+    ids=["no-state", "empty-entry", "base-url-only", "auth-only"],
+)
+def test_build_codex_native_server_keeps_profile_path_without_usable_ucode_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    codex: dict[str, Any] | None,
+) -> None:
+    """
+    Without a ucode entry naming both a base URL and auth, the profile path is kept.
+
+    A half-written entry would pair one workspace's gateway with another login,
+    so it never overrides the profile-derived gateway and auth.
+    """
+    overrides = _ucode_codex_overrides(tmp_path, monkeypatch, codex)
+
+    assert f"{_UCODE_HOST}/ai-gateway/codex/v1" in overrides
+    assert _UCODE_BASE_URL not in overrides
+    assert "ug auth-token" not in overrides
     assert 'databricks auth token --profile \\"oss\\"' in overrides
 
 
@@ -270,6 +514,8 @@ def test_build_codex_native_server_pins_profile_resolved_model(
         # Subscription: an explicit pick and a catalog-resolved Default.
         ("gpt-5.5", None, ['model_provider="openai"']),
         ("gpt-5.6-terra", None, ['model_provider="openai"']),
+        ("system.ai.gpt-6-1-sol", None, ['model_provider="openai"']),
+        ("databricks-gpt-5-6-sol", None, None),
         # cli-config: the user's own provider table rides the config copy.
         ("gpt-5.5", None, ['model_provider="Databricks"']),
         # Databricks profile: Default and an explicit pick.
@@ -338,6 +584,7 @@ def test_launch_argv_and_config_pin_name_the_same_model(
     assert comparable_model_id(argv_model) == comparable_model_id(pinned)
     if profile is None:
         assert argv_model == pinned
+        assert pinned == model
 
 
 async def test_start_pins_reasoning_effort_in_config(
@@ -370,6 +617,237 @@ async def test_start_pins_reasoning_effort_in_config(
     assert tomllib.loads(rendered)["model_reasoning_effort"] == "ultra"
     assert rendered.count("model_reasoning_effort") == 1
     assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
+
+
+def test_build_codex_native_server_owns_add_dir_roots(tmp_path: Path) -> None:
+    """``--add-dir`` roots resolve against the workspace, as Codex resolves them."""
+    app_server = build_codex_native_server(
+        socket_path=tmp_path / "codex.sock",
+        codex_home=tmp_path / "codex-home",
+        cwd=tmp_path / "workspace",
+        model=None,
+        profile=None,
+        bridge_dir=tmp_path / "bridge",
+        codex_path="/opt/codex/bin/codex",
+        terminal_launch_args=("--add-dir", "attachments", "--add-dir=/shared"),
+    )
+
+    assert app_server.writable_roots == (str(tmp_path / "workspace" / "attachments"), "/shared")
+
+
+async def test_start_writes_add_dir_roots_for_remote_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Startup appends ``--add-dir`` roots to the private workspace-write roots.
+
+    The ``--remote`` TUI cannot pass them, and the thread it starts takes its
+    writable roots from this config. The user's own roots stay first.
+    """
+    real_codex_home = tmp_path / "real-codex-home"
+    real_codex_home.mkdir()
+    original = '[sandbox_workspace_write]\nwritable_roots = ["/configured"]\n'
+    (real_codex_home / "config.toml").write_text(original, encoding="utf-8")
+    codex_home = tmp_path / "codex-home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(real_codex_home))
+    _disable_codex_startup_rpc(monkeypatch)
+
+    server = _test_app_server(tmp_path, codex_home, tmp_path / "bridge", workspace)
+    server.writable_roots = (str(tmp_path / "attachments"), "/configured")
+    await server.start()
+    await server.close()
+
+    rendered = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+    assert rendered["sandbox_workspace_write"]["writable_roots"] == [
+        "/configured",
+        str(tmp_path / "attachments"),
+    ]
+    assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    ("requested", "inherited", "expected"),
+    [
+        ("minimal", "medium", "low"),
+        ("max", "medium", "xhigh"),
+        (None, "max", "xhigh"),
+        (None, "high", "high"),
+    ],
+)
+@pytest.mark.parametrize("pin_model", [True, False])
+async def test_start_clamps_effort_to_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str | None,
+    inherited: str,
+    expected: str,
+    pin_model: bool,
+) -> None:
+    """The terminal and first turn start with a supported explicit or copied effort."""
+    source_home = tmp_path / "source"
+    source_home.mkdir()
+    original = f'model = "gpt-5.4"\nmodel_reasoning_effort = "{inherited}"\n'
+    (source_home / "config.toml").write_text(original)
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    _disable_codex_startup_rpc(monkeypatch)
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    server.pinned_model = "databricks-gpt-5-4" if pin_model else None
+    server.pinned_effort = requested
+    server.model_catalog_rows = [
+        {
+            "id": "gpt-5.4",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": effort} for effort in ("low", "medium", "high", "xhigh")
+            ],
+        }
+    ]
+
+    try:
+        await server.start()
+        config = tomllib.loads((server.codex_home / "config.toml").read_text())
+        assert config["model_reasoning_effort"] == expected
+        assert (source_home / "config.toml").read_text() == original
+    finally:
+        await server.close()
+
+
+@pytest.mark.parametrize(
+    ("write_failure", "symlink_config"),
+    [
+        (None, False),
+        (None, True),
+        ("rejected", False),
+        ("rejected", True),
+        ("disconnected", False),
+        ("timeout", False),
+        ("unwritable", False),
+    ],
+)
+async def test_start_without_catalog_snapshot_checks_the_live_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    write_failure: str | None,
+    symlink_config: bool,
+) -> None:
+    """Startup repairs the private config without touching the source, locally if the RPC fails."""
+    from unittest.mock import AsyncMock, call
+
+    from omnigent.harnesses.codex_native import app_server
+
+    source_home = tmp_path / "source"
+    source_home.mkdir()
+    original = 'model = "gpt-5.4"\nmodel_reasoning_effort = "max"\n'
+    (source_home / "config.toml").write_text(original)
+    private_home = tmp_path / "codex-home"
+    if symlink_config:
+        private_home.mkdir()
+        (private_home / "config.toml").symlink_to(source_home / "config.toml")
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    _disable_codex_startup_rpc(monkeypatch)
+    client = AsyncMock(spec=app_server.CodexAppServerClient)
+
+    async def request(method: str, params: dict[str, Any]) -> dict[str, object]:
+        if method == "model/list":
+            return {
+                "result": {
+                    "data": [
+                        {
+                            "id": "gpt-5.4",
+                            "supportedReasoningEfforts": [{"reasoningEffort": "xhigh"}],
+                        }
+                    ]
+                }
+            }
+        assert method == "config/batchWrite"
+        if write_failure in ("rejected", "unwritable"):
+            raise app_server.CodexAppServerResponseError(
+                {"code": -32601, "message": "unavailable"}
+            )
+        if write_failure == "disconnected":
+            raise ConnectionError("control socket disconnected")
+        if write_failure == "timeout":
+            await asyncio.Event().wait()
+        # Perform the write so an unmaterialized symlink would change the source.
+        config_path = Path(params["filePath"])
+        document = tomlkit.parse(config_path.read_text())
+        for edit in params["edits"]:
+            document[edit["keyPath"]] = edit["value"]
+        config_path.write_text(tomlkit.dumps(document))
+        return {"result": {}}
+
+    client.request.side_effect = request
+    monkeypatch.setattr(app_server, "_EFFORT_CATALOG_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(app_server, "_EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        app_server.CodexNativeAppServer, "_wait_until_ready", AsyncMock(return_value=client)
+    )
+    trust = AsyncMock()
+    monkeypatch.setattr(app_server.CodexNativeAppServer, "_trust_policy_hooks", trust)
+    server = _test_app_server(tmp_path, private_home, tmp_path / "bridge", tmp_path)
+    # A previous server on this transport left capabilities that allowed max.
+    transport = str(server.socket_path)
+    stale_catalog: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=2, ttl=60)
+    stale_catalog[transport] = [
+        {"id": "gpt-5.4", "supportedReasoningEfforts": [{"reasoningEffort": "max"}]}
+    ]
+    stale_misses: TTLCache[str, set[str]] = TTLCache(maxsize=2, ttl=60)
+    stale_misses[transport] = {"gpt-5.4"}
+    monkeypatch.setattr(app_server, "_effort_catalog_cache", stale_catalog)
+    monkeypatch.setattr(app_server, "_effort_catalog_misses", stale_misses)
+
+    if write_failure == "unwritable":
+        # With both repair writes failing, startup stops before any TUI thread exists.
+        def unwritable(*args: object) -> None:
+            raise PermissionError("private config is read-only")
+
+        monkeypatch.setattr(app_server, "_pin_codex_config_effort", unwritable)
+        with pytest.raises(PermissionError):
+            await server.start()
+        assert (source_home / "config.toml").read_text() == original
+        return
+
+    try:
+        await server.start()
+        assert client.request.await_args_list == [
+            call("model/list", {"includeHidden": True}),
+            call(
+                "config/batchWrite",
+                {
+                    "filePath": str(server.codex_home / "config.toml"),
+                    "edits": [
+                        {
+                            "keyPath": "model_reasoning_effort",
+                            "value": "xhigh",
+                            "mergeStrategy": "replace",
+                        }
+                    ],
+                },
+            ),
+        ]
+        assert (source_home / "config.toml").read_text() == original
+        assert not (private_home / "config.toml").is_symlink()
+        # A failed RPC repair falls back to the local write, so the TUI's thread starts supported.
+        assert (
+            tomllib.loads((private_home / "config.toml").read_text())["model_reasoning_effort"]
+            == "xhigh"
+        )
+        trust.assert_awaited_once_with(client=client)
+        client.close.assert_awaited_once()
+        if write_failure:
+            assert "Could not persist supported Codex reasoning effort at startup" in caplog.text
+        next_client = AsyncMock(spec=app_server.CodexAppServerClient)
+        assert (
+            await app_server.resolve_codex_effort_for_model(
+                next_client, "max", "gpt-5.4", transport=str(server.socket_path)
+            )
+            == "xhigh"
+        )
+        next_client.request.assert_not_awaited()
+    finally:
+        await server.close()
 
 
 class TestPinCodexConfigModel:
@@ -600,45 +1078,184 @@ async def test_codex_native_launch_config_reads_reasoning_effort(
 
 
 @pytest.mark.parametrize(
-    ("model", "expected_effort"),
-    [("gpt-5.6-sol", "ultra"), (None, "ultra"), ("glm-5-2", "medium")],
-    ids=["sol", "no-model", "clamped"],
+    "args, expected",
+    [
+        ([], ()),
+        (["-c", 'mcp_servers.other.tools.foo.approval_mode="approve"'], ()),
+        (["-c", 'mcp_servers.omnigent.command="python"'], ()),
+        (["-c", "mcp_servers.omnigent.tools={}"], ()),
+        (["--model", '-cmcp_servers.omnigent.tools.foo.approval_mode="approve"'], ()),
+        (["--", "-c", 'mcp_servers.omnigent.tools.foo.approval_mode="approve"'], ()),
+        (["-c", 'mcp_servers.omnigent.tools.foo.approval_mode="approve"'], ("foo",)),
+        (["--config=mcp_servers.omnigent.tools.foo.approval_mode='approve'"], ("foo",)),
+        (["-cmcp_servers.omnigent.tools.foo.approval_mode=approve"], ("foo",)),
+        (
+            [
+                "-c",
+                'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+                "-c=mcp_servers.omnigent.tools.foo.approval_mode=approve",
+            ],
+            ("foo",),
+        ),
+    ],
 )
-async def test_apply_codex_thread_effort_updates_the_loaded_thread(
-    monkeypatch: pytest.MonkeyPatch, model: str | None, expected_effort: str
+def test_factory_selects_only_explicit_managed_mcp_tool_leaves(
+    tmp_path: Path, args: list[str], expected: tuple[str, ...]
 ) -> None:
-    """
-    The persisted effort reaches a resumed thread via ``thread/settings/update``.
-
-    A resumed thread runs the rollout's recorded effort — none after a runner
-    restart rebuilt the rollout, the source's on a forked clone — so the launch
-    re-applies the session's effort (clamped to the model's ladder) once the
-    thread has started, instead of leaving the TUI at ``default`` until a web
-    turn happens to send one.
-    """
-    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
-
-    requests: list[tuple[str, dict[str, object]]] = []
-
-    class _FakeClient:
-        def __init__(self, *, ws_url: str, client_name: str) -> None:
-            assert ws_url == "ws://127.0.0.1:9876"
-            assert client_name == "omnigent-codex-native-effort"
-
-        async def connect(self) -> None:
-            return None
-
-        async def close(self) -> None:
-            return None
-
-        async def request(self, method: str, params: dict[str, object]) -> dict[str, object]:
-            requests.append((method, params))
-            return {"result": {}}
-
-    monkeypatch.setattr(codex_native_app_server, "CodexAppServerClient", _FakeClient)
-    await codex_native_app_server.apply_codex_thread_effort(
-        "ws://127.0.0.1:9876", "thread_abc", "ultra", model=model
+    server = build_codex_native_server(
+        socket_path=tmp_path / "socket",
+        codex_home=tmp_path / "home",
+        cwd=tmp_path,
+        model=None,
+        profile=None,
+        bridge_dir=tmp_path / "bridge",
+        codex_path=sys.executable,
+        terminal_launch_args=args,
     )
-    assert requests == [
-        ("thread/settings/update", {"threadId": "thread_abc", "effort": expected_effort})
-    ]
+    assert server.mcp_approved_tools == expected
+    assert not any("mcp_servers" in item for item in server.config_overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        ['mcp_servers.omnigent.tools._default.approval_mode="approve"'],
+        ['"mcp_servers"."omnigent".tools."foo-bar".approval_mode="approve"'],
+        ['mcp_servers.omnigent.tools."*".approval_mode="approve"'],
+        ['mcp_servers.omnigent.tools."foo.bar".approval_mode="approve"'],
+        ['mcp_servers.omnigent.approval_mode="approve"'],
+        ['mcp_servers.omnigent.tools={foo={approval_mode="approve"}}'],
+        ['mcp_servers={omnigent={tools={foo={approval_mode="approve"}}}}'],
+        ["mcp_servers.omnigent.tools.foo.approval_mode=true"],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="approve'],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="approve"\nignored="deny"'],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+            'mcp_servers.omnigent.tools.foo.approval_mode="deny',
+        ],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="ask"'],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+            'mcp_servers.omnigent.tools.foo.approval_mode="deny"',
+        ],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="deny"',
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+        ],
+        [
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+            "mcp_servers.omnigent.tools.foo={}",
+        ],
+        [
+            "mcp_servers.omnigent.tools={}",
+            'mcp_servers.omnigent.tools.foo.approval_mode="approve"',
+        ],
+        ['mcp_servers.omnigent.tools.foo.approval_mode="approve"', "mcp_servers={}"],
+    ],
+)
+def test_factory_rejects_broad_or_conflicting_mcp_approval(
+    tmp_path: Path, overrides: list[str]
+) -> None:
+    with pytest.raises(ValueError, match=r"[Mm]anaged MCP"):
+        build_codex_native_server(
+            socket_path=tmp_path / "socket",
+            codex_home=tmp_path / "home",
+            cwd=tmp_path,
+            model=None,
+            profile=None,
+            bridge_dir=tmp_path / "bridge",
+            codex_path=sys.executable,
+            terminal_launch_args=[arg for override in overrides for arg in ("-c", override)],
+        )
+
+
+def test_git_metadata_roots_are_explicit_ephemeral_and_bound(tmp_path, monkeypatch):
+    from omnigent.entities.conversation import GitMetadataGrant
+    from omnigent.harnesses.codex_native.app_server import _materialize_git_metadata_grant
+    from omnigent.host.git_worktree import _run_git, create_worktree, remove_worktree
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in [
+        ["init", "-b", "main"],
+        [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    ]:
+        assert _run_git(args, cwd=str(repo)).returncode == 0
+    created = create_worktree(repo_path=str(repo), branch_name="topic")
+    cwd = Path(created.workspace)
+    home = tmp_path / "native"
+    home.mkdir()
+    config = tomlkit.dumps(
+        {
+            "permissions": {
+                "git": {
+                    "extends": ":workspace",
+                    "filesystem": {":workspace_roots": {".git": "write"}},
+                    "network": {"enabled": False},
+                }
+            }
+        }
+    )
+    (home / "config.toml").write_text(config)
+    monkeypatch.setenv("OMNIGENT_HOST_ID", "2" * 32)
+    monkeypatch.setenv("OMNIGENT_HOST_NAME", "test")
+    grant = GitMetadataGrant(
+        allow_metadata_write=True,
+        source_workspace=str(repo),
+        worktree_workspace=str(cwd),
+        host_id="2" * 32,
+        branch="topic",
+        permissions_profile="git",
+    )
+    for narrowing in [[], ["-c", 'permissions.git.extends=":read-only"']]:
+        server = build_codex_native_server(
+            socket_path=home / "sock",
+            codex_home=home,
+            cwd=cwd,
+            model=None,
+            profile=None,
+            bridge_dir=home / "bridge",
+            codex_path="/opt/codex/bin/codex",
+            terminal_launch_args=["-c", 'default_permissions="git"', *narrowing],
+            git_metadata_grant=grant,
+        )
+        assert server.git_metadata_grant == (None if narrowing else grant)
+    try:
+        overrides = _materialize_git_metadata_grant(home, cwd, grant, "git")
+        profiles = tomlkit.parse(overrides[0])["permissions"]
+        fs = profiles["git"]["filesystem"]
+        assert fs[str(repo / ".git")] == "write"
+        assert fs[str(repo / ".git" / "worktrees" / "topic")] == "write"
+        assert str(cwd / ".git") not in fs
+        assert profiles["git"]["network"]["enabled"] is False
+        assert (home / "config.toml").read_text() == config
+        for selected in [None, ":read-only", "another"]:
+            assert _materialize_git_metadata_grant(home, cwd, grant, selected) == []
+        assert _materialize_git_metadata_grant(home, cwd, None, "git") == []
+        for changes in [
+            {"host_id": "3" * 32},
+            {"branch": "wrong"},
+            {"worktree_workspace": str(repo)},
+            {"source_workspace": str(tmp_path)},
+        ]:
+            with pytest.raises(ValueError):
+                _materialize_git_metadata_grant(home, cwd, grant.model_copy(update=changes), "git")
+        for mapping in [
+            {":workspace_roots": {".git": "read"}},
+            {":workspace_roots": {".git": "write"}, str(repo / ".git"): "read"},
+        ]:
+            narrowed = tomlkit.parse(config)
+            narrowed["permissions"]["git"]["filesystem"] = mapping
+            (home / "config.toml").write_text(tomlkit.dumps(narrowed))
+            assert _materialize_git_metadata_grant(home, cwd, grant, "git") == []
+    finally:
+        remove_worktree(worktree_path=created.worktree_path, branch="topic", delete_branch=True)

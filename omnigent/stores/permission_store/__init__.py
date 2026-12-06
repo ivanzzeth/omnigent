@@ -2,7 +2,7 @@
 
 Each grant is a ``(user_id, conversation_id, level)`` triple where
 level is an integer: 1=read, 2=edit, 3=manage. The ``"__public__"``
-sentinel user ID represents public read access.
+sentinel user ID represents public link access, capped by the live server policy.
 """
 
 from abc import ABC, abstractmethod
@@ -221,7 +221,7 @@ class PermissionStore(ABC):
         """Check whether *user_id* has a grant at *required_level* or above.
 
         Checks the user's direct grant and the ``__public__`` sentinel
-        grant.  Does NOT handle admin bypass or sub-agent parent
+        grant, subject to the live public ceiling. Does NOT handle admin bypass or sub-agent parent
         delegation — callers are responsible for those.
 
         :param user_id: The authenticated user, or ``None`` if unauthenticated.
@@ -273,6 +273,32 @@ class PermissionStore(ABC):
             every field is falsy (``is_admin=False``, both levels ``None``).
         """
         ...
+
+    def resolve_access_for_sessions(
+        self,
+        user_id: str | None,
+        grants_by_session: dict[str, list[SessionPermission]],
+        is_admin: bool,
+    ) -> dict[str, ResolvedAccess]:
+        """Resolve a list/updates batch from its already-fetched native grants.
+
+        Store injections may apply the same external scope as ``resolve_access``
+        here. No synthetic persisted grants or ownership rows are required.
+        """
+        from omnigent.server.auth import RESERVED_USER_PUBLIC
+
+        return {
+            cid: ResolvedAccess(
+                is_admin=is_admin if user_id is not None else False,
+                user_grant_level=next((g.level for g in grants if g.user_id == user_id), None),
+                public_grant_level=next(
+                    (g.level for g in grants if g.user_id == RESERVED_USER_PUBLIC), None
+                )
+                if user_id is not None
+                else None,
+            )
+            for cid, grants in grants_by_session.items()
+        }
 
     @abstractmethod
     def has_any_grants(self, conversation_id: str) -> bool:

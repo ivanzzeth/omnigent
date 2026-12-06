@@ -8,6 +8,11 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.entities import Conversation
+from omnigent.entities.conversation import GitMetadataGrant
+from omnigent.runner.preparation_protocol import (
+    PREPARATION_LABEL,
+    PreparationBinding,
+)
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -22,6 +27,9 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     created_at: int
     updated_at: int
     workspace: str | None = None
+    host_id: str | None = None
+    git_branch: str | None = None
+    git_metadata_grant: GitMetadataGrant | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     reasoning_effort: str | None = None
     model_override: str | None = None
@@ -32,6 +40,7 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     parent_session_id: str | None = None
     root_session_id: str | None = None
     inference_config: dict[str, object] | None = None
+    preparation: PreparationBinding | None = None
 
 
 class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any
@@ -82,6 +91,9 @@ def build_runner_session_init_payload(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
+            host_id=conversation.host_id,
+            git_branch=conversation.git_branch,
+            git_metadata_grant=conversation.git_metadata_grant,
             labels=conversation.labels,
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
@@ -92,6 +104,11 @@ def build_runner_session_init_payload(
             parent_session_id=conversation.parent_conversation_id,
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
+            preparation=(
+                PreparationBinding.model_validate_json(conversation.labels[PREPARATION_LABEL])
+                if PREPARATION_LABEL in conversation.labels
+                else None
+            ),
         ),
     )
     return {

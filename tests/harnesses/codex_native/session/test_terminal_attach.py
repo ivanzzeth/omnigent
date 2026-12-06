@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import click
 import httpx
@@ -14,6 +15,8 @@ import pytest
 from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.harnesses.codex_native.bridge import (
     CodexNativeBridgeState,
+    read_bridge_startup_error,
+    read_bridge_state,
     write_bridge_state,
 )
 from tests.harnesses.codex_native.session._support import (
@@ -287,6 +290,9 @@ def test_attach_with_forwarder_uses_direct_tmux_when_socket_is_local(
     monkeypatch.setattr(codex_native, "_attach_direct_tmux", fake_attach_direct_tmux)
     monkeypatch.setattr(codex_native, "_attach_with_reconnect", fail_attach_with_reconnect)
 
+    initialize = AsyncMock(side_effect=AssertionError("reattach must not reselect permissions"))
+    monkeypatch.setattr(codex_native, "_initialize_fresh_terminal_thread", initialize)
+
     asyncio.run(
         codex_native._attach_with_forwarder(
             base_url="http://127.0.0.1:8000",
@@ -304,10 +310,12 @@ def test_attach_with_forwarder_uses_direct_tmux_when_socket_is_local(
                 reattached=True,
             ),
             prompt=None,
+            codex_args=("-c", 'default_permissions="old-startup-profile"'),
         )
     )
 
     assert attached == [(socket_path, "main")]
+    initialize.assert_not_awaited()
 
 
 def test_attach_with_forwarder_attaches_before_waiting_for_fresh_thread(
@@ -355,7 +363,7 @@ def test_attach_with_forwarder_attaches_before_waiting_for_fresh_thread(
         :param kwargs: Initialization keyword arguments.
         :returns: Fake Codex thread id.
         """
-        del kwargs
+        assert kwargs["codex_args"] == ("-c", 'default_permissions="restricted"')
         assert attach_started.is_set()
         allow_attach_exit.set()
         return "thread_123"
@@ -406,6 +414,7 @@ def test_attach_with_forwarder_attaches_before_waiting_for_fresh_thread(
                 reattached=False,
             ),
             prompt=None,
+            codex_args=("-c", 'default_permissions="restricted"'),
         )
     )
 
@@ -645,3 +654,76 @@ def test_attach_with_forwarder_falls_back_when_tmux_socket_is_not_local(
     assert websocket_attaches == [
         "ws://127.0.0.1:8000/v1/sessions/conv_abc/resources/terminals/terminal_codex_main/attach"
     ]
+
+
+@pytest.mark.parametrize("permissions_fail", [False, True])
+async def test_fresh_cli_permissions_precede_external_and_bridge_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    permissions_fail: bool,
+) -> None:
+    client = AsyncMock(spec=codex_native.CodexAppServerClient)
+    patch_external = AsyncMock()
+    app_server = AsyncMock()
+    close_terminal = AsyncMock()
+
+    async def update(method: str, params: dict[str, object]) -> dict[str, object]:
+        assert read_bridge_state(tmp_path) is None
+        patch_external.assert_not_awaited()
+        assert (method, params) == (
+            "thread/settings/update",
+            {"threadId": "fresh", "permissions": "restricted"},
+        )
+        if permissions_fail:
+            raise ValueError("unknown permission profile")
+        return {"result": {}}
+
+    client.request.side_effect = update
+    monkeypatch.setattr(codex_native, "_wait_for_thread_started", AsyncMock(return_value="fresh"))
+    monkeypatch.setattr(codex_native, "_patch_external_session_id", patch_external)
+    monkeypatch.setattr(
+        "omnigent.cli_auth.open_server_client", lambda *_args, **_kwargs: httpx.AsyncClient()
+    )
+    monkeypatch.setattr(codex_native, "_attach_terminal_resource", AsyncMock())
+    monkeypatch.setattr(codex_native, "_close_codex_terminal", close_terminal)
+    monkeypatch.setattr(
+        codex_native,
+        "_start_codex_forwarder",
+        lambda **_kwargs: asyncio.create_task(asyncio.sleep(0)),
+    )
+    prepared = codex_native.PreparedCodexTerminal(
+        session_id="conv_abc",
+        terminal_id="terminal_codex_main",
+        tmux_socket=None,
+        tmux_target=None,
+        bridge_dir=tmp_path,
+        thread_id=None,
+        app_server_url="ws://127.0.0.1:9876",
+        app_server=app_server,
+        event_client=client,
+        reattached=False,
+    )
+    operation = codex_native._attach_with_forwarder(
+        base_url="http://ap.example",
+        headers={},
+        prepared=prepared,
+        prompt=None,
+        codex_args=("-c", 'default_permissions="restricted"'),
+    )
+    if permissions_fail:
+        with pytest.raises(ValueError, match="unknown permission profile"):
+            await operation
+        assert read_bridge_state(tmp_path) is None
+        failure = read_bridge_startup_error(tmp_path)
+        assert failure is not None and "unknown permission profile" in failure
+        patch_external.assert_not_awaited()
+    else:
+        await operation
+        assert prepared.thread_id == "fresh"
+        patch_external.assert_awaited_once()
+        state = read_bridge_state(tmp_path)
+        assert state is not None and state.thread_id == "fresh"
+    client.request.assert_awaited_once()
+    client.close.assert_awaited_once()
+    app_server.close.assert_awaited_once()
+    close_terminal.assert_awaited_once()
