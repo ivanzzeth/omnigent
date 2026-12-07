@@ -3828,7 +3828,8 @@ def _build_host_daemon_env(
     )
     from omnigent.onboarding.provider_config import _load_config, provider_credential_env_vars
 
-    forwarded_names = {
+    # Cursor CLI auth must survive the daemon hop before runner filtering.
+    forwarded_names = {"CURSOR_API_KEY", "OMNIGENT_CURSOR_API_KEY"} | {
         name.strip()
         for name in os.environ.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
         if name.strip()
