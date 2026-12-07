@@ -2702,6 +2702,7 @@ async def _run_auto_create_cursor_terminal(
     monkeypatch: pytest.MonkeyPatch,
     agent_spec: AgentSpec | None,
     terminal_launch_args: list[str] | None,
+    managed: str | None = None,
 ) -> dict[str, Any]:
     """Drive ``_auto_create_cursor_terminal`` and return what it wired up.
 
@@ -2718,6 +2719,11 @@ async def _run_auto_create_cursor_terminal(
     """
     from omnigent.runner import _entry as _runner_entry
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(cursor_native_bridge, "approve_mcp_server_for_workspace", lambda _: None)
+    monkeypatch.setattr(
+        cursor_native_bridge, "disable_conflicting_platform_mcp_for_workspace", lambda _: None
+    )
     workspace = tmp_path / "ws"
     workspace.mkdir()
     monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path / "cursor-bridge")
@@ -2750,6 +2756,26 @@ async def _run_auto_create_cursor_terminal(
         _capture_elicitation_supervisor,
     )
 
+    attempts = 0
+
+    async def ensure_relay(session_id, *, explicit_bridge_dir, **_):
+        nonlocal attempts
+        attempts += 1
+        if managed == "timeout":
+            raise TimeoutError
+        if attempts == 1 or managed == "empty":
+            return
+
+        claude_native_bridge._write_json_file(
+            explicit_bridge_dir / "tool_relay.json",
+            {
+                "session_id": session_id,
+                "pid": os.getpid(),
+                "url": "http://unused",
+                "tools": [{"name": name} for name in claude_native_bridge.CURSOR_ISSUE_TOOLS],
+            },
+        )
+
     class _FakeResourceRegistry:
         """Captures the launched terminal spec; no real terminal registry."""
 
@@ -2769,6 +2795,18 @@ async def _run_auto_create_cursor_terminal(
             del terminal_name, session_key, resource_role
             captured["parent_os_env"] = parent_os_env
             captured["spec"] = spec
+            if managed:
+                directory = cursor_native_bridge.bridge_dir_for_session_id(session_id)
+                first_list = claude_native_bridge._handle_mcp_request(
+                    "tools/list", {}, {}, directory
+                )
+                assert {tool["name"] for tool in first_list["tools"]} == {
+                    "lingxiao__issue_get",
+                    "lingxiao__issue_estimates_get",
+                    "lingxiao__issue_estimate_append",
+                    "lingxiao__issue_move",
+                }
+                assert spec.env["OMNIGENT_CURSOR_MCP_EPOCH"]
             return SessionResourceView(
                 id="terminal_cursor_main",
                 type="terminal",
@@ -2778,6 +2816,8 @@ async def _run_auto_create_cursor_terminal(
             )
 
     snapshot = {"workspace": str(workspace), "terminal_launch_args": terminal_launch_args}
+    if managed:
+        snapshot["labels"] = {"lingxiao_run_id": "test-run"}
     fake_client = httpx.AsyncClient(
         base_url="http://test-server",
         transport=httpx.MockTransport(lambda req: httpx.Response(200, json=snapshot)),
@@ -2788,7 +2828,7 @@ async def _run_auto_create_cursor_terminal(
             _FakeResourceRegistry(),  # type: ignore[arg-type]
             lambda _sid, _evt: None,
             server_client=fake_client,
-            ensure_comment_relay=None,
+            ensure_comment_relay=ensure_relay if managed else None,
             agent_spec=agent_spec,
         )
         # The bridge supervisors are gathered in a background task, so give it
@@ -2797,7 +2837,28 @@ async def _run_auto_create_cursor_terminal(
             await asyncio.wait_for(started.wait(), timeout=2.0)
     finally:
         await fake_client.aclose()
+    captured["relay_attempts"] = attempts
     return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["retry", "empty", "timeout"])
+async def test_managed_cursor_first_discovery_waits_for_relay(tmp_path, monkeypatch, outcome):
+    launch = _run_auto_create_cursor_terminal(
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        agent_spec=None,
+        terminal_launch_args=["--force"],
+        managed=outcome,
+    )
+    if outcome != "retry":
+        error = "unavailable" if outcome == "empty" else "timeout"
+        with pytest.raises(RuntimeError, match=f"cursor_mcp_relay_{error}"):
+            await launch
+        return
+    captured = await launch
+    assert captured["relay_attempts"] == 2
+    assert "--force" in captured["spec"].args
 
 
 @pytest.mark.asyncio

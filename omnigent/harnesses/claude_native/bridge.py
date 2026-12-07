@@ -242,6 +242,12 @@ _CONTEXT_FILE = "context.json"
 _USER_CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 _MCP_SERVER_NAME = "omnigent"
 _MCP_PROTOCOL_VERSION = "2024-11-05"
+CURSOR_MCP_EPOCH_ENV = "OMNIGENT_CURSOR_MCP_EPOCH"
+CURSOR_MCP_DISCOVERY_FILE = "cursor-mcp-discovery.json"
+CURSOR_ISSUE_TOOLS = frozenset(
+    f"lingxiao__{tool}"
+    for tool in ("issue_get", "issue_estimates_get", "issue_estimate_append", "issue_move")
+)
 # Tools-changed: harness POSTs to the bridge MCP server's localhost
 # control endpoint, which emits ``notifications/tools/list_changed``
 # on its MCP stdout. Standard MCP notification — unrelated to the
@@ -8111,7 +8117,10 @@ def _handle_and_write_mcp_request(
         else None
     )
     heartbeat = _McpProgressHeartbeat(progress_token, stdout_lock, framed=framed)
+    epoch = os.environ.get(CURSOR_MCP_EPOCH_ENV) if method == "tools/list" else None
+    relay_id = None
     try:
+        relay_id = cursor_issue_relay_id(bridge_dir) if epoch else None
         with heartbeat:
             result = _handle_mcp_request(method, params, tools, bridge_dir)
         response: _JsonObject = {
@@ -8127,6 +8136,17 @@ def _handle_and_write_mcp_request(
         }
     try:
         _write_jsonrpc(response, stdout_lock, framed=framed)
+        if epoch and isinstance(relay_id, str) and relay_id == cursor_issue_relay_id(bridge_dir):
+            result = response.get("result")
+            listed = result.get("tools") if isinstance(result, dict) else None
+            if (
+                isinstance(listed, list)
+                and {tool["name"] for tool in listed} >= CURSOR_ISSUE_TOOLS
+            ):
+                _write_json_file(
+                    bridge_dir / CURSOR_MCP_DISCOVERY_FILE,
+                    {"epoch": epoch, "pid": os.getpid(), "relay": relay_id},
+                )
     finally:
         request_slots.release()
 
@@ -8300,6 +8320,26 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
     if not isinstance(raw_tools, list):
         return []
     return [tool for tool in raw_tools if isinstance(tool, dict)]
+
+
+def cursor_issue_relay_id(bridge_dir: Path, *, session_id: str | None = None) -> str | None:
+    """Identify the existing relay if its active directory contains the issue tools."""
+    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    if session_id is not None and (
+        relay.get("session_id") != session_id or relay.get("pid") != os.getpid()
+    ):
+        return None
+    pid, url, tools = relay.get("pid"), relay.get("url"), relay.get("tools")
+    if not isinstance(pid, int) or not isinstance(url, str) or not isinstance(tools, list):
+        return None
+    if (
+        not {str(tool.get("name")) for tool in tools if isinstance(tool, dict)}
+        >= CURSOR_ISSUE_TOOLS
+    ):
+        return None
+    from omnigent.inner._proc import process_alive
+
+    return f"{pid}:{url}" if process_alive(pid) else None
 
 
 def _call_relay_tool(

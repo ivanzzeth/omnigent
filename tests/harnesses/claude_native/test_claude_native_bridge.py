@@ -6648,6 +6648,75 @@ def test_post_tools_changed_preserves_programming_errors(
 
 
 @pytest.mark.asyncio
+async def test_cursor_discovery_receipt_after_complete_stdio_list(
+    subprocess_bridge_root, monkeypatch
+):
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.harnesses.cursor_native import bridge as cursor_bridge
+
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", subprocess_bridge_root)
+    monkeypatch.setattr(bridge, "_TRUSTED_PARENT", Path(tempfile.gettempdir()))
+    bridge_dir = subprocess_bridge_root / "cursor-session"
+    cursor_bridge.write_mcp_bridge_config(bridge_dir)
+    epoch = cursor_bridge.begin_managed_mcp_startup(bridge_dir)
+    monkeypatch.setenv(bridge.CURSOR_MCP_EPOCH_ENV, epoch)
+    command = cursor_bridge.build_mcp_config(bridge_dir)["mcpServers"]["omnigent"]
+    proc = subprocess.Popen(
+        [command["command"], *command["args"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    async def receive():
+        return await asyncio.to_thread(_read_json_line, proc.stdout, timeout_s=5.0)
+
+    async def rpc(request_id, method, params):
+        _write_json_line(
+            proc.stdin, {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        )
+        return (await receive())["result"]
+
+    async def execute(name, arguments):
+        return {"result": {"name": name, **arguments}}
+
+    relay = None
+    try:
+        init = await rpc(1, "initialize", {})
+        assert init["capabilities"]["tools"]["listChanged"]
+        early = await rpc(2, "tools/list", {})
+        assert "lingxiao__issue_get" not in {tool["name"] for tool in early["tools"]}
+        assert not cursor_bridge._managed_mcp_discovered(bridge_dir, epoch)
+        relay = start_tool_relay(
+            bridge_dir=bridge_dir,
+            tools=[{"name": name} for name in bridge.CURSOR_ISSUE_TOOLS],
+            tool_executor=execute,
+            loop=asyncio.get_running_loop(),
+            session_id="conv_cursor",
+        )
+        await asyncio.to_thread(post_tools_changed, bridge_dir)
+        assert (await receive())["method"] == "notifications/tools/list_changed"
+        assert not cursor_bridge._managed_mcp_discovered(bridge_dir, epoch)
+        listed = await rpc(3, "tools/list", {})
+        assert {tool["name"] for tool in listed["tools"]} >= bridge.CURSOR_ISSUE_TOOLS
+        reply = await rpc(
+            4, "tools/call", {"name": "lingxiao__issue_get", "arguments": {"issue_id": "#397"}}
+        )
+        assert not reply.get("isError")
+        assert "#397" in json.dumps(reply)
+        assert cursor_bridge._managed_mcp_discovered(bridge_dir, epoch)
+        assert not cursor_bridge._managed_mcp_discovered(
+            bridge_dir, cursor_bridge.begin_managed_mcp_startup(bridge_dir)
+        )
+    finally:
+        if relay is not None:
+            relay.close()
+        proc.stdin.close()
+        await asyncio.to_thread(proc.wait, timeout=5.0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("result_kind", ["text", "images", "image_error"])
 @pytest.mark.parametrize("cancellable", [False, True])
 async def test_channel_server_relays_active_omnigent_tools(

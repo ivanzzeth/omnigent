@@ -131,6 +131,7 @@ class _EnsureCommentRelay(Protocol):
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        required_tools: frozenset[str] = frozenset(),
     ) -> None:
         pass
 
@@ -3079,6 +3080,10 @@ async def _post_codex_thread_reset_notice(
         )
 
 
+class _CursorMcpRelayError(RuntimeError):
+    """Safe, actionable failure of the managed Cursor's relay startup."""
+
+
 async def _auto_create_cursor_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -3088,25 +3093,10 @@ async def _auto_create_cursor_terminal(
     ensure_comment_relay: _EnsureCommentRelay | None = None,
     agent_spec: AgentSpec | ResolvedSpec | None = None,
 ) -> SessionResourceView:
-    """
-    Auto-create the Cursor TUI terminal for a cursor-native session.
+    """Launch Cursor in the runner-owned pane with its session-scoped MCP bridge.
 
-    Launches ``cursor-agent`` (no args → interactive TUI) in a runner-owned
-    tmux pane. Auth is the ambient ``cursor-agent login`` (``$HOME/.cursor``),
-    so HOME is inherited and no extension bridge is written (cursor owns its own
-    tool surface). On first launch in an untrusted workspace the TUI shows a
-    one-time "Trust this workspace" prompt the user accepts.
-
-    :param session_id: Session/conversation identifier.
-    :param resource_registry: Session resource registry for launching the
-        terminal.
-    :param publish_event: Runner session event publisher.
-    :param server_client: Runner Omnigent server client.
-    :param agent_spec: Optional resolved agent spec for the session. When it
-        declares a cursor-agent model (``executor.model``), that model is passed
-        to the TUI via ``--model`` unless the user already pinned one through the
-        passthrough launch args.
-    :returns: Created terminal resource view.
+    Cursor still owns interactive login, approval and model selection. For a
+    trusted issue run, establish the scoped tool relay before starting Cursor.
     """
     from omnigent.harnesses.cursor_native.main import resolve_cursor_executable
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -3123,6 +3113,7 @@ async def _auto_create_cursor_terminal(
     await _cancel_auto_forwarder_task(session_id)
     from omnigent.harnesses.cursor_native.bridge import (
         approve_mcp_server_for_workspace,
+        begin_managed_mcp_startup,
         bridge_dir_for_session_id,
         write_fork_preamble,
         write_hooks_config,
@@ -3228,6 +3219,38 @@ async def _auto_create_cursor_terminal(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    epoch = begin_managed_mcp_startup(bridge_dir) if launch_config.platform_issue_run else ""
+    from omnigent.harnesses.claude_native.bridge import (
+        CURSOR_ISSUE_TOOLS,
+        CURSOR_MCP_EPOCH_ENV,
+        cursor_issue_relay_id,
+    )
+
+    if epoch:
+        if server_client is None or ensure_comment_relay is None:
+            raise _CursorMcpRelayError(
+                "cursor_mcp_relay_unavailable: runner relay is not configured"
+            )
+        try:
+            async with asyncio.timeout(30):
+                for attempt in range(2):
+                    if attempt:
+                        await asyncio.sleep(0.25)
+                    await ensure_comment_relay(
+                        session_id,
+                        explicit_bridge_dir=bridge_dir,
+                        required_tools=CURSOR_ISSUE_TOOLS,
+                    )
+                    if cursor_issue_relay_id(bridge_dir, session_id=session_id):
+                        break
+                else:
+                    raise _CursorMcpRelayError(
+                        "cursor_mcp_relay_unavailable: issue tool directory incomplete"
+                    )
+        except TimeoutError:
+            raise _CursorMcpRelayError(
+                "cursor_mcp_relay_timeout: issue tool discovery timed out"
+            ) from None
     write_mcp_config(
         Path(workspace),
         bridge_dir,
@@ -3236,6 +3259,9 @@ async def _auto_create_cursor_terminal(
     # Register the cursor ``stop`` hook that captures per-turn token usage into
     # the bridge dir for the usage forwarder below (see cursor_native_usage).
     write_hooks_config(Path(workspace), bridge_dir)
+    if epoch:
+        # The management subprocess must not attest for the interactive TUI.
+        await asyncio.to_thread(approve_mcp_server_for_workspace, Path(workspace))
     cursor_command = resolve_cursor_executable()
     cursor_args = list(launch_config.terminal_launch_args or [])
     if "--approve-mcps" not in cursor_args:
@@ -3273,7 +3299,7 @@ async def _auto_create_cursor_terminal(
             ),
             command=cursor_command,
             args=cursor_args,
-            env={},
+            env={CURSOR_MCP_EPOCH_ENV: epoch} if epoch else {},
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,
@@ -3324,13 +3350,14 @@ async def _auto_create_cursor_terminal(
     )
     from omnigent.harnesses.cursor_native.usage import supervise_cursor_usage_forwarder
 
-    if server_client is not None and ensure_comment_relay is not None:
+    if not epoch and server_client is not None and ensure_comment_relay is not None:
         await ensure_comment_relay(
             session_id,
             explicit_bridge_dir=bridge_dir,
             await_notify=False,
         )
-    approve_mcp_server_for_workspace(Path(workspace))
+    if not epoch:
+        approve_mcp_server_for_workspace(Path(workspace))
 
     async def _supervise_cursor_native_bridges() -> None:
         """Run the transcript forwarder and the approval mirror together.
@@ -8251,6 +8278,10 @@ def _native_terminal_start_error_payload(
         exc_info=exc,
         extra=extra,
     )
+    if isinstance(exc, _CursorMcpRelayError):
+        code, message = str(exc).split(": ", 1)
+        return {"code": code, "error_id": error_id, "message": message}
+
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeHookInterpreterMismatchError
     from omnigent.harnesses.pi_native.main import PiNativeCliOutdatedError
     from omnigent.terminals.registry import TerminalExitedDuringLaunch

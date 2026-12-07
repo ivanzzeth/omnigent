@@ -31,6 +31,13 @@ from typing import TYPE_CHECKING
 import click
 
 from omnigent._platform import stable_user_id
+from omnigent.harnesses.claude_native.bridge import (
+    CURSOR_MCP_DISCOVERY_FILE,
+    _read_json_file,
+    _write_json_file,
+    cursor_issue_relay_id,
+)
+from omnigent.inner._proc import process_alive
 from omnigent.native.input_diagnostics import current_input_attributes, log_input_event
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -44,6 +51,7 @@ BRIDGE_DIR_ENV_VAR = "HARNESS_CURSOR_NATIVE_BRIDGE_DIR"
 
 _BRIDGE_ROOT = Path(tempfile.gettempdir()) / f"omnigent-{stable_user_id()}" / "cursor-native"
 _TMUX_FILE = "tmux.json"
+_MCP_STARTUP_FILE = "cursor-mcp-startup.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_CONFIG_FILE = "mcp.json"
 _HOOKS_CONFIG_FILE = "hooks.json"
@@ -137,6 +145,28 @@ _INTERRUPT_SETTLE_TIMEOUT_S = 2.0
 #: must Escape/clear any restored unfinished turn or draft before pasting. Set
 #: by the runner after a successful ``preseed_resume_state``; consumed once.
 _PENDING_COLD_RESUME_INTERRUPT_FILE = "pending_cold_resume_interrupt"
+
+
+def begin_managed_mcp_startup(bridge_dir: Path) -> str:
+    """Invalidate a prior launch before any await or native startup."""
+    epoch = uuid.uuid4().hex
+    _write_json_file(bridge_dir / _MCP_STARTUP_FILE, {"epoch": epoch})
+    (bridge_dir / _TMUX_FILE).unlink(missing_ok=True)
+    return epoch
+
+
+def managed_mcp_epoch(bridge_dir: Path) -> str:
+    epoch = _read_json_file(bridge_dir / _MCP_STARTUP_FILE).get("epoch")
+    return epoch if isinstance(epoch, str) else ""
+
+
+def _managed_mcp_discovered(bridge_dir: Path, epoch: str) -> bool:
+    info = _read_json_file(bridge_dir / CURSOR_MCP_DISCOVERY_FILE)
+    pid = info.get("pid")
+    if info.get("epoch") != epoch or not isinstance(pid, int) or not process_alive(pid):
+        return False
+    relay = cursor_issue_relay_id(bridge_dir)
+    return relay is not None and info.get("relay") == relay
 
 
 def mark_pending_cold_resume_interrupt(bridge_dir: Path) -> None:
@@ -1013,9 +1043,19 @@ def inject_user_message(
     """
     if not content:
         raise RuntimeError("cursor-native injection requires non-empty content")
+    epoch = managed_mcp_epoch(bridge_dir)
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
+
+    def check_startup_owner() -> None:
+        _check_cancelled(cancel_event)
+        if epoch != managed_mcp_epoch(bridge_dir) or (
+            epoch and read_tmux_info(bridge_dir) != info
+        ):
+            raise RuntimeError("cursor_mcp_superseded: terminal launch replaced")
+
+    check_startup_owner()
     # Fast-fail if the TUI already exited: otherwise _settle_pane polls a dead
     # pane for the full timeout and the web message is silently lost. A clear
     # error lets run_turn surface ExecutorError so the UI can say "restart".
@@ -1028,9 +1068,7 @@ def inject_user_message(
     pending_interrupt = bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE
     if pending_interrupt.exists():
         owned_socket, owned_target = socket_path, tmux_target
-        _settle_pane(
-            owned_socket, owned_target, timeout_s=timeout_s, cancel_event=cancel_event
-        )
+        _settle_pane(owned_socket, owned_target, timeout_s=timeout_s, cancel_event=cancel_event)
         inject_interrupt(
             bridge_dir,
             timeout_s=timeout_s,
@@ -1043,16 +1081,24 @@ def inject_user_message(
             or current["socket_path"] != owned_socket
             or current["tmux_target"] != owned_target
         ):
-            raise RuntimeError(
-                "cursor_terminal_exited: the TUI exited; restart the session"
-            )
+            raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
         pending_interrupt.unlink(missing_ok=True)
         if not _session_alive(owned_socket, owned_target):
-            raise RuntimeError(
-                "cursor_terminal_exited: the TUI exited; restart the session"
-            )
+            raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
     if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
         raise RuntimeError("cursor_input_not_ready: composer did not become ready")
+    if epoch:
+        deadline = time.monotonic() + timeout_s
+        while not _managed_mcp_discovered(bridge_dir, epoch):
+            check_startup_owner()
+            if not _session_alive(socket_path, tmux_target):
+                raise RuntimeError("cursor_mcp_stdio_exited: terminal exited during discovery")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "cursor_mcp_discovery_timeout: no complete tools/list from Cursor"
+                )
+            time.sleep(_POLL_INTERVAL_S)
+    check_startup_owner()
     from omnigent.harnesses.cursor_native import forwarder
 
     started_ms = int(time.time() * 1000)
@@ -1114,7 +1160,9 @@ def inject_user_message(
                         late_baselines[path] = forwarder._get_current_rowid(path, strict=True)
     except (OSError, RuntimeError) as exc:
         raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
-    _check_cancelled(cancel_event)
+    check_startup_owner()
+    if epoch and not _managed_mcp_discovered(bridge_dir, epoch):
+        raise RuntimeError("cursor_mcp_stdio_exited: discovery bridge no longer available")
     try:
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     except RuntimeError as exc:
@@ -1337,11 +1385,14 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
-    """Provider ``input_ready_probe``: Cursor's composer placeholder is on screen.
+    """Provider ``input_ready_probe``: Cursor's composer and managed tools are ready.
 
-    :param session_id: Omnigent conversation id (unused; the pane is enough).
+    :param session_id: Omnigent conversation id for managed discovery.
     :param instance: The live terminal; the watcher already captured its pane.
     """
-    del session_id
+    bridge_dir = bridge_dir_for_session_id(session_id)
+    epoch = managed_mcp_epoch(bridge_dir)
+    if epoch and not _managed_mcp_discovered(bridge_dir, epoch):
+        return False
     pane = instance.last_pane_text() or ""
     return any(marker in pane for marker in _IDLE_MARKERS)

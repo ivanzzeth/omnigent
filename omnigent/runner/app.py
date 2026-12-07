@@ -4749,12 +4749,14 @@ def create_runner_app(
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        required_tools: frozenset[str] = frozenset(),
     ) -> None:
         import json as _json
 
         from omnigent.harnesses.claude_native.bridge import (
             BRIDGE_ID_LABEL_KEY,
             bridge_dir_for_bridge_id,
+            cursor_issue_relay_id,
             post_tools_changed,
             start_tool_relay,
         )
@@ -4814,6 +4816,7 @@ def create_runner_app(
             current is not None
             and current.spec_entry is spec_entry
             and current.bridge_dir == bridge_dir
+            and (not required_tools or cursor_issue_relay_id(bridge_dir, session_id=session_id))
         ):
             return
 
@@ -4837,8 +4840,16 @@ def create_runner_app(
                 current is not None
                 and current.spec_entry is spec_entry
                 and current.bridge_dir == bridge_dir
+                and (
+                    not required_tools or cursor_issue_relay_id(bridge_dir, session_id=session_id)
+                )
             ):
                 return
+
+        if required_tools and not required_tools <= {
+            str(tool.get("name")) for tool in relay_schemas
+        }:
+            return  # Do not cache a failed managed discovery as a valid relay.
 
         _captured_session_id = session_id
 
@@ -5384,6 +5395,15 @@ def create_runner_app(
 
         startup_envelope = _fresh_session_init_envelope(conv)
         startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
+
+        if harness_name == "cursor-native" and (startup_labels or {}).get("lingxiao_run_id"):
+            from omnigent.harnesses.cursor_native.bridge import (
+                bridge_dir_for_session_id,
+                managed_mcp_epoch,
+            )
+
+            if not managed_mcp_epoch(bridge_dir_for_session_id(conv)):
+                raise RuntimeError("cursor_mcp_startup_missing: restart the managed terminal")
 
         if harness_name == "claude-native":
             await _ensure_comment_relay_started(
