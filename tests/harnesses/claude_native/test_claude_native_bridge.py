@@ -6890,6 +6890,105 @@ async def test_relay_timeout_cancels_original_callback_and_keeps_channel(
         await asyncio.to_thread(relay.close)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "close"])
+async def test_relay_failure_terminates_real_proxy_shielded_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """The original operation is terminal before native receives its failure."""
+    from omnigent.runner.mcp_execution_registry import (
+        MCP_OPERATION_ID_PARAM,
+        McpExecutionConflict,
+        McpExecutionRegistry,
+        McpExecutionResult,
+    )
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+    monkeypatch.setattr(
+        claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05 if failure == "timeout" else 10
+    )
+    registry = McpExecutionRegistry()
+    started, release, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    writes = []
+    operations = []
+    invocations = 0
+
+    async def external_write():
+        nonlocal invocations
+        invocations += 1
+        started.set()
+        try:
+            await release.wait()
+            writes.append("committed")
+            return McpExecutionResult(200, {"result": {"content": []}})
+        finally:
+            await asyncio.sleep(0.02)
+            cleaned.set()
+
+    async def transport(request):
+        body = json.loads(request.content)
+        operation = body["params"][MCP_OPERATION_ID_PARAM]
+        operations.append(operation)
+        result = await registry.execute(
+            session_id="conv_original",
+            operation_id=operation,
+            step="initial",
+            params={"name": "write", "arguments": {}},
+            run=external_write,
+        )
+        return httpx.Response(result.status_code, json=result.content)
+
+    bridge_dir = tmp_path / "shielded-relay"
+    bridge_dir.mkdir()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(transport), base_url="http://hosted"
+    ) as client:
+        manager = ProxyMcpManager(
+            session_id="conv_original", ap_client=client, execution_registry=registry
+        )
+
+        async def execute(name, arguments):
+            return await manager.call_tool(None, name, arguments)
+
+        relay = start_tool_relay(
+            bridge_dir=bridge_dir,
+            tools=[],
+            tool_executor=execute,
+            loop=asyncio.get_running_loop(),
+        )
+        call = asyncio.create_task(
+            asyncio.to_thread(claude_native_bridge._call_relay_tool, bridge_dir, "write", {})
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            if failure == "close":
+                await asyncio.to_thread(relay.close)
+            result = await asyncio.wait_for(call, 2)
+            assert result["isError"] is True
+            assert cleaned.is_set(), "native failure preceded operation cleanup"
+            release.set()
+            await asyncio.sleep(0)
+            assert writes == []
+            assert invocations == 1
+            assert len(operations) == 1
+            assert registry.has_operation("conv_original", operations[0])
+            # A retained cancelled step cannot turn a reconnect into another write.
+            with pytest.raises(McpExecutionConflict, match="operation cancelled"):
+                await registry.execute(
+                    session_id="conv_original",
+                    operation_id=operations[0],
+                    step="initial",
+                    params={"name": "write", "arguments": {}},
+                    run=external_write,
+                )
+            assert invocations == 1
+        finally:
+            release.set()
+            await registry.cancel_session("conv_original")
+            await asyncio.to_thread(relay.close)
+            await call
+
+
 def test_relay_heartbeat_stops_when_transport_budget_expires(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

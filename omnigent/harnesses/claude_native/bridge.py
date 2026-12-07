@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -7808,26 +7807,43 @@ def _run_relay_tool(
     if cancelled is not None and cancelled.is_set():
         return _mcp_error("tool relay closed before dispatch; call was not retried")
     future = asyncio.run_coroutine_threadsafe(
-        _await_tool_result(tool_executor(name, arguments)), loop
+        _await_relay_tool(tool_executor, name, arguments, cancelled), loop
     )
     try:
-        deadline = time.monotonic() + _TOOL_CALL_TIMEOUT_S
-        while not future.done():
-            if cancelled is not None and cancelled.is_set():
-                raise RuntimeError("tool relay closed; completion unknown; call was not retried")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    "tool relay budget expired; completion unknown; call was not retried"
-                )
-            concurrent.futures.wait((future,), timeout=min(remaining, 0.1))
-        result = future.result()
+        result = future.result(timeout=_TOOL_RELAY_POST_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - relay converts callback failures to MCP errors.
         reason = str(exc) or type(exc).__name__
         return _mcp_error(f"Omnigent tool dispatch failed: {reason}")
     finally:
         future.cancel()
     return _mcp_response_from_tool_result(result)
+
+
+async def _await_relay_tool(
+    tool_executor: ToolExecutor,
+    name: str,
+    arguments: _JsonObject,
+    cancelled: threading.Event | None,
+) -> object:
+    """Cancel on the owning loop and await cleanup before producing a receipt."""
+    task = asyncio.create_task(_await_tool_result(tool_executor(name, arguments)))
+    try:
+        async with asyncio.timeout(_TOOL_CALL_TIMEOUT_S):
+            while not task.done():
+                if cancelled is not None and cancelled.is_set():
+                    raise RuntimeError(
+                        "tool relay closed; completion unknown; call was not retried"
+                    )
+                await asyncio.wait((task,), timeout=0.1)
+            return task.result()
+    except TimeoutError as exc:
+        raise TimeoutError(
+            "tool relay budget expired; completion unknown; call was not retried"
+        ) from exc
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:
