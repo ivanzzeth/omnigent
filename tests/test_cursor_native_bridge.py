@@ -10,6 +10,8 @@ The clear now floods ``Backspace`` until the pane stops changing.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from pathlib import Path
 
 import click
@@ -35,6 +37,7 @@ def _install_fake_tmux(
     monkeypatch: pytest.MonkeyPatch,
     *,
     pane_captures: list[str],
+    on_enter: Callable[[], None] | None = None,
 ) -> list[list[str]]:
     """Patch ``subprocess.run`` so tmux is mocked.
 
@@ -50,6 +53,8 @@ def _install_fake_tmux(
     def _fake_run(cmd: list[str], **kwargs: object) -> _FakeCompleted:
         del kwargs
         captured.append(cmd)
+        if "send-keys" in cmd and "Enter" in cmd and on_enter:
+            on_enter()
         if "capture-pane" in cmd:
             value = remaining.pop(0) if len(remaining) > 1 else (remaining[0] if remaining else "")
             return _FakeCompleted(stdout=value)
@@ -153,11 +158,31 @@ def test_inject_user_message_clears_before_pasting(
     )
     # Pane always reports an idle marker: _settle_pane returns immediately, the
     # clear settles at once, and the paste-commit poll sees the needle.
-    captured = _install_fake_tmux(monkeypatch, pane_captures=["Add a follow-up hello marker"])
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    store = tmp_path / "store.db"
+    with _make_store(store, []) as writer:
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+        def accept():
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                (
+                    "new",
+                    json.dumps(_user("<user_query>hello marker</user_query>")),
+                ),
+            )
+            writer.commit()
+
+        captured = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=["Add a follow-up hello marker"],
+            on_enter=accept,
+        )
+        cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker")
     # Avoid real sleeps in the paste-commit settle.
     monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
-
-    cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker")
 
     first_backspace = next(
         i for i, cmd in enumerate(captured) if "send-keys" in cmd and "BSpace" in cmd
@@ -537,3 +562,161 @@ class TestMcpBridgeConfigSecureDir:
         with pytest.raises(RuntimeError, match="owned by uid"):
             cursor_native_bridge.write_mcp_bridge_config(bridge_dir)
         assert not (bridge_dir / "bridge.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("pane", "reason"),
+    [
+        ("Loading history", "cursor_input_not_ready"),
+        (_IDLE, "cursor_draft_unconfirmed"),
+        (_IDLE + " hello marker", "cursor_delivery_unknown"),
+    ],
+)
+def test_input_requires_native_receipt(tmp_path, monkeypatch, pane, reason):
+    bridge_dir = _prepare_bridge(tmp_path)
+    captured = _install_fake_tmux(monkeypatch, pane_captures=[pane])
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.01)
+    with pytest.raises(RuntimeError, match=reason):
+        cursor_native_bridge.inject_user_message(
+            bridge_dir, content="hello marker", timeout_s=0.01
+        )
+    enters = [cmd for cmd in captured if "send-keys" in cmd and "Enter" in cmd]
+    assert len(enters) == (1 if reason == "cursor_delivery_unknown" else 0)
+    assert sum("paste-buffer" in cmd for cmd in captured) <= 1
+
+
+@pytest.mark.parametrize("receipt", ["matching", "unrelated", "old_only", "submit_failed"])
+def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt):
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    store = tmp_path / "store.db"
+    payload = _user("<user_query>hello marker</user_query>")
+    writer = _make_store(store, [("old", payload)], wal=True)
+    try:
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+        def accept():
+            if receipt == "submit_failed":
+                raise RuntimeError("tmux command failed")
+            if receipt != "old_only":
+                data = (
+                    payload if receipt == "matching" else _user("<user_query>other</user_query>")
+                )
+                writer.execute("INSERT INTO blobs VALUES (?, ?)", ("new", json.dumps(data)))
+                writer.commit()
+                # Forwarder progress must not hide the new record from this attempt.
+                fwd._write_state(
+                    bridge_dir, fwd._ForwardState(store_path=str(store), last_rowid=2)
+                )
+
+        calls = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=[_IDLE + " hello marker"],
+            on_enter=accept,
+        )
+        if receipt == "matching":
+            cursor_native_bridge.inject_user_message(
+                bridge_dir, content="hello marker", timeout_s=0.01
+            )
+        else:
+            with pytest.raises(RuntimeError, match=r"tmux command failed|cursor_delivery_unknown"):
+                cursor_native_bridge.inject_user_message(
+                    bridge_dir, content="hello marker", timeout_s=0.01
+                )
+        assert sum("paste-buffer" in cmd for cmd in calls) == 1
+        assert sum("Enter" in cmd and "send-keys" in cmd for cmd in calls) == 1
+    finally:
+        writer.close()
+
+
+def test_new_chat_receipt_uses_original_forwarder_binding(tmp_path, monkeypatch):
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    store = tmp_path / "store.db"
+
+    def accept():
+        (tmp_path / "meta.json").write_text(
+            json.dumps({"createdAtMs": int(cursor_native_bridge.time.time() * 1000)})
+        )
+        writer = _make_store(store, [("new", _user("<user_query>好</user_query>"))], wal=True)
+        writer.close()
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+    _install_fake_tmux(monkeypatch, pane_captures=[_IDLE + " 好"], on_enter=accept)
+    cursor_native_bridge.inject_user_message(bridge_dir, content="好", timeout_s=0.01)
+
+
+def test_cancelled_paste_never_sends_enter(tmp_path, monkeypatch):
+    import threading
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    cancelled = threading.Event()
+    calls = _install_fake_tmux(monkeypatch, pane_captures=[_IDLE + " hello marker"])
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda _: cancelled.set())
+    with pytest.raises(RuntimeError, match="cursor_input_cancelled"):
+        cursor_native_bridge.inject_user_message(
+            bridge_dir,
+            content="hello marker",
+            cancel_event=cancelled,
+        )
+    assert not any("Enter" in cmd for cmd in calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [False, True])
+async def test_executor_completes_only_after_store_acceptance(tmp_path, monkeypatch, accepted):
+    import functools
+    import sqlite3
+
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from omnigent.inner import cursor_native_executor as cne
+    from omnigent.inner.executor import ExecutorError, TurnComplete
+    from omnigent.native.input_diagnostics import input_delivery_scope
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    store = tmp_path / "store.db"
+    _make_store(store, []).close()
+    fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+    def accept():
+        if accepted:
+            with sqlite3.connect(store) as writer:
+                writer.execute(
+                    "INSERT INTO blobs VALUES (?, ?)",
+                    (
+                        "accepted",
+                        json.dumps(_user("<user_query>hello marker</user_query>")),
+                    ),
+                )
+
+    calls = _install_fake_tmux(
+        monkeypatch,
+        pane_captures=[_IDLE + " hello marker"],
+        on_enter=accept,
+    )
+    monkeypatch.setattr(
+        cne,
+        "inject_user_message",
+        functools.partial(
+            cursor_native_bridge.inject_user_message,
+            timeout_s=0.01,
+        ),
+    )
+    events = []
+    with input_delivery_scope({"input_stable_id": "a" * 32}):
+        async for event in cne.CursorNativeExecutor(bridge_dir).run_turn(
+            [{"role": "user", "content": "hello marker"}],
+            [],
+            "",
+        ):
+            events.append(event)
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete if accepted else ExecutorError)
+    if not accepted:
+        assert events[0].code == "cursor_delivery_unknown"
+    assert sum("paste-buffer" in cmd for cmd in calls) == 1
