@@ -937,7 +937,15 @@ def inject_user_message(
     from omnigent.harnesses.cursor_native import forwarder
 
     started_ms = int(time.time() * 1000)
-    store = forwarder._read_state(bridge_dir).store_path
+    state = forwarder._read_state(bridge_dir)
+    store = state.store_path
+    # Chat meta is stamped at CLI launch (often before this inject). When the
+    # forwarder publishes store_path only after Enter, requiring
+    # createdAtMs >= inject-start false-rejects a real new user row (SDK41 /
+    # Root #383 PoC). Gate late stores on this terminal's launch epoch instead.
+    launch_floor_ms = (
+        state.launch_epoch_ms if state.launch_epoch_ms > 0 else started_ms
+    ) - forwarder._DISCOVERY_SKEW_MS
     try:
         baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
     except RuntimeError as exc:
@@ -990,9 +998,12 @@ def inject_user_message(
         current = forwarder._read_state(bridge_dir).store_path
         if current and (store is None or current == store):
             path = Path(current)
-            # New chats are created lazily on first input. A pre-existing chat
-            # without a baseline cannot prove delivery of this attempt.
-            if path.is_file() and (store or forwarder._chat_created_ms(path.parent) >= started_ms):
+            # Known store: rowid baseline proves freshness. Late-discovered store:
+            # only chats from this launch (not inject-start) may be scanned with
+            # baseline 0 — older chats could still hold a same-text user row.
+            if path.is_file() and (
+                store or forwarder._chat_created_ms(path.parent) >= launch_floor_ms
+            ):
                 for rowid, blob_id, data in forwarder._read_blob_rows(path, baseline):
                     item = forwarder._blob_to_item(rowid, blob_id, data, "cursor")
                     if (

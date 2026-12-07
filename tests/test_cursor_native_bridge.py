@@ -767,6 +767,72 @@ def test_new_chat_receipt_uses_original_forwarder_binding(tmp_path, monkeypatch)
     cursor_native_bridge.inject_user_message(bridge_dir, content="好", timeout_s=0.01)
 
 
+def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch):
+    """SDK41 / Root #383: store state arrives after Enter; chat meta predates inject.
+
+    CLI creates meta at launch; inject stamps started_ms later; forwarder publishes
+    store_path only after the native user row lands. Gating on inject-start made
+    the exact new user row invisible and raised cursor_delivery_unknown.
+    """
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    store = chat_dir / "store.db"
+    launch_ms = 1_700_000_000_000
+    # Chat meta is after launch but before inject started_ms (frozen clock below).
+    (chat_dir / "meta.json").write_text(json.dumps({"createdAtMs": launch_ms + 5_000}))
+    fwd._write_state(bridge_dir, fwd._ForwardState(launch_epoch_ms=launch_ms))
+    monkeypatch.setattr(cursor_native_bridge.time, "time", lambda: (launch_ms + 20_000) / 1000)
+
+    def accept():
+        writer = _make_store(
+            store, [("new", _user("<user_query>hello marker</user_query>"))], wal=True
+        )
+        writer.close()
+        fwd._write_state(
+            bridge_dir,
+            fwd._ForwardState(store_path=str(store), launch_epoch_ms=launch_ms),
+        )
+
+    _install_fake_tmux(monkeypatch, pane_captures=[_IDLE + " hello marker"], on_enter=accept)
+    cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker", timeout_s=0.05)
+
+
+def test_late_store_rejects_prelaunch_chat_with_same_text(tmp_path, monkeypatch):
+    """A late-bound store from before this launch must not mint a receipt."""
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    chat_dir = tmp_path / "old-chat"
+    chat_dir.mkdir()
+    store = chat_dir / "store.db"
+    launch_ms = 1_700_000_000_000
+    (chat_dir / "meta.json").write_text(
+        json.dumps({"createdAtMs": launch_ms - fwd._DISCOVERY_SKEW_MS - 1})
+    )
+    writer = _make_store(
+        store, [("old", _user("<user_query>hello marker</user_query>"))], wal=True
+    )
+    writer.close()
+    fwd._write_state(bridge_dir, fwd._ForwardState(launch_epoch_ms=launch_ms))
+
+    def accept():
+        fwd._write_state(
+            bridge_dir,
+            fwd._ForwardState(store_path=str(store), launch_epoch_ms=launch_ms),
+        )
+
+    _install_fake_tmux(monkeypatch, pane_captures=[_IDLE + " hello marker"], on_enter=accept)
+    with pytest.raises(RuntimeError, match="cursor_delivery_unknown"):
+        cursor_native_bridge.inject_user_message(
+            bridge_dir, content="hello marker", timeout_s=0.05
+        )
+
+
 def test_cancelled_paste_never_sends_enter(tmp_path, monkeypatch):
     import threading
 
