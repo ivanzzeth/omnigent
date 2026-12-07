@@ -2801,9 +2801,11 @@ async def _run_auto_create_cursor_terminal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["sonnet-4-thinking", "auto"])
 async def test_auto_create_cursor_terminal_injects_spec_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
 ) -> None:
     """A spec-pinned cursor model is threaded into the cursor-agent launch args.
 
@@ -2814,15 +2816,13 @@ async def test_auto_create_cursor_terminal_injects_spec_model(
     captured = await _run_auto_create_cursor_terminal(
         tmp_path=tmp_path,
         monkeypatch=monkeypatch,
-        agent_spec=AgentSpec(
-            spec_version=1, name="cursor", executor=ExecutorSpec(model="sonnet-4-thinking")
-        ),
+        agent_spec=AgentSpec(spec_version=1, name="cursor", executor=ExecutorSpec(model=model)),
         terminal_launch_args=None,
     )
     spec = captured["spec"]
     assert spec.command == "cursor-agent"
     assert "--model" in spec.args
-    assert spec.args[spec.args.index("--model") + 1] == "sonnet-4-thinking"
+    assert spec.args[spec.args.index("--model") + 1] == model
 
 
 @pytest.mark.asyncio

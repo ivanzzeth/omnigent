@@ -790,7 +790,8 @@ _RUNNER_ENV_ALLOWLIST_PREFIXES: tuple[str, ...] = ("LC_", "MLFLOW_", "OTEL_", "O
 # OPENAI_* for codex / openai-agents (CODEX_ACCESS_TOKEN is the codex
 # CLI's headless ChatGPT-workspace credential, minted in the ChatGPT
 # admin console — Business/Enterprise plans), GEMINI_API_KEY for the
-# gemini family. GIT_TOKEN / GIT_USERNAME feed the sandbox host
+# gemini family, CURSOR_API_KEY for Cursor's native CLI and SDK.
+# GIT_TOKEN / GIT_USERNAME feed the sandbox host
 # image's git credential helper (deploy/docker/Dockerfile `host`
 # target) so the agent's own fetch/push against a private repository
 # authenticates, not just the launch-time clone. Unlike the rest of
@@ -813,6 +814,7 @@ _BASE_HARNESS_CREDENTIAL_ENV_VARS: frozenset[str] = frozenset(
         "OPENAI_BASE_URL",
         "GEMINI_API_KEY",
         "GOOGLE_GEMINI_BASE_URL",
+        "CURSOR_API_KEY",
         "GIT_TOKEN",
         "GIT_USERNAME",
     }

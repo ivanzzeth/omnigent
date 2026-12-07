@@ -4305,6 +4305,7 @@ def test_build_runner_env_forwards_harness_credentials_and_endpoints() -> None:
         "OPENAI_API_KEY": "sk-o",
         "OPENAI_BASE_URL": "https://gateway.example.com/openai",
         "GEMINI_API_KEY": "g-key",
+        "CURSOR_API_KEY": "cursor-test-sentinel",
         "AWS_BEARER_TOKEN_BEDROCK": "absk-fwd",
         "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
         # An unrelated secret must never ride the credential set.
@@ -4332,6 +4333,7 @@ def test_build_runner_env_forwards_harness_credentials_and_endpoints() -> None:
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "GEMINI_API_KEY",
+        "CURSOR_API_KEY",
         "AWS_BEARER_TOKEN_BEDROCK",
         "ANTHROPIC_BEDROCK_BASE_URL",
     ):
@@ -4347,14 +4349,17 @@ def test_build_runner_env_forwards_harness_credentials_and_endpoints() -> None:
     assert "MY_UNRELATED_SECRET" not in env
 
 
-def test_build_runner_env_forwards_omnigent_prefixed_harness_credentials() -> None:
+@pytest.mark.parametrize("credential", ["ANTHROPIC_API_KEY", "CURSOR_API_KEY"])
+def test_build_runner_env_forwards_omnigent_prefixed_harness_credentials(
+    credential: str,
+) -> None:
     """Prefixed harness credential aliases forward without creating raw names."""
     from omnigent.host.connect import HARNESS_CREDENTIAL_ENV_VARS
 
     base = {
         "PATH": "/usr/bin",
         "HOME": "/root",
-        "OMNIGENT_ANTHROPIC_API_KEY": "sk-prefixed",
+        f"OMNIGENT_{credential}": "sk-prefixed",
     }
 
     env = _build_runner_env(
@@ -4366,9 +4371,56 @@ def test_build_runner_env_forwards_omnigent_prefixed_harness_credentials() -> No
         parent_pid=42,
     )
 
-    assert "OMNIGENT_ANTHROPIC_API_KEY" in HARNESS_CREDENTIAL_ENV_VARS
-    assert env["OMNIGENT_ANTHROPIC_API_KEY"] == "sk-prefixed"
-    assert "ANTHROPIC_API_KEY" not in env
+    assert f"OMNIGENT_{credential}" in HARNESS_CREDENTIAL_ENV_VARS
+    assert env[f"OMNIGENT_{credential}"] == "sk-prefixed"
+    assert credential not in env
+
+
+@pytest.mark.parametrize("key", ["cursor-test-sentinel", "", None], ids=["key", "empty", "absent"])
+def test_build_runner_env_cursor_key_reaches_native_child(key: str | None) -> None:
+    """Default forwarding reaches the native pane without its runner secrets."""
+    from omnigent.inner.terminal import terminal_pane_environment
+
+    base = {"PATH": "/usr/bin", "PERSONAL_SECRET": "must-stay-on-host"}
+    if key is not None:
+        base["CURSOR_API_KEY"] = key
+    runner_env = _build_runner_env(
+        base,
+        server_url="http://server",
+        runner_id="runner_cursor",
+        binding_token="binding-test-sentinel",
+        initial_auth_token="auth-test-sentinel",
+        workspace="/ws",
+        parent_pid=42,
+        harness="cursor-native",
+    )
+    assert ("CURSOR_API_KEY" in runner_env) is (key is not None)
+    assert runner_env.get("CURSOR_API_KEY") == key
+    assert "PERSONAL_SECRET" not in runner_env
+    with patch.dict(os.environ, runner_env, clear=True):
+        pane_env = terminal_pane_environment(inherit_env=True, env={}, env_unset=())
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, os; print(json.dumps({"
+            "'key_present': 'CURSOR_API_KEY' in os.environ, "
+            "'key_nonempty': bool(os.environ.get('CURSOR_API_KEY')), "
+            "'private_present': any(k in os.environ for k in "
+            "('PERSONAL_SECRET', 'OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN', "
+            "'OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN'))}))",
+        ],
+        env=pane_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == {
+        "key_present": key is not None,
+        "key_nonempty": bool(key),
+        "private_present": False,
+    }
 
 
 def test_build_runner_env_passthrough_extends_forwarded_set() -> None:
