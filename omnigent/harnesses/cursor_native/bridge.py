@@ -50,6 +50,10 @@ _HOOKS_CONFIG_FILE = "hooks.json"
 #: Module invoked by Omnigent's usage ``stop`` hook; marks entries we own.
 _USAGE_HOOK_MODULE = "omnigent.harnesses.cursor_native.usage"
 _MCP_SERVER_NAME = "omnigent"
+#: Computer-global platform MCP that collides with the run-scoped Omnigent
+#: bridge (``lingxiao__*``). Trusted issue runs must workspace-disable this
+#: name so agents do not pick the host-user identity first.
+_CONFLICTING_PLATFORM_MCP_NAME = "lingxiao"
 _CURSOR_AUTO_APPROVE_TOOLS = [
     "list_comments",
     "sys_add_policy",
@@ -369,11 +373,15 @@ def write_mcp_config(
     bridge_dir: Path,
     *,
     python_executable: str | None = None,
+    disable_conflicting_platform_mcp: bool = False,
 ) -> Path:
     """Write the workspace-scoped Cursor MCP config for Omnigent tools.
 
     Merges the Omnigent bridge server into an existing ``mcp.json`` so that
-    user-configured MCP servers are preserved.
+    user-configured MCP servers are preserved. When
+    ``disable_conflicting_platform_mcp`` is true (trusted Lingxiao issue run),
+    also workspace-disable the computer-global ``lingxiao`` MCP so agents
+    consume platform tools only through this run's Omnigent bridge.
     """
     write_mcp_bridge_config(bridge_dir)
     cursor_dir = workspace / ".cursor"
@@ -400,6 +408,8 @@ def write_mcp_config(
     os.replace(tmp, path)
     enable_mcp_for_workspace(workspace)
     allow_mcp_tools_in_cli_config()
+    if disable_conflicting_platform_mcp:
+        disable_conflicting_platform_mcp_for_workspace(workspace)
     return path
 
 
@@ -535,11 +545,16 @@ def cursor_project_key(workspace: Path) -> str:
     return str(workspace).strip("/").replace("/", "-") or "root"
 
 
-def enable_mcp_for_workspace(workspace: Path) -> None:
-    """Ensure Cursor does not keep the Omnigent MCP disabled for this workspace."""
-    disabled_path = (
+def mcp_disabled_path(workspace: Path) -> Path:
+    """Return Cursor's workspace-scoped MCP disabled-list path for *workspace*."""
+    return (
         Path.home() / ".cursor" / "projects" / cursor_project_key(workspace) / "mcp-disabled.json"
     )
+
+
+def enable_mcp_for_workspace(workspace: Path) -> None:
+    """Ensure Cursor does not keep the Omnigent MCP disabled for this workspace."""
+    disabled_path = mcp_disabled_path(workspace)
     try:
         raw = json.loads(disabled_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -550,6 +565,63 @@ def enable_mcp_for_workspace(workspace: Path) -> None:
     tmp = disabled_path.with_suffix(disabled_path.suffix + ".tmp")
     tmp.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, disabled_path)
+
+
+def record_conflicting_platform_mcp_disabled(workspace: Path) -> None:
+    """Record the conflicting platform MCP in Cursor's workspace disabled list.
+
+    Matches the effect domain of ``cursor-agent mcp disable lingxiao``: only
+    ``~/.cursor/projects/<key>/mcp-disabled.json`` changes. The computer-global
+    ``~/.cursor/mcp.json`` is never rewritten, so personal CLI outside managed
+    runs keeps using the original platform MCP.
+    """
+    disabled_path = mcp_disabled_path(workspace)
+    try:
+        disabled_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            raw = json.loads(disabled_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = []
+        if not isinstance(raw, list):
+            raw = []
+        if _CONFLICTING_PLATFORM_MCP_NAME in raw:
+            return
+        updated = [*raw, _CONFLICTING_PLATFORM_MCP_NAME]
+        tmp = disabled_path.with_suffix(disabled_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, disabled_path)
+    except OSError:
+        return
+
+
+def disable_conflicting_platform_mcp_for_workspace(workspace: Path) -> None:
+    """Workspace-disable the computer-global platform MCP for a trusted issue run.
+
+    Trusted platform issue runs expose Lingxiao tools through the Omnigent
+    bridge (``lingxiao__*`` with the agent/run credential). The same host often
+    also has a computer-global ``lingxiao`` MCP under the interactive user's
+    login; agents then pick that global entry first and hit wrong-org /
+    exclusive-run failures. Ask the installed Cursor CLI to disable the name
+    for this workspace only (Root-verified: leaves ``~/.cursor/mcp.json``
+    unchanged), then ensure the project disabled list records the same effect
+    when the CLI binary is unavailable.
+    """
+    try:
+        from omnigent.harnesses.cursor_native.main import resolve_cursor_executable
+
+        cursor = resolve_cursor_executable()
+        subprocess.run(
+            [cursor, "mcp", "disable", _CONFLICTING_PLATFORM_MCP_NAME],
+            cwd=workspace,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    record_conflicting_platform_mcp_disabled(workspace)
 
 
 def allow_mcp_tools_in_cli_config() -> None:
