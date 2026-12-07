@@ -88,10 +88,19 @@ _PASTE_BUFFER = "omnigent-cursor-paste"
 # into the paste as a newline and the message sits unsent.
 _PASTE_COMMIT_TIMEOUT_S = 5.0
 # cursor-agent collapses multi-line / long pastes into a composer placeholder
-# (pinned CLI 2026.12.04): ``[Pasted: N lines]`` with a truncated preview and
-# ``paste again or double-click to expand``. Matching the raw needle against the
-# pane then false-rejects real drafts (SDK40 / #387,#377).
-_PASTED_PLACEHOLDER_RE = re.compile(r"\[Pasted:\s*\d+\s+lines?\]", re.IGNORECASE)
+# (pinned CLI 2026.12.04-3564be9). Production shape is
+# ``[Pasted text #1 +152 lines]`` (Root #383 PoC); some builds also show the
+# shorter ``[Pasted: N lines]`` + ``paste again or double-click to expand``.
+# Matching a raw needle against the pane false-rejects those drafts
+# (SDK40 / #387,#377). Count groups attribute the fold to *this* paste so a
+# stale transcript placeholder cannot unlock Enter for a different prompt.
+_PASTED_PLACEHOLDER_RE = re.compile(
+    r"\[Pasted(?:\s+text\s+#\d+)?(?:\s*:\s*|\s+\+)(?P<count>\d+)\s+(?P<unit>lines?|chars?)\]",
+    re.IGNORECASE,
+)
+# Line/char counts on the fold marker can be off by one vs ``splitlines`` /
+# ``len`` (Root: 151 pasted lines → ``+152 lines``). Keep the window tight.
+_PASTED_COUNT_TOLERANCE = 2
 # Pause between the ``/model`` filter landing and Enter. cursor-agent's
 # composer debounces input (~1.5s); an Enter fired too soon selects a stale
 # picker highlight. See the cursor-native e2e_ui TUI-driving notes.
@@ -744,17 +753,68 @@ def _comparable_draft_text(text: str) -> str:
     )
 
 
+def _content_size_candidates(content: str, *, unit: str) -> set[int]:
+    """Sizes Cursor may print inside a fold placeholder for ``content``."""
+    if unit.startswith("char"):
+        return {len(content)} if content else set()
+    # ``splitlines`` drops a trailing empty line; ``split("\\n")`` keeps it.
+    # Cursor's ``+N lines`` has been observed as either, ±1 (Root PoC).
+    sizes = {len(content.splitlines()), len(content.split("\n"))}
+    if content and not content.endswith("\n"):
+        sizes.add(len(content.splitlines()) + 1)
+    return {n for n in sizes if n > 0}
+
+
+def _placeholder_matches_content(match: re.Match[str], content: str) -> bool:
+    """Whether a fold marker's reported count is attributable to ``content``."""
+    count = int(match.group("count"))
+    unit = match.group("unit").lower()
+    return any(
+        abs(count - size) <= _PASTED_COUNT_TOLERANCE
+        for size in _content_size_candidates(content, unit=unit)
+    )
+
+
+def _line_looks_like_active_paste(line: str, *, pane: str, line_index: int, line_count: int) -> bool:
+    """Reject transcript leftovers; accept composer-region fold markers."""
+    stripped = line.lstrip()
+    if "→" in line or stripped.startswith((">", "❯")):
+        return True
+    if "paste again or double-click to expand" in pane:
+        return True
+    # Composer sits at the bottom of the capture; history pastes sit higher.
+    return line_index >= max(0, line_count - 8)
+
+
+def _folded_paste_confirmed(pane: str, content: str) -> bool:
+    """True when an attributable Cursor fold placeholder is in the composer."""
+    lines = pane.splitlines()
+    total = len(lines)
+    for index, line in enumerate(lines):
+        match = _PASTED_PLACEHOLDER_RE.search(line)
+        if match is None:
+            continue
+        if not _line_looks_like_active_paste(
+            line, pane=pane, line_index=index, line_count=total
+        ):
+            continue
+        if _placeholder_matches_content(match, content):
+            return True
+    return False
+
+
 def _draft_confirmed(pane: str, content: str) -> bool:
     """Return whether the composer shows this paste as a draft.
 
     Small pastes render a line verbatim (or wrapped across rows). Multi-line /
-    long pastes may (a) collapse to ``[Pasted: N lines]`` or (b) keep a scrolled
-    preview where the *first* line is off-screen but a later line remains —
-    pinned CLI 2026.12.04 showed both. Any substantial line needle, or the fold
-    placeholder, is enough to prove the TUI accepted the paste before Enter.
-    Attribution of *which* input still comes from the native store receipt.
+    long pastes may (a) collapse to ``[Pasted text #1 +N lines]`` /
+    ``[Pasted: N lines]`` or (b) keep a scrolled preview where the *first* line
+    is off-screen but a later line remains — pinned CLI 2026.12.04 showed both.
+    Any substantial line needle, or an *attributable* fold placeholder, is
+    enough to prove the TUI accepted the paste before Enter. Delivery of *which*
+    input still requires the native store receipt.
     """
-    if _PASTED_PLACEHOLDER_RE.search(pane):
+    if _folded_paste_confirmed(pane, content):
         return True
     comparable_pane = _comparable_draft_text(pane)
     for needle in _draft_needles(content):
