@@ -327,6 +327,9 @@ def clear_cursor_bridge_state(bridge_dir: Path, *, launch_epoch_ms: int = 0) -> 
     """
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
+    from omnigent.harnesses.cursor_native.bridge import clear_pending_cold_resume_interrupt
+
+    clear_pending_cold_resume_interrupt(bridge_dir)
     if launch_epoch_ms:
         _write_state(bridge_dir, _ForwardState(launch_epoch_ms=launch_epoch_ms))
 
