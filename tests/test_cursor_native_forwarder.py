@@ -340,16 +340,37 @@ class TestDiscoverStore:
 class TestStateRoundTrip:
     def test_write_then_read(self, tmp_path: Path) -> None:
         assert fwd._write_state(
-            tmp_path, fwd._ForwardState(store_path="/x/store.db", last_rowid=7)
+            tmp_path,
+            fwd._ForwardState(
+                store_path="/x/store.db",
+                last_rowid=7,
+                partial_row_id=8,
+                partial_row_items=2,
+            ),
         )
         got = fwd._read_state(tmp_path)
         assert got.store_path == "/x/store.db"
         assert got.last_rowid == 7
+        assert got.partial_row_id == 8
+        assert got.partial_row_items == 2
+
+    def test_partial_fields_require_both(self, tmp_path: Path) -> None:
+        # Half-written partial progress must not survive a reload: applying an
+        # item count without its row (or vice versa) would drop/dupe items.
+        (tmp_path / fwd._STATE_FILE).write_text(
+            '{"store_path":"/x/store.db","last_rowid":3,"partial_row_id":4,"partial_row_items":0}',
+            encoding="utf-8",
+        )
+        got = fwd._read_state(tmp_path)
+        assert got.partial_row_id == 0
+        assert got.partial_row_items == 0
 
     def test_cold_default_when_absent(self, tmp_path: Path) -> None:
         got = fwd._read_state(tmp_path)
         assert got.store_path is None
         assert got.last_rowid == 0
+        assert got.partial_row_id == 0
+        assert got.partial_row_items == 0
 
     def test_clear_removes_state(self, tmp_path: Path) -> None:
         fwd._write_state(tmp_path, fwd._ForwardState(store_path="/x/store.db", last_rowid=7))
@@ -655,7 +676,8 @@ async def _drive_forwarder(
     *claim* overrides the default never-claimed stub (e.g. to inject failures).
     """
     bridge_dir = tmp_path / "cursor-native" / "sess"
-    bridge_dir.mkdir(parents=True)
+    # exist_ok: restart tests reuse the same bridge dir and durable cursor.
+    bridge_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(fwd, "_discover_store", lambda workspace, launch_ms: store)
     monkeypatch.setattr(fwd, "_chat_claimed_by_other", claim or (lambda *a, **k: False))
     monkeypatch.setattr(fwd, "_post_conversation_item", poster)
@@ -1417,7 +1439,7 @@ async def test_persist_native_compaction_item_no_store_skips_messages() -> None:
 
 class TestNativeTools:
     @pytest.mark.parametrize("reject", [False, True])
-    async def test_wal_tools_replay_whole_blob_after_partial_delivery(
+    async def test_wal_tools_keep_prefix_progress_across_retries(
         self, tmp_path, monkeypatch, reject
     ):
         store = tmp_path / "store.db"
@@ -1466,15 +1488,161 @@ class TestNativeTools:
                 poster,
                 until=lambda b: fwd._read_state(b).last_rowid == 2,
             )
-            attempts = fwd._MAX_ITEM_POST_ATTEMPTS if reject else 2
-            assert [i.item_type for i in poster.calls] == [
-                "message",
-                "function_call",
-            ] * attempts + ["function_call_output"]
-            assert poster.calls[0].source_id == poster.calls[2].source_id
-            assert poster.calls[1].source_id == poster.calls[3].source_id
-            assert poster.calls[1].item_data["call_id"] == poster.calls[-1].item_data["call_id"]
+            # Successful prefix (the prose message) is persisted: retries only
+            # re-POST the failing tool item, never rewind the whole blob.
+            if reject:
+                assert [i.item_type for i in poster.calls] == [
+                    "message",
+                    *(["function_call"] * fwd._MAX_ITEM_POST_ATTEMPTS),
+                    "function_call_output",
+                ]
+                assert sum(i.item_type == "function_call" for i in poster.delivered) == 0
+            else:
+                assert [i.item_type for i in poster.calls] == [
+                    "message",
+                    "function_call",
+                    "function_call",
+                    "function_call_output",
+                ]
+                assert poster.calls[1].source_id == poster.calls[2].source_id
+            assert sum(i.item_type == "message" for i in poster.calls) == 1
+            assert poster.calls[-1].item_data["call_id"] == "call-fixture-001"
+            assert fwd._read_state(bridge).partial_row_id == 0
             assert fwd._read_new_items(store, fwd._read_state(bridge).last_rowid, "a") == []
+        finally:
+            writer.close()
+
+    async def test_same_row_permanent_reject_does_not_reset_skip_counter(
+        self, tmp_path, monkeypatch
+    ):
+        """Production #377 shape: multi-item row, later item permanently 404s.
+
+        Without item-level durable progress, dropping the poison item cleared the
+        in-memory skip counter, the next poll re-read the successful prefix, and
+        the poison item restarted at attempt 1 forever while ``last_rowid``
+        stayed behind the row.
+        """
+        store = tmp_path / "store.db"
+        call_ok = {
+            "type": "tool-call",
+            "toolCallId": "call-ok",
+            "toolName": "safe_fixture_tool",
+            "args": {"arguments": {"ok": True}},
+        }
+        call_bad = {
+            "type": "tool-call",
+            "toolCallId": "call-bad",
+            "toolName": "safe_fixture_tool",
+            "args": {"arguments": {"bad": True}},
+        }
+        call_tail = {
+            "type": "tool-call",
+            "toolCallId": "call-tail",
+            "toolName": "safe_fixture_tool",
+            "args": {"arguments": {"tail": True}},
+        }
+        writer = _make_store(
+            store,
+            [
+                (
+                    "multi-blob",
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "working"},
+                            call_ok,
+                            call_bad,
+                            call_tail,
+                        ],
+                    },
+                ),
+            ],
+            wal=True,
+        )
+        try:
+
+            def fail(item):
+                call_id = item.item_data.get("call_id")
+                if item.item_type == "function_call" and call_id == "call-bad":
+                    return _http_status_error(404)
+                return None
+
+            poster = _FakePoster(fail)
+            bridge = await _drive_forwarder(
+                monkeypatch,
+                tmp_path,
+                store,
+                poster,
+                until=lambda b: fwd._read_state(b).last_rowid >= 1,
+            )
+            bad_calls = [
+                i for i in poster.calls if i.item_data.get("call_id") == "call-bad"
+            ]
+            assert len(bad_calls) == fwd._MAX_ITEM_POST_ATTEMPTS
+            delivered_ids = [
+                i.item_data.get("call_id")
+                for i in poster.delivered
+                if i.item_type == "function_call"
+            ]
+            assert delivered_ids == ["call-ok", "call-tail"]
+            assert sum(i.item_type == "message" for i in poster.calls) == 1
+            state = fwd._read_state(bridge)
+            assert state.last_rowid == 1
+            assert state.partial_row_id == 0
+            assert state.partial_row_items == 0
+        finally:
+            writer.close()
+
+    async def test_partial_row_progress_survives_forwarder_restart(
+        self, tmp_path, monkeypatch
+    ):
+        store = tmp_path / "store.db"
+        call = {
+            "type": "tool-call",
+            "toolCallId": "call-fixture-001",
+            "toolName": "safe_fixture_tool",
+            "args": {"arguments": {"issue_id": "[REDACTED]"}},
+        }
+        writer = _make_store(
+            store,
+            [
+                (
+                    "call-blob",
+                    {"role": "assistant", "content": [{"type": "text", "text": "working"}, call]},
+                ),
+            ],
+            wal=True,
+        )
+        try:
+            # Simulate a prior process that already mirrored the prose prefix and
+            # crashed before the tool item landed. A restarted forwarder must
+            # resume inside the row — not re-POST the message.
+            bridge_dir = tmp_path / "cursor-native" / "sess"
+            bridge_dir.mkdir(parents=True)
+            assert fwd._write_state(
+                bridge_dir,
+                fwd._ForwardState(
+                    store_path=str(store),
+                    last_rowid=0,
+                    partial_row_id=1,
+                    partial_row_items=1,
+                    launch_epoch_ms=1_000,
+                ),
+            )
+            poster = _FakePoster(lambda item: None)
+            bridge = await _drive_forwarder(
+                monkeypatch,
+                tmp_path,
+                store,
+                poster,
+                until=lambda b: fwd._read_state(b).last_rowid >= 1,
+            )
+            assert [i.item_type for i in poster.calls] == ["function_call"]
+            assert [i.item_type for i in poster.delivered] == ["function_call"]
+            state = fwd._read_state(bridge)
+            assert state.last_rowid == 1
+            assert state.partial_row_id == 0
+            assert state.partial_row_items == 0
         finally:
             writer.close()
 

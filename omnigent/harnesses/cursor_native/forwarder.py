@@ -156,10 +156,22 @@ class _ForwardState:
 
     :param store_path: Absolute path of the cursor chat store being tailed, or
         ``None`` before one is discovered.
-    :param last_rowid: Highest ``blobs.rowid`` already processed for
-        ``store_path`` (forwarded or deliberately skipped). The store is
+    :param last_rowid: Highest ``blobs.rowid`` whose items were **all** processed
+        for ``store_path`` (forwarded or deliberately skipped). The store is
         append-only and content-addressed, so rowids only grow — tracking the
-        high-water mark is sufficient dedup with O(1) state.
+        high-water mark is sufficient dedup with O(1) state **once a row is
+        finished**. A single blob can expand to several items (prose + tools),
+        so ``last_rowid`` alone cannot advance until the last of them lands or is
+        quarantined; otherwise a later item's rejection re-reads the whole row
+        and resets the bounded-skip counter on earlier poison items forever.
+    :param partial_row_id: The ``blobs.rowid`` of a row whose mirroring failed
+        (or succeeded) partway, or ``0`` when none is pending. Named explicitly
+        rather than implied as "the row after ``last_rowid``" so a restart can
+        re-apply the offset only to that exact row.
+    :param partial_row_items: How many of *partial_row_id*'s items already
+        posted or permanently skipped. The row is re-read whole and this many
+        leading items are dropped rather than posted twice or re-counted toward
+        the skip bound.
     :param launch_epoch_ms: This session's launch time, used to break ties when
         two sessions discover the same chat: the earlier-launched (established)
         session keeps it. ``0`` for a cold default.
@@ -170,6 +182,8 @@ class _ForwardState:
 
     store_path: str | None = None
     last_rowid: int = 0
+    partial_row_id: int = 0
+    partial_row_items: int = 0
     launch_epoch_ms: int = 0
     heartbeat_ms: int = 0
 
@@ -200,11 +214,25 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
         return _ForwardState()
     store_path = data.get("store_path")
     last_rowid = data.get("last_rowid")
+    partial_id = data.get("partial_row_id")
+    partial_items = data.get("partial_row_items")
+    # Both or neither: a partial row id without a positive item count (or vice
+    # versa) is meaningless, and honoring half of it would drop or duplicate
+    # items within the row.
+    if not (
+        isinstance(partial_id, int)
+        and partial_id > 0
+        and isinstance(partial_items, int)
+        and partial_items > 0
+    ):
+        partial_id, partial_items = 0, 0
     launch_epoch_ms = data.get("launch_epoch_ms")
     heartbeat_ms = data.get("heartbeat_ms")
     return _ForwardState(
         store_path=store_path if isinstance(store_path, str) else None,
         last_rowid=last_rowid if isinstance(last_rowid, int) else 0,
+        partial_row_id=partial_id,
+        partial_row_items=partial_items,
         launch_epoch_ms=launch_epoch_ms if isinstance(launch_epoch_ms, int) else 0,
         heartbeat_ms=heartbeat_ms if isinstance(heartbeat_ms, int) else 0,
     )
@@ -226,6 +254,8 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
                 {
                     "store_path": state.store_path,
                     "last_rowid": state.last_rowid,
+                    "partial_row_id": state.partial_row_id,
+                    "partial_row_items": state.partial_row_items,
                     "launch_epoch_ms": state.launch_epoch_ms,
                     # Stamp the heartbeat at persist time so every poll refreshes
                     # the chat claim; a peer treats a claim older than
@@ -242,6 +272,49 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
             "cursor forwarder could not persist state to %s", bridge_dir, exc_info=True
         )
         return False
+
+
+def _drop_delivered_prefix(
+    items: list[_MirrorItem], row_id: int, delivered: int
+) -> list[_MirrorItem]:
+    """Drop the *delivered* leading items of row *row_id* from a re-read batch.
+
+    A row whose mirroring failed partway is re-read whole so its undelivered
+    items still land; its already-posted (or permanently skipped) prefix is
+    removed here so they are not mirrored twice and so a poison item that was
+    already quarantined is not re-counted from attempt 1. Items of other rows
+    pass through untouched.
+    """
+    kept: list[_MirrorItem] = []
+    seen = 0
+    for it in items:
+        if it.rowid != row_id:
+            kept.append(it)
+            continue
+        # Count position within the row rather than compare items: two tools in
+        # one blob can share call shapes, so identity is the index.
+        if seen >= delivered:
+            kept.append(it)
+        seen += 1
+    return kept
+
+
+def _cursor_state(
+    *,
+    store_path: str | Path,
+    last_rowid: int,
+    launch_epoch_ms: int,
+    partial_row_id: int = 0,
+    partial_row_items: int = 0,
+) -> _ForwardState:
+    """Build a persistable cursor state for *store_path*."""
+    return _ForwardState(
+        store_path=str(store_path),
+        last_rowid=last_rowid,
+        partial_row_id=partial_row_id,
+        partial_row_items=partial_row_items,
+        launch_epoch_ms=launch_epoch_ms,
+    )
 
 
 def clear_cursor_bridge_state(bridge_dir: Path) -> None:
@@ -1002,9 +1075,12 @@ async def forward_cursor_store_to_session(
     persisted = _read_state(bridge_dir)
     store_path: Path | None = None
     last_rowid = 0
-    # Bounded-retry-then-skip guard (see the post loop below): the rowid whose
-    # POST is currently being rejected and how many consecutive rejections it
-    # has seen. Reset whenever the cursor advances past an item.
+    partial_row_id = 0
+    partial_row_items = 0
+    # Bounded-retry-then-skip guard (see the post loop below): the source_id
+    # whose POST is currently being rejected and how many consecutive
+    # rejections it has seen. Reset whenever durable progress advances past
+    # that item (success or permanent quarantine).
     failed_source_id = ""
     failed_attempts = 0
     # Track whether the cursor chat id has been persisted as external_session_id
@@ -1019,6 +1095,37 @@ async def forward_cursor_store_to_session(
     pending_turn_end: int | None = None
     outcome_parse_failures = 0
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
+
+    def _persist_progress() -> None:
+        assert store_path is not None
+        _write_state(
+            bridge_dir,
+            _cursor_state(
+                store_path=store_path,
+                last_rowid=last_rowid,
+                launch_epoch_ms=launch_epoch_ms,
+                partial_row_id=partial_row_id,
+                partial_row_items=partial_row_items,
+            ),
+        )
+
+    def _advance_past_item(item: _MirrorItem, items: list[_MirrorItem], item_index: int) -> None:
+        """Persist progress past one delivered, quarantined, or sentinel item."""
+        nonlocal last_rowid, partial_row_id, partial_row_items, failed_source_id, failed_attempts
+        if item.source_id == failed_source_id:
+            failed_source_id, failed_attempts = "", 0
+        last_of_row = item_index + 1 >= len(items) or items[item_index + 1].rowid != item.rowid
+        if last_of_row:
+            last_rowid = item.rowid
+            partial_row_id = 0
+            partial_row_items = 0
+        else:
+            if partial_row_id != item.rowid:
+                partial_row_items = 0
+            partial_row_id = item.rowid
+            partial_row_items += 1
+        _persist_progress()
+
     async with httpx.AsyncClient(
         base_url=base_url, headers=headers, auth=auth, timeout=timeout
     ) as client:
@@ -1046,14 +1153,9 @@ async def forward_cursor_store_to_session(
                     if persisted.store_path and Path(persisted.store_path).exists():
                         store_path = Path(persisted.store_path)
                         last_rowid = persisted.last_rowid
-                        _write_state(
-                            bridge_dir,
-                            _ForwardState(
-                                store_path=str(store_path),
-                                last_rowid=last_rowid,
-                                launch_epoch_ms=launch_epoch_ms,
-                            ),
-                        )
+                        partial_row_id = persisted.partial_row_id
+                        partial_row_items = persisted.partial_row_items
+                        _persist_progress()
                         persisted = _ForwardState()  # consumed
                         if not chat_id_patched:
                             chat_id_val = store_path.parent.name
@@ -1071,21 +1173,18 @@ async def forward_cursor_store_to_session(
                             store_path = resolved
                             if persisted.store_path == str(resolved):
                                 last_rowid = persisted.last_rowid
+                                partial_row_id = persisted.partial_row_id
+                                partial_row_items = persisted.partial_row_items
                             else:
                                 last_rowid = 0
+                                partial_row_id = 0
+                                partial_row_items = 0
                                 # A fresh store (cold resume) is a new chat:
                                 # reset the model dedupe so the new chat's
                                 # current model is re-posted (server no-ops if
                                 # unchanged).
                                 model_state = _ModelMirrorState()
-                            _write_state(
-                                bridge_dir,
-                                _ForwardState(
-                                    store_path=str(resolved),
-                                    last_rowid=last_rowid,
-                                    launch_epoch_ms=launch_epoch_ms,
-                                ),
-                            )
+                            _persist_progress()
                             persisted = _ForwardState()  # consumed
                             # Persist the cursor chat id as external_session_id so
                             # a later cold resume can pass ``--resume <chatId>``
@@ -1116,6 +1215,10 @@ async def forward_cursor_store_to_session(
                         items = await asyncio.to_thread(
                             _read_new_items, store_path, last_rowid, agent_name
                         )
+                        if partial_row_id:
+                            items = _drop_delivered_prefix(
+                                items, partial_row_id, partial_row_items
+                            )
                         for item_index, item in enumerate(items):
                             if item.item_type == "compaction_completed":
                                 # cursor finished /summarize: tell the web UI so
@@ -1158,16 +1261,7 @@ async def forward_cursor_store_to_session(
                                         session_id,
                                         exc_info=True,
                                     )
-                                failed_source_id, failed_attempts = "", 0
-                                last_rowid = item.rowid
-                                _write_state(
-                                    bridge_dir,
-                                    _ForwardState(
-                                        store_path=str(store_path),
-                                        last_rowid=last_rowid,
-                                        launch_epoch_ms=launch_epoch_ms,
-                                    ),
-                                )
+                                _advance_past_item(item, items, item_index)
                                 continue
                             if item.item_type:
                                 try:
@@ -1200,15 +1294,20 @@ async def forward_cursor_store_to_session(
                                         _logger.error(
                                             "cursor forwarder dropping item after %s "
                                             "rejected POSTs (HTTP %s); mirror would "
-                                            "otherwise wedge; session=%s rowid=%s",
+                                            "otherwise wedge; session=%s rowid=%s "
+                                            "source_id=%s",
                                             failed_attempts,
                                             exc.response.status_code,
                                             session_id,
                                             item.rowid,
+                                            item.source_id,
                                         )
                                     else:
                                         # Retry transport loss with the same source_id;
                                         # the server may already have committed it.
+                                        # Do NOT advance partial progress: the item
+                                        # must be retried, but earlier items of this
+                                        # row stay durable via partial_row_*.
                                         _logger.warning(
                                             "cursor forwarder POST could not reach the "
                                             "server; retrying; session=%s rowid=%s",
@@ -1219,34 +1318,12 @@ async def forward_cursor_store_to_session(
                                         retrying_items = True
                                         break
                             # Reached on a successful post, a quarantine, or a sentinel:
-                            # advance past this item and reset the failure counter.
-                            if item.source_id == failed_source_id:
-                                failed_source_id, failed_attempts = "", 0
-                            if (
-                                item_index + 1 < len(items)
-                                and items[item_index + 1].rowid == item.rowid
-                            ):
-                                continue
-                            last_rowid = item.rowid
-                            _write_state(
-                                bridge_dir,
-                                _ForwardState(
-                                    store_path=str(store_path),
-                                    last_rowid=last_rowid,
-                                    launch_epoch_ms=launch_epoch_ms,
-                                ),
-                            )
+                            # advance durable progress past this item.
+                            _advance_past_item(item, items, item_index)
                         # Refresh the claim heartbeat every poll (even with no new
                         # items) so an idle owner keeps its claim and a peer can
                         # detect a dead session.
-                        _write_state(
-                            bridge_dir,
-                            _ForwardState(
-                                store_path=str(store_path),
-                                last_rowid=last_rowid,
-                                launch_epoch_ms=launch_epoch_ms,
-                            ),
-                        )
+                        _persist_progress()
                         # Mirror a terminal-side model switch (TUI ``/model``)
                         # back to the web picker. Polled alongside messages so
                         # the pill tracks the same cadence as the chat view.
