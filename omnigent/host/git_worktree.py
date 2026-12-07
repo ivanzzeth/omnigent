@@ -15,6 +15,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from omnigent.entities.conversation import GitMetadataGrant
+
 _logger = logging.getLogger(__name__)
 
 # fetch/add can be slow on large repos; bound it so git can't hang the
@@ -99,6 +101,7 @@ def _run_git(
     args: list[str],
     *,
     cwd: str,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command, returning the completed process.
 
@@ -116,7 +119,7 @@ def _run_git(
             ["git", *args],
             cwd=cwd,
             # Keep failure diagnostics stable for repository classification.
-            env={**os.environ, "LC_ALL": "C"},
+            env={**(os.environ if env is None else env), "LC_ALL": "C"},
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT_S,
@@ -623,3 +626,52 @@ def remove_worktree(
         branch_result = _run_git(["branch", "-D", branch], cwd=main_repo)
         if branch_result.returncode != 0:
             raise _git_error("git branch -D failed", branch_result)
+
+
+def authorized_git_metadata_paths(
+    cwd: Path, grant: GitMetadataGrant, *, env: dict[str, str] | None = None
+) -> tuple[Path, Path, Path, Path]:
+    """Validate binding; return common/real Git directories and worktree/source roots."""
+    from omnigent.host.identity import load_host_identity_if_present
+
+    identity = load_host_identity_if_present()
+    if (
+        identity is None
+        or identity.host_id != grant.host_id
+        or cwd.resolve() != Path(grant.worktree_workspace).resolve()
+    ):
+        raise ValueError("Git metadata authorization does not match this Host/workspace")
+
+    def git(path: Path, *args: str) -> str:
+        result = (
+            _run_git(list(args), cwd=str(path))
+            if env is None
+            else _run_git(list(args), cwd=str(path), env=env)
+        )
+        if result.returncode:
+            raise ValueError("Cannot validate authorized Git metadata")
+        return result.stdout.strip()
+
+    source = Path(grant.source_workspace)
+    root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+    common = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    real = Path(git(cwd, "rev-parse", "--absolute-git-dir")).resolve()
+    expected = Path(
+        git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    ).resolve()
+    if common != expected or git(cwd, "branch", "--show-current") != grant.branch:
+        raise ValueError("Git repository/branch no longer matches creation authorization")
+    records = git(source, "worktree", "list", "--porcelain").split("\n\n")
+    if not any(
+        f"worktree {root}" in r.splitlines()
+        and f"branch refs/heads/{grant.branch}" in r.splitlines()
+        for r in records
+    ):
+        raise ValueError("Authorized Git worktree registration missing")
+    if real != common and (
+        not real.is_relative_to(common / "worktrees")
+        or Path((real / "gitdir").read_text().strip()).resolve() != root / ".git"
+    ):
+        raise ValueError("Authorized Git directory backlink mismatch")
+    source_root = Path(git(source, "rev-parse", "--show-toplevel")).resolve()
+    return common, real, root, source_root

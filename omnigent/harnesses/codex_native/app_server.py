@@ -3366,44 +3366,9 @@ def _materialize_git_metadata_grant(
         or roots.get(".git") != "write"
     ):
         return []
-    from omnigent.host.git_worktree import _run_git
-    from omnigent.host.identity import load_host_identity_if_present
+    from omnigent.host.git_worktree import authorized_git_metadata_paths
 
-    identity = load_host_identity_if_present()
-    if (
-        identity is None
-        or identity.host_id != grant.host_id
-        or cwd.resolve() != Path(grant.worktree_workspace).resolve()
-    ):
-        raise ValueError("Git metadata authorization does not match this Host/workspace")
-
-    def git(path: Path, *args: str) -> str:
-        result = _run_git(list(args), cwd=str(path))
-        if result.returncode:
-            raise ValueError("Cannot validate authorized Git metadata")
-        return result.stdout.strip()
-
-    source = Path(grant.source_workspace)
-    root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
-    common = Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
-    real = Path(git(cwd, "rev-parse", "--absolute-git-dir")).resolve()
-    expected = Path(
-        git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    ).resolve()
-    if common != expected or git(cwd, "branch", "--show-current") != grant.branch:
-        raise ValueError("Git repository/branch no longer matches creation authorization")
-    records = git(source, "worktree", "list", "--porcelain").split("\n\n")
-    if not any(
-        f"worktree {root}" in r.splitlines()
-        and f"branch refs/heads/{grant.branch}" in r.splitlines()
-        for r in records
-    ):
-        raise ValueError("Authorized Git worktree registration missing")
-    if real != common and (
-        not real.is_relative_to(common / "worktrees")
-        or Path((real / "gitdir").read_text().strip()).resolve() != root / ".git"
-    ):
-        raise ValueError("Authorized Git directory backlink mismatch")
+    common, real, _, _ = authorized_git_metadata_paths(cwd, grant)
     # argv is rebuilt per process; absent grants cannot leave derived roots in the private home.
     filesystem = profile["filesystem"]
     if any(
