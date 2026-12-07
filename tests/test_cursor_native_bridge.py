@@ -810,8 +810,8 @@ def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch)
     cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker", timeout_s=0.05)
 
 
-@pytest.mark.parametrize("prelaunch", [False, True])
-def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, prelaunch):
+@pytest.mark.parametrize("arrival", ["prelaunch", "before_inject", "during_draft"])
+def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, arrival):
     """Even within the launch window, an existing row cannot acknowledge this Enter."""
     from omnigent.harnesses.cursor_native import forwarder as fwd
     from tests.test_cursor_native_forwarder import _make_store, _user
@@ -824,13 +824,31 @@ def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, prelaunch):
     launch_ms = 1_700_000_000_000
     (chat_dir / "meta.json").write_text(
         json.dumps(
-            {"createdAtMs": launch_ms - fwd._DISCOVERY_SKEW_MS - 1 if prelaunch else launch_ms}
+            {
+                "createdAtMs": launch_ms - fwd._DISCOVERY_SKEW_MS - 1
+                if arrival == "prelaunch"
+                else launch_ms
+            }
         )
     )
-    writer = _make_store(
-        store, [("old", _user("<user_query>hello marker</user_query>"))], wal=True
-    )
-    writer.close()
+
+    def create_old_store():
+        writer = _make_store(
+            store, [("old", _user("<user_query>hello marker</user_query>"))], wal=True
+        )
+        writer.close()
+
+    if arrival == "during_draft":
+        draft_confirmed = cursor_native_bridge._draft_confirmed
+
+        def confirm(pane, content):
+            if not store.exists():
+                create_old_store()
+            return draft_confirmed(pane, content)
+
+        monkeypatch.setattr(cursor_native_bridge, "_draft_confirmed", confirm)
+    else:
+        create_old_store()
     fwd._write_state(bridge_dir, fwd._ForwardState(launch_epoch_ms=launch_ms))
 
     def accept():

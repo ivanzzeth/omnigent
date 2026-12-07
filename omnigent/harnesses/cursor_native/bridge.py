@@ -937,23 +937,6 @@ def inject_user_message(
     from omnigent.harnesses.cursor_native import forwarder
 
     started_ms = int(time.time() * 1000)
-    state = forwarder._read_state(bridge_dir)
-    store = state.store_path
-    # The CLI can write chat metadata before inject, while the forwarder binds
-    # the store only after Enter. Snapshot eligible existing stores before paste
-    # but let only the original forwarder choose which one can issue a receipt.
-    launch_floor_ms = state.launch_epoch_ms or started_ms
-    late_baselines: dict[Path, int | None] = {}
-    try:
-        baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
-        if not store:
-            for path in forwarder._cursor_chats_root().glob("*/*/store.db"):
-                late_baselines[path] = None
-                if forwarder._chat_created_ms(path.parent) >= launch_floor_ms:
-                    with contextlib.suppress(RuntimeError):
-                        late_baselines[path] = forwarder._get_current_rowid(path, strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
     _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
@@ -988,6 +971,25 @@ def inject_user_message(
     else:
         raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     time.sleep(_PASTE_SETTLE_S)
+    _check_cancelled(cancel_event)
+    state = forwarder._read_state(bridge_dir)
+    store = state.store_path
+    # The CLI can write chat metadata before inject, while the forwarder binds
+    # the store only after Enter. Snapshot eligible existing stores
+    # at the submit boundary: a store can appear while the draft is settling.
+    # Only the original forwarder can bind the receipt store.
+    launch_floor_ms = state.launch_epoch_ms or started_ms
+    late_baselines: dict[Path, int | None] = {}
+    try:
+        baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
+        if not store:
+            for path in forwarder._cursor_chats_root().glob("*/*/store.db"):
+                late_baselines[path] = None
+                if forwarder._chat_created_ms(path.parent) >= launch_floor_ms:
+                    with contextlib.suppress(RuntimeError):
+                        late_baselines[path] = forwarder._get_current_rowid(path, strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
     _check_cancelled(cancel_event)
     try:
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
