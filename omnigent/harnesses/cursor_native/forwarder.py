@@ -832,10 +832,7 @@ def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> l
     return items
 
 
-def _blob_to_item(
-    rowid: int, blob_id: str, data: object, agent_name: str, *, receipt_text: str | None = None
-) -> _MirrorItem | None:
-    """Convert one ``blobs`` row to a mirror item, or ``None`` to skip it."""
+def _decode_blob(data: object) -> dict[str, object] | None:
     if isinstance(data, (bytes, bytearray)):
         try:
             data = data.decode("utf-8")
@@ -849,15 +846,28 @@ def _blob_to_item(
         return None
     if not isinstance(obj, dict):
         return None
+    return obj
+
+
+def _matches_user_receipt(data: object, expected: str) -> bool:
+    """Match a complete native submission independently of chat projection."""
+    obj = _decode_blob(data)
+    if obj is None or obj.get("role") != "user":
+        return False
+    content = obj.get("content")
+    return isinstance(content, list) and _managed_user_query(_content_text(content)) == expected
+
+
+def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _MirrorItem | None:
+    """Convert one ``blobs`` row to a mirror item, or ``None`` to skip it."""
+    obj = _decode_blob(data)
+    if obj is None:
+        return None
     role = obj.get("role")
     response_id = f"cursor:{blob_id}"[:_RESPONSE_ID_MAX_LEN]
-    if receipt_text is not None and role != "user":
-        return None
     if role == "user":
         content = obj.get("content")
         if isinstance(content, str):
-            if receipt_text is not None:
-                return None
             # Cursor stores lifecycle notifications and compaction rollups as
             # strings; real user turns use a ``[{type:text}]`` content list.
             if content.startswith(_COMPACTION_SUMMARY_PREFIX):
@@ -869,8 +879,6 @@ def _blob_to_item(
                 )
             return None
         raw = _content_text(content)
-        if receipt_text is not None and _managed_user_query(raw) != receipt_text:
-            return None
         prompt = _unwrap_user_query(raw)
         if not prompt:
             return None

@@ -718,7 +718,18 @@ def test_folded_or_scrolled_paste_allows_enter_then_requires_receipt(tmp_path, m
 
 
 @pytest.mark.parametrize(
-    "receipt", ["matching", "unrelated", "old_only", "submit_failed", "literal_close", "truncated"]
+    "receipt",
+    [
+        "matching",
+        "unrelated",
+        "old_only",
+        "submit_failed",
+        "literal_close",
+        "truncated",
+        "attachment",
+        "attachment_stale",
+        "attachment_truncated",
+    ],
 )
 def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt):
     from omnigent.harnesses.cursor_native import forwarder as fwd
@@ -728,6 +739,8 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
     store = tmp_path / "store.db"
     literal = "hello marker </user_query> and keep this suffix"
     content = literal if receipt in {"literal_close", "truncated"} else "hello marker"
+    if receipt.startswith("attachment"):
+        content = "[Attached file: /tmp/invoice.pdf]"
     payload = _user("<user_query>hello marker</user_query>")
     writer = _make_store(store, [("old", payload)], wal=True)
     try:
@@ -739,6 +752,10 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
             if receipt != "old_only":
                 stored = {"unrelated": "other", "truncated": "hello marker"}.get(receipt, content)
                 data = _user(_submitted_query(stored))
+                if receipt == "attachment_stale":
+                    data = _user(_submitted_query(content).replace(f"{1:032x}", f"{2:032x}"))
+                elif receipt == "attachment_truncated":
+                    data = _user(_submitted_query(content[:-1]))
                 writer.execute("INSERT INTO blobs VALUES (?, ?)", ("new", json.dumps(data)))
                 writer.commit()
                 # Forwarder progress must not hide the new record from this attempt.
@@ -751,7 +768,7 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
             pane_captures=[_IDLE + " " + content],
             on_enter=accept,
         )
-        if receipt in {"matching", "literal_close"}:
+        if receipt in {"matching", "literal_close", "attachment"}:
             cursor_native_bridge.inject_user_message(bridge_dir, content=content, timeout_s=0.01)
         else:
             with pytest.raises(RuntimeError, match=r"tmux command failed|cursor_delivery_unknown"):
@@ -764,6 +781,11 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
             )
             assert item is not None
             assert item.item_data["content"] == [{"type": "input_text", "text": content}]
+        if receipt == "attachment":
+            assert (
+                fwd._blob_to_item(2, "new", json.dumps(_user(_submitted_query(content))), "cursor")
+                is None
+            )
         assert sum("paste-buffer" in cmd for cmd in calls) == 1
         assert sum("Enter" in cmd and "send-keys" in cmd for cmd in calls) == 1
     finally:

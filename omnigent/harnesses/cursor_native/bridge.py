@@ -1022,16 +1022,13 @@ def inject_user_message(
                 and path.is_file()
                 and (store or forwarder._chat_created_ms(path.parent) >= launch_floor_ms)
             ):
-                for rowid, blob_id, data in forwarder._read_blob_rows(path, receipt_after):
-                    item = forwarder._blob_to_item(
-                        rowid, blob_id, data, "cursor", receipt_text=expected
-                    )
-                    if item:
+                for _, blob_id, data in forwarder._read_blob_rows(path, receipt_after):
+                    if forwarder._matches_user_receipt(data, expected):
                         log_input_event(
                             _logger,
                             "cursor_input_accepted",
                             stage="native_receipt",
-                            matched_item_id=item.source_id or f"cursor:{blob_id}:message",
+                            matched_item_id=f"cursor:{blob_id}:message",
                         )
                         return
         time.sleep(_POLL_INTERVAL_S)
