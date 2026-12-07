@@ -11,6 +11,7 @@ The clear now floods ``Backspace`` until the pane stops changing.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -583,6 +584,122 @@ def test_input_requires_native_receipt(tmp_path, monkeypatch, pane, reason):
     enters = [cmd for cmd in captured if "send-keys" in cmd and "Enter" in cmd]
     assert len(enters) == (1 if reason == "cursor_delivery_unknown" else 0)
     assert sum("paste-buffer" in cmd for cmd in captured) <= 1
+
+
+# Root #383 PoC (pinned Cursor 2026.12.04-3564be9): 151 synthetic lines paste →
+# composer shows ``→ [Pasted text #1 +152 lines]``; no needle / no ``[Pasted:``.
+_ROOT_PASTED_TEXT_PANE = """`agent` runs the Grok CLI; `cursor-agent update --channel cursor` switches back
+
+
+  Cursor Agent
+  v2026.12.04-3564be9
+  Tip: Cursor CLI is now Grok Build! Run `cursor-agent update` to switch.
+
+
+
+
+  → [Pasted text #1 +152 lines]
+
+
+  Auto                                                                              Run Everything
+  /tmp/lx383-paste-vng12e9d/workspace
+"""
+
+
+def _synthetic_prompt_lines(n: int) -> str:
+    return "\n".join(f"synthetic-line-{i:04d}-PAYLOAD" for i in range(1, n + 1))
+
+
+@pytest.mark.parametrize(
+    ("pane", "content", "expected"),
+    [
+        (_IDLE + " hello marker", "hello marker", True),
+        # Hard-wrapped needle: whitespace dropped so mid-row split still matches.
+        ("hell\no marker", "hello marker", True),
+        # Folded multi-line paste from pinned cursor-agent (issue #383 / SDK40).
+        (
+            _IDLE + "\n[Pasted: 6 lines]\npaste again or double-click to expand",
+            "@swe line1\nline2\nline3\nline4\nline5\nline6",
+            True,
+        ),
+        (_IDLE + " [Pasted: 1 line]", "single", True),
+        # Production fold shape from Root PoC (not the colon form).
+        (_ROOT_PASTED_TEXT_PANE, _synthetic_prompt_lines(151), True),
+        # Scrolled preview: first-line needle off-screen, later line still visible.
+        (
+            "→ 详细上下文\n第三行-marker-TAIL-UNIQUE-XYZ\nAuto",
+            "@swe first line offscreen\n详细上下文中间\n第三行-marker-TAIL-UNIQUE-XYZ",
+            True,
+        ),
+        (_IDLE, "hello marker", False),
+        ("Loading history", "hello marker", False),
+        # Unrelated later-looking text must not confirm a different prompt.
+        ("third-line-other", "@swe first\nsecond\nthird-line-mine", False),
+        # Stale transcript fold must not unlock Enter for a different paste size.
+        (
+            "assistant reply\n[Pasted text #1 +22 lines]\n"
+            + ("history row\n" * 12)
+            + "→ \n  Auto\n",
+            _synthetic_prompt_lines(151),
+            False,
+        ),
+        # Wrong-size fold on the active composer row is not this draft.
+        (
+            "→ [Pasted text #1 +22 lines]\n  Auto\n",
+            _synthetic_prompt_lines(151),
+            False,
+        ),
+    ],
+)
+def test_draft_confirmed_accepts_folded_or_wrapped_paste(pane, content, expected):
+    assert cursor_native_bridge._draft_confirmed(pane, content) is expected
+
+
+def test_root_pasted_text_format_rejects_colon_only_candidate():
+    """Round-2 counterexample: colon regex misses real Cursor fold; new matcher hits."""
+    content = _synthetic_prompt_lines(151)
+    colon_only = re.compile(r"\[Pasted:\s*\d+\s+lines?\]", re.IGNORECASE)
+    assert colon_only.search(_ROOT_PASTED_TEXT_PANE) is None
+    assert cursor_native_bridge._PASTED_PLACEHOLDER_RE.search(_ROOT_PASTED_TEXT_PANE)
+    assert cursor_native_bridge._draft_confirmed(_ROOT_PASTED_TEXT_PANE, content) is True
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        _IDLE + "\n[Pasted: 4 lines]\npaste again or double-click to expand",
+        # Live scrolled composer: first line gone, last line still on screen.
+        # Keep an idle marker so settle succeeds; the draft signal is the tail.
+        _IDLE + "\n第二行 ABCDEF\n第三行-marker-TAIL-UNIQUE-XYZ\n  Auto",
+        # Root production fold (Pasted text #N +M lines), 4-line prompt → +4.
+        _IDLE + "\n→ [Pasted text #1 +4 lines]\n  Auto",
+    ],
+)
+def test_folded_or_scrolled_paste_allows_enter_then_requires_receipt(tmp_path, monkeypatch, pane):
+    """Long paste must not withhold Enter when only a fold/scroll marker is visible.
+
+    Real pinned CLI 2026.12.04: multi-line SWE prompts either show
+    ``[Pasted text #1 +N lines]`` / ``[Pasted: N lines]`` or a scrolled preview
+    whose first-line needle is off-screen. Old code required that first needle
+    and raised ``cursor_draft_unconfirmed``. Enter is allowed once any draft
+    signal is visible; delivery still requires a store receipt (no unknown replay).
+    """
+    bridge_dir = _prepare_bridge(tmp_path)
+    long_prompt = "\n".join(
+        [
+            "@swe 你被指派了 issue #383 「恢复 Cursor 原生会话」",
+            "用 issue_get 读正文",
+            "第二行 " + ("ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 4),
+            "第三行-marker-TAIL-UNIQUE-XYZ",
+        ]
+    )
+    captured = _install_fake_tmux(monkeypatch, pane_captures=[pane])
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.01)
+    with pytest.raises(RuntimeError, match="cursor_delivery_unknown"):
+        cursor_native_bridge.inject_user_message(bridge_dir, content=long_prompt, timeout_s=0.01)
+    assert sum("paste-buffer" in cmd for cmd in captured) == 1
+    assert sum("Enter" in cmd and "send-keys" in cmd for cmd in captured) == 1
+    assert cursor_native_bridge._submit_needle(long_prompt) not in pane
 
 
 @pytest.mark.parametrize("receipt", ["matching", "unrelated", "old_only", "submit_failed"])

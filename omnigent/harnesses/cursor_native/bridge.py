@@ -16,12 +16,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -85,6 +87,20 @@ _PASTE_BUFFER = "omnigent-cursor-paste"
 # sending Enter — submitting before the TUI commits the paste folds the Enter
 # into the paste as a newline and the message sits unsent.
 _PASTE_COMMIT_TIMEOUT_S = 5.0
+# cursor-agent collapses multi-line / long pastes into a composer placeholder
+# (pinned CLI 2026.12.04-3564be9). Production shape is
+# ``[Pasted text #1 +152 lines]`` (Root #383 PoC); some builds also show the
+# shorter ``[Pasted: N lines]`` + ``paste again or double-click to expand``.
+# Matching a raw needle against the pane false-rejects those drafts
+# (SDK40 / #387,#377). Count groups attribute the fold to *this* paste so a
+# stale transcript placeholder cannot unlock Enter for a different prompt.
+_PASTED_PLACEHOLDER_RE = re.compile(
+    r"\[Pasted(?:\s+text\s+#\d+)?(?:\s*:\s*|\s+\+)(?P<count>\d+)\s+(?P<unit>lines?|chars?)\]",
+    re.IGNORECASE,
+)
+# Line/char counts on the fold marker can be off by one vs ``splitlines`` /
+# ``len`` (Root: 151 pasted lines → ``+152 lines``). Keep the window tight.
+_PASTED_COUNT_TOLERANCE = 2
 # Pause between the ``/model`` filter landing and Enter. cursor-agent's
 # composer debounces input (~1.5s); an Enter fired too soon selects a stale
 # picker highlight. See the cursor-native e2e_ui TUI-driving notes.
@@ -708,12 +724,106 @@ def send_cursor_pane_keys(bridge_dir: Path, *keys: str) -> None:
 
 def _submit_needle(content: str) -> str:
     """A stable single-line substring used to confirm the paste rendered in the pane."""
+    needles = _draft_needles(content)
+    return needles[0] if needles else ""
+
+
+def _draft_needles(content: str) -> list[str]:
+    """Candidate pane markers: each substantial line, truncated for capture match.
+
+    Prefer lines of length ≥4 (stable against tiny UI noise). If the whole
+    paste is shorter — e.g. a single CJK character — keep the stripped text so
+    short prompts still confirm.
+    """
+    needles: list[str] = []
     for line in content.splitlines():
         stripped = line.strip()
         if len(stripped) >= 4:
-            return stripped[:24]
+            needles.append(stripped[:24])
+    if needles:
+        return needles
     stripped = content.strip()
-    return stripped[:24] if len(stripped) >= 4 else ""
+    return [stripped[:24]] if stripped else []
+
+
+def _comparable_draft_text(text: str) -> str:
+    """Reduce draft text to characters a pane capture can match after hard wraps."""
+    return "".join(
+        ch for ch in text if not ch.isspace() and unicodedata.category(ch) not in {"Cc", "Cf"}
+    )
+
+
+def _content_size_candidates(content: str, *, unit: str) -> set[int]:
+    """Sizes Cursor may print inside a fold placeholder for ``content``."""
+    if unit.startswith("char"):
+        return {len(content)} if content else set()
+    # ``splitlines`` drops a trailing empty line; ``split("\\n")`` keeps it.
+    # Cursor's ``+N lines`` has been observed as either, ±1 (Root PoC).
+    sizes = {len(content.splitlines()), len(content.split("\n"))}
+    if content and not content.endswith("\n"):
+        sizes.add(len(content.splitlines()) + 1)
+    return {n for n in sizes if n > 0}
+
+
+def _placeholder_matches_content(match: re.Match[str], content: str) -> bool:
+    """Whether a fold marker's reported count is attributable to ``content``."""
+    count = int(match.group("count"))
+    unit = match.group("unit").lower()
+    return any(
+        abs(count - size) <= _PASTED_COUNT_TOLERANCE
+        for size in _content_size_candidates(content, unit=unit)
+    )
+
+
+def _line_looks_like_active_paste(line: str, *, pane: str, line_index: int, line_count: int) -> bool:
+    """Reject transcript leftovers; accept composer-region fold markers."""
+    stripped = line.lstrip()
+    if "→" in line or stripped.startswith((">", "❯")):
+        return True
+    if "paste again or double-click to expand" in pane:
+        return True
+    # Composer sits at the bottom of the capture; history pastes sit higher.
+    return line_index >= max(0, line_count - 8)
+
+
+def _folded_paste_confirmed(pane: str, content: str) -> bool:
+    """True when an attributable Cursor fold placeholder is in the composer."""
+    lines = pane.splitlines()
+    total = len(lines)
+    for index, line in enumerate(lines):
+        match = _PASTED_PLACEHOLDER_RE.search(line)
+        if match is None:
+            continue
+        if not _line_looks_like_active_paste(
+            line, pane=pane, line_index=index, line_count=total
+        ):
+            continue
+        if _placeholder_matches_content(match, content):
+            return True
+    return False
+
+
+def _draft_confirmed(pane: str, content: str) -> bool:
+    """Return whether the composer shows this paste as a draft.
+
+    Small pastes render a line verbatim (or wrapped across rows). Multi-line /
+    long pastes may (a) collapse to ``[Pasted text #1 +N lines]`` /
+    ``[Pasted: N lines]`` or (b) keep a scrolled preview where the *first* line
+    is off-screen but a later line remains — pinned CLI 2026.12.04 showed both.
+    Any substantial line needle, or an *attributable* fold placeholder, is
+    enough to prove the TUI accepted the paste before Enter. Delivery of *which*
+    input still requires the native store receipt.
+    """
+    if _folded_paste_confirmed(pane, content):
+        return True
+    comparable_pane = _comparable_draft_text(pane)
+    for needle in _draft_needles(content):
+        if needle in pane:
+            return True
+        target = _comparable_draft_text(needle)
+        if target and target in comparable_pane:
+            return True
+    return False
 
 
 def _settle_pane(
@@ -857,11 +967,10 @@ def inject_user_message(
     finally:
         with contextlib.suppress(OSError):
             os.unlink(paste_path)
-    needle = _submit_needle(content) or content.strip()
     deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
-        if needle and needle in _capture_pane(socket_path, tmux_target):
+        if _draft_confirmed(_capture_pane(socket_path, tmux_target), content):
             break
         time.sleep(_POLL_INTERVAL_S)
     else:
