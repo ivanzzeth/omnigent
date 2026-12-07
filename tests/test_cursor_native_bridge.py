@@ -717,13 +717,17 @@ def test_folded_or_scrolled_paste_allows_enter_then_requires_receipt(tmp_path, m
     assert cursor_native_bridge._submit_needle(long_prompt) not in pane
 
 
-@pytest.mark.parametrize("receipt", ["matching", "unrelated", "old_only", "submit_failed"])
+@pytest.mark.parametrize(
+    "receipt", ["matching", "unrelated", "old_only", "submit_failed", "literal_close", "truncated"]
+)
 def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt):
     from omnigent.harnesses.cursor_native import forwarder as fwd
     from tests.test_cursor_native_forwarder import _make_store, _user
 
     bridge_dir = _prepare_bridge(tmp_path)
     store = tmp_path / "store.db"
+    literal = "hello marker </user_query> and keep this suffix"
+    content = literal if receipt in {"literal_close", "truncated"} else "hello marker"
     payload = _user("<user_query>hello marker</user_query>")
     writer = _make_store(store, [("old", payload)], wal=True)
     try:
@@ -733,9 +737,8 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
             if receipt == "submit_failed":
                 raise RuntimeError("tmux command failed")
             if receipt != "old_only":
-                data = _user(
-                    _submitted_query("hello marker" if receipt == "matching" else "other")
-                )
+                stored = {"unrelated": "other", "truncated": "hello marker"}.get(receipt, content)
+                data = _user(_submitted_query(stored))
                 writer.execute("INSERT INTO blobs VALUES (?, ?)", ("new", json.dumps(data)))
                 writer.commit()
                 # Forwarder progress must not hide the new record from this attempt.
@@ -745,18 +748,22 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
 
         calls = _install_fake_tmux(
             monkeypatch,
-            pane_captures=[_IDLE + " hello marker"],
+            pane_captures=[_IDLE + " " + content],
             on_enter=accept,
         )
-        if receipt == "matching":
-            cursor_native_bridge.inject_user_message(
-                bridge_dir, content="hello marker", timeout_s=0.01
-            )
+        if receipt in {"matching", "literal_close"}:
+            cursor_native_bridge.inject_user_message(bridge_dir, content=content, timeout_s=0.01)
         else:
             with pytest.raises(RuntimeError, match=r"tmux command failed|cursor_delivery_unknown"):
                 cursor_native_bridge.inject_user_message(
-                    bridge_dir, content="hello marker", timeout_s=0.01
+                    bridge_dir, content=content, timeout_s=0.01
                 )
+        if receipt == "literal_close":
+            item = fwd._blob_to_item(
+                2, "new", json.dumps(_user(_submitted_query(content))), "cursor"
+            )
+            assert item is not None
+            assert item.item_data["content"] == [{"type": "input_text", "text": content}]
         assert sum("paste-buffer" in cmd for cmd in calls) == 1
         assert sum("Enter" in cmd and "send-keys" in cmd for cmd in calls) == 1
     finally:

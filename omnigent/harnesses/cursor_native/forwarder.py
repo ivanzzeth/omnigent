@@ -558,6 +558,21 @@ def _strip_control_chars(text: str) -> str:
     return "".join(ch for ch in text if ch >= " " or ch in "\n\t")
 
 
+_INPUT_RECEIPT_RE = re.compile(
+    r"<omnigent_input_receipt>[0-9a-f]{32,64}</omnigent_input_receipt>\n"
+)
+
+
+def _managed_user_query(text: str) -> str | None:
+    """Read the outer wrapper of a managed prompt without parsing its literal body."""
+    _, opening, tail = text.partition("<user_query>")
+    if opening and _INPUT_RECEIPT_RE.match(tail.lstrip()):
+        body, closing, _ = tail.rpartition("</user_query>")
+        if closing:
+            return body.strip()
+    return None
+
+
 def _unwrap_user_query(text: str) -> str | None:
     """Return the human prompt from a stored user blob, or ``None`` to skip it.
 
@@ -565,14 +580,16 @@ def _unwrap_user_query(text: str) -> str | None:
     ``<user_info>…`` context dump cursor prepends has no such wrapper and is not
     a conversation message, so it is skipped.
     """
-    match = _USER_QUERY_RE.search(text)
-    if match is None:
-        return None
-    inner = _FORK_HISTORY_RE.sub("", _strip_control_chars(match.group(1)))
+    managed = _managed_user_query(text)
+    if managed is not None:
+        query = _INPUT_RECEIPT_RE.sub("", managed, count=1)
+    else:
+        match = _USER_QUERY_RE.search(text)
+        if match is None:
+            return None
+        query = match.group(1)
+    inner = _FORK_HISTORY_RE.sub("", _strip_control_chars(query))
     inner = _ATTACHMENT_MARKER_RE.sub("", inner)
-    inner = re.sub(
-        r"\A<omnigent_input_receipt>[0-9a-f]{32,64}</omnigent_input_receipt>\n", "", inner
-    )
     return inner.strip() or None
 
 
@@ -852,10 +869,8 @@ def _blob_to_item(
                 )
             return None
         raw = _content_text(content)
-        if receipt_text is not None:
-            query = _USER_QUERY_RE.search(raw)
-            if query is None or query.group(1).strip() != receipt_text:
-                return None
+        if receipt_text is not None and _managed_user_query(raw) != receipt_text:
+            return None
         prompt = _unwrap_user_query(raw)
         if not prompt:
             return None
