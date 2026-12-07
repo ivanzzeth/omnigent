@@ -797,3 +797,225 @@ def test_command_execution_leaves_normal_output_untouched() -> None:
     assert tool_call.output == "/repo\n"
     assert "Full access" not in tool_call.output
     assert "danger-full-access" not in tool_call.output
+
+
+def test_forwarder_posts_dynamic_tool_call_pair_with_freeform_arguments() -> None:
+    """App-server ``dynamicToolCall`` projects as a function_call pair (#393).
+
+    Freeform string arguments stay literal wire text — not re-parsed as JSON
+    and not executed — while typed contentItems flatten into the output.
+    """
+    posted: list[dict[str, Any]] = []
+    freeform = "const a = await tools.exec_command({cmd:\"pwd\"});\ntext(a);\n"
+    asyncio.run(
+        _replay_completed_item(
+            {
+                "type": "dynamicToolCall",
+                "id": "call_exec_1",
+                "tool": "exec",
+                "arguments": freeform,
+                "status": "completed",
+                "contentItems": [
+                    {"type": "inputText", "text": "Script completed\n"},
+                    {"type": "inputText", "text": "/repo\n"},
+                ],
+                "success": True,
+            },
+            _capture_handler(posted),
+        )
+    )
+
+    assert posted == [
+        {
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "function_call",
+                "item_data": {
+                    "agent": "codex-native-ui",
+                    "name": "exec",
+                    "arguments": freeform,
+                    "call_id": "call_exec_1",
+                },
+                "response_id": "codex_turn_123",
+                "source_id": "thread_123:turn_123:call_exec_1:call",
+            },
+        },
+        {
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "function_call_output",
+                "item_data": {
+                    "call_id": "call_exec_1",
+                    "output": "Script completed\n/repo\n",
+                },
+                "response_id": "codex_turn_123",
+                "source_id": "thread_123:turn_123:call_exec_1:output",
+            },
+        },
+    ]
+
+
+def test_forwarder_posts_custom_tool_call_and_output_with_matching_call_id(
+    tmp_path: Path,
+) -> None:
+    """Responses-shaped custom_tool_call / output keep call_id association (#393)."""
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    posted: list[dict[str, Any]] = []
+    freeform = "*** Begin Patch\n*** Add File: a.py\n+print(1)\n*** End Patch"
+    state = codex_native_forwarder._CodexForwarderState()
+
+    async def run() -> None:
+        """Replay freeform call start, call, and typed output."""
+        async with _recording_forwarder_client(posted) as client:
+            await codex_native_forwarder._handle_event(
+                client,
+                **_forwarder_context(client, tmp_path),
+                event={
+                    "method": "item/started",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turnId": "turn_123",
+                        "item": {
+                            "type": "custom_tool_call",
+                            "id": "ctc_1",
+                            "call_id": "call_patch_1",
+                            "name": "apply_patch",
+                            "input": freeform,
+                            "status": "inProgress",
+                        },
+                    },
+                },
+                forwarder_state=state,
+            )
+            await codex_native_forwarder._handle_event(
+                client,
+                **_forwarder_context(client, tmp_path),
+                event={
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turnId": "turn_123",
+                        "item": {
+                            "type": "custom_tool_call",
+                            "id": "ctc_1",
+                            "call_id": "call_patch_1",
+                            "name": "apply_patch",
+                            "input": freeform,
+                            "status": "completed",
+                        },
+                    },
+                },
+                forwarder_state=state,
+            )
+            await codex_native_forwarder._handle_event(
+                client,
+                **_forwarder_context(client, tmp_path),
+                event={
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turnId": "turn_123",
+                        "item": {
+                            "type": "custom_tool_call_output",
+                            "id": "ctco_1",
+                            "call_id": "call_patch_1",
+                            "output": [
+                                {"type": "input_text", "text": "Success. Updated a.py\n"},
+                            ],
+                        },
+                    },
+                },
+                forwarder_state=state,
+            )
+
+    asyncio.run(run())
+
+    # Started posts the Running call; completed custom_tool_call is deduped by
+    # source_id so it does not invent an empty output before the real result.
+    assert [event["data"]["item_type"] for event in posted] == [
+        "function_call",
+        "function_call_output",
+    ]
+    assert posted[0]["data"]["item_data"] == {
+        "agent": "codex-native-ui",
+        "name": "apply_patch",
+        "arguments": freeform,
+        "call_id": "call_patch_1",
+    }
+    assert posted[1]["data"]["item_data"] == {
+        "call_id": "call_patch_1",
+        "output": "Success. Updated a.py\n",
+    }
+
+
+def test_forwarder_keeps_command_execution_compatible_after_custom_tool_support() -> None:
+    """Ordinary commandExecution still projects as shell function_call (#393)."""
+    posted: list[dict[str, Any]] = []
+    asyncio.run(
+        _replay_completed_item(
+            {
+                "type": "commandExecution",
+                "id": "call_shell",
+                "command": "pwd",
+                "cwd": "/repo",
+                "status": "completed",
+                "aggregatedOutput": "/repo\n",
+                "exitCode": 0,
+            },
+            _capture_handler(posted),
+        )
+    )
+    assert [event["data"]["item_type"] for event in posted] == [
+        "function_call",
+        "function_call_output",
+    ]
+    assert posted[0]["data"]["item_data"]["name"] == "shell"
+    assert json.loads(posted[0]["data"]["item_data"]["arguments"]) == {
+        "command": "pwd",
+        "cwd": "/repo",
+    }
+
+
+def test_forwarder_drops_malformed_dynamic_tool_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Malformed dynamicToolCall is closed without inventing fields (#393)."""
+    posted: list[dict[str, Any]] = []
+    asyncio.run(
+        _replay_completed_item(
+            {
+                "type": "dynamicToolCall",
+                "id": "call_bad",
+                "arguments": {"x": 1},
+                "status": "completed",
+            },
+            _capture_handler(posted),
+        )
+    )
+    assert posted == []
+    assert "Codex dynamicToolCall missing tool" in caplog.text
+
+
+def test_forwarder_ignores_unknown_native_tool_item_type() -> None:
+    """Unknown native item types stay closed — no guessed mirror (#393)."""
+    posted: list[dict[str, Any]] = []
+    asyncio.run(
+        _replay_completed_item(
+            {
+                "type": "brandNewCodexTool",
+                "id": "call_unknown",
+                "payload": {"whatever": True},
+            },
+            _capture_handler(posted),
+        )
+    )
+    assert posted == []
+
+
+def test_normalize_forwarded_tool_arguments_preserves_freeform_string() -> None:
+    """Freeform input is not coerced into a JSON object (#393)."""
+    raw = "not-json { still freeform"
+    assert codex_native_forwarder._normalize_forwarded_tool_arguments(raw) == raw
+    assert codex_native_forwarder._normalize_forwarded_tool_arguments({"a": 1}) == {"a": 1}
+    assert codex_native_forwarder._normalize_forwarded_tool_arguments([1, 2]) == "[1, 2]"
+    assert codex_native_forwarder._normalize_forwarded_tool_arguments(None) is None
