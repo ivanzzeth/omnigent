@@ -244,16 +244,18 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
         return False
 
 
-def clear_cursor_bridge_state(bridge_dir: Path) -> None:
+def clear_cursor_bridge_state(bridge_dir: Path, *, launch_epoch_ms: int = 0) -> None:
     """Remove the persisted forward cursor so a re-created terminal starts clean.
 
     Mirrors codex's ``clear_bridge_state``: the runner calls this when it
     re-creates a cursor terminal, so a stale ``store_path``/``last_rowid`` from a
     prior terminal can't make the new forwarder resume the wrong chat or carry a
-    stale high-water rowid.
+    stale high-water rowid. Seed the new launch epoch before the store is bound.
     """
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
+    if launch_epoch_ms:
+        _write_state(bridge_dir, _ForwardState(launch_epoch_ms=launch_epoch_ms))
 
 
 def _chat_claimed_by_other(bridge_dir: Path, store_path: Path, my_launch_ms: int) -> bool:

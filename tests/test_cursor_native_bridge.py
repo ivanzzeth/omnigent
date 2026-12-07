@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
@@ -588,7 +589,8 @@ def test_input_requires_native_receipt(tmp_path, monkeypatch, pane, reason):
 
 # Root #383 PoC (pinned Cursor 2026.12.04-3564be9): 151 synthetic lines paste →
 # composer shows ``→ [Pasted text #1 +152 lines]``; no needle / no ``[Pasted:``.
-_ROOT_PASTED_TEXT_PANE = """`agent` runs the Grok CLI; `cursor-agent update --channel cursor` switches back
+_ROOT_PASTED_TEXT_PANE = """`agent` runs the Grok CLI; `cursor-agent update --channel cursor` \
+switches back
 
 
   Cursor Agent
@@ -778,8 +780,9 @@ def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch)
     from tests.test_cursor_native_forwarder import _make_store, _user
 
     bridge_dir = _prepare_bridge(tmp_path)
-    chat_dir = tmp_path / "chat"
-    chat_dir.mkdir()
+    monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path)
+    chat_dir = tmp_path / "workspace" / "chat"
+    chat_dir.mkdir(parents=True)
     store = chat_dir / "store.db"
     launch_ms = 1_700_000_000_000
     # Chat meta is after launch but before inject started_ms (frozen clock below).
@@ -787,10 +790,16 @@ def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch)
     fwd._write_state(bridge_dir, fwd._ForwardState(launch_epoch_ms=launch_ms))
     monkeypatch.setattr(cursor_native_bridge.time, "time", lambda: (launch_ms + 20_000) / 1000)
 
+    writer = _make_store(store, [("old", _user("<user_query>hello marker</user_query>"))])
+    writer.close()
+
     def accept():
-        writer = _make_store(
-            store, [("new", _user("<user_query>hello marker</user_query>"))], wal=True
+        writer = sqlite3.connect(store)
+        writer.execute(
+            "INSERT INTO blobs VALUES (?, ?)",
+            ("new", json.dumps(_user("<user_query>hello marker</user_query>"))),
         )
+        writer.commit()
         writer.close()
         fwd._write_state(
             bridge_dir,
@@ -801,18 +810,22 @@ def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch)
     cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker", timeout_s=0.05)
 
 
-def test_late_store_rejects_prelaunch_chat_with_same_text(tmp_path, monkeypatch):
-    """A late-bound store from before this launch must not mint a receipt."""
+@pytest.mark.parametrize("prelaunch", [False, True])
+def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, prelaunch):
+    """Even within the launch window, an existing row cannot acknowledge this Enter."""
     from omnigent.harnesses.cursor_native import forwarder as fwd
     from tests.test_cursor_native_forwarder import _make_store, _user
 
     bridge_dir = _prepare_bridge(tmp_path)
-    chat_dir = tmp_path / "old-chat"
-    chat_dir.mkdir()
+    monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path)
+    chat_dir = tmp_path / "workspace" / "old-chat"
+    chat_dir.mkdir(parents=True)
     store = chat_dir / "store.db"
     launch_ms = 1_700_000_000_000
     (chat_dir / "meta.json").write_text(
-        json.dumps({"createdAtMs": launch_ms - fwd._DISCOVERY_SKEW_MS - 1})
+        json.dumps(
+            {"createdAtMs": launch_ms - fwd._DISCOVERY_SKEW_MS - 1 if prelaunch else launch_ms}
+        )
     )
     writer = _make_store(
         store, [("old", _user("<user_query>hello marker</user_query>"))], wal=True
@@ -826,11 +839,15 @@ def test_late_store_rejects_prelaunch_chat_with_same_text(tmp_path, monkeypatch)
             fwd._ForwardState(store_path=str(store), launch_epoch_ms=launch_ms),
         )
 
-    _install_fake_tmux(monkeypatch, pane_captures=[_IDLE + " hello marker"], on_enter=accept)
+    calls = _install_fake_tmux(
+        monkeypatch, pane_captures=[_IDLE + " hello marker"], on_enter=accept
+    )
     with pytest.raises(RuntimeError, match="cursor_delivery_unknown"):
         cursor_native_bridge.inject_user_message(
             bridge_dir, content="hello marker", timeout_s=0.05
         )
+    assert sum("paste-buffer" in cmd for cmd in calls) == 1
+    assert sum("Enter" in cmd and "send-keys" in cmd for cmd in calls) == 1
 
 
 def test_cancelled_paste_never_sends_enter(tmp_path, monkeypatch):

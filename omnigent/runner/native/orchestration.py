@@ -3169,7 +3169,7 @@ async def _auto_create_cursor_terminal(
         bridge_dir, workspace, resume_chat_id, launch_epoch_ms
     )
     if not preseeded:
-        clear_cursor_bridge_state(bridge_dir)
+        clear_cursor_bridge_state(bridge_dir, launch_epoch_ms=launch_epoch_ms)
         # Drop any prior terminal's usage log/state so the new forwarder starts
         # the cumulative count clean. Preserved across a preseeded resume (the
         # accumulator's generation-id dedup makes re-reading the log safe).

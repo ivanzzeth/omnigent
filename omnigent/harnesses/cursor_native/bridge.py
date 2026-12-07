@@ -775,7 +775,9 @@ def _placeholder_matches_content(match: re.Match[str], content: str) -> bool:
     )
 
 
-def _line_looks_like_active_paste(line: str, *, pane: str, line_index: int, line_count: int) -> bool:
+def _line_looks_like_active_paste(
+    line: str, *, pane: str, line_index: int, line_count: int
+) -> bool:
     """Reject transcript leftovers; accept composer-region fold markers."""
     stripped = line.lstrip()
     if "→" in line or stripped.startswith((">", "❯")):
@@ -794,9 +796,7 @@ def _folded_paste_confirmed(pane: str, content: str) -> bool:
         match = _PASTED_PLACEHOLDER_RE.search(line)
         if match is None:
             continue
-        if not _line_looks_like_active_paste(
-            line, pane=pane, line_index=index, line_count=total
-        ):
+        if not _line_looks_like_active_paste(line, pane=pane, line_index=index, line_count=total):
             continue
         if _placeholder_matches_content(match, content):
             return True
@@ -939,16 +939,20 @@ def inject_user_message(
     started_ms = int(time.time() * 1000)
     state = forwarder._read_state(bridge_dir)
     store = state.store_path
-    # Chat meta is stamped at CLI launch (often before this inject). When the
-    # forwarder publishes store_path only after Enter, requiring
-    # createdAtMs >= inject-start false-rejects a real new user row (SDK41 /
-    # Root #383 PoC). Gate late stores on this terminal's launch epoch instead.
-    launch_floor_ms = (
-        state.launch_epoch_ms if state.launch_epoch_ms > 0 else started_ms
-    ) - forwarder._DISCOVERY_SKEW_MS
+    # The CLI can write chat metadata before inject, while the forwarder binds
+    # the store only after Enter. Snapshot eligible existing stores before paste
+    # but let only the original forwarder choose which one can issue a receipt.
+    launch_floor_ms = state.launch_epoch_ms or started_ms
+    late_baselines: dict[Path, int | None] = {}
     try:
         baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
-    except RuntimeError as exc:
+        if not store:
+            for path in forwarder._cursor_chats_root().glob("*/*/store.db"):
+                late_baselines[path] = None
+                if forwarder._chat_created_ms(path.parent) >= launch_floor_ms:
+                    with contextlib.suppress(RuntimeError):
+                        late_baselines[path] = forwarder._get_current_rowid(path, strict=True)
+    except (OSError, RuntimeError) as exc:
         raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
@@ -995,16 +999,23 @@ def inject_user_message(
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
-        current = forwarder._read_state(bridge_dir).store_path
-        if current and (store is None or current == store):
+        current_state = forwarder._read_state(bridge_dir)
+        current = current_state.store_path
+        if (
+            current
+            and (
+                not state.launch_epoch_ms or current_state.launch_epoch_ms == state.launch_epoch_ms
+            )
+            and (store is None or current == store)
+        ):
             path = Path(current)
-            # Known store: rowid baseline proves freshness. Late-discovered store:
-            # only chats from this launch (not inject-start) may be scanned with
-            # baseline 0 — older chats could still hold a same-text user row.
-            if path.is_file() and (
-                store or forwarder._chat_created_ms(path.parent) >= launch_floor_ms
+            receipt_after = baseline if store else late_baselines.get(path, 0)
+            if (
+                receipt_after is not None
+                and path.is_file()
+                and (store or forwarder._chat_created_ms(path.parent) >= launch_floor_ms)
             ):
-                for rowid, blob_id, data in forwarder._read_blob_rows(path, baseline):
+                for rowid, blob_id, data in forwarder._read_blob_rows(path, receipt_after):
                     item = forwarder._blob_to_item(rowid, blob_id, data, "cursor")
                     if (
                         item
