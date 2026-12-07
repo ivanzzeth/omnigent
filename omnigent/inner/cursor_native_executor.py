@@ -11,9 +11,12 @@ renders it live.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import logging
 import os
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 from omnigent.harnesses.cursor_native.bridge import (
@@ -34,6 +37,7 @@ from omnigent.inner.executor import (
     TurnComplete,
     describe_exception,
 )
+from omnigent.native.input_diagnostics import log_input_event
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +76,27 @@ class CursorNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+                await self._inject(
+                    functools.partial(inject_user_message, self._bridge_dir, content=text)
+                )
         except RuntimeError:
             return False
         return True
+
+    async def _inject(self, operation: Callable[..., None]) -> None:
+        """Stop and drain a cancelled worker before another turn can write the pane."""
+        cancelled = threading.Event()
+        worker = asyncio.create_task(asyncio.to_thread(operation, cancel_event=cancelled))
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            while not worker.done():
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.shield(worker)
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                worker.result()
+            raise
 
     async def run_turn(
         self,
@@ -104,9 +125,14 @@ class CursorNativeExecutor(Executor):
             text = wrap_fork_preamble(preamble, text)
         try:
             async with self._inject_lock:
-                await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+                await self._inject(
+                    functools.partial(inject_user_message, self._bridge_dir, content=text)
+                )
         except RuntimeError as exc:
-            yield ExecutorError(message=describe_exception(exc))
+            reason = str(exc).split(":", 1)[0]
+            code = reason if reason.startswith("cursor_") else "cursor_injection_failed"
+            log_input_event(logger, "cursor_input_failed", reason_code=code, outcome="failed")
+            yield ExecutorError(message=describe_exception(exc), code=code)
             return
         # Injection landed — now it's safe to consume the preamble so later
         # turns inject the plain user text.

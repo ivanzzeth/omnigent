@@ -312,10 +312,13 @@ def _fd_exhaustion_errno(exc: BaseException) -> int | None:
     return None
 
 
-def _get_current_rowid(store_path: Path) -> int:
-    """Return the highest rowid currently in *store_path*, or 0 on any error."""
+def _get_current_rowid(store_path: Path, *, strict: bool = False) -> int:
+    """Return the highest rowid; strict snapshots refuse unreadable stores."""
     sql = "SELECT MAX(rowid) FROM blobs"
-    for uri, use_uri in ((f"file:{store_path}?mode=ro", True), (str(store_path), False)):
+    sources = [(f"file:{store_path}?mode=ro", True)]
+    if not strict:
+        sources.append((str(store_path), False))
+    for uri, use_uri in sources:
         try:
             con = sqlite3.connect(uri, timeout=5.0, uri=use_uri)
         except sqlite3.Error:
@@ -327,6 +330,8 @@ def _get_current_rowid(store_path: Path) -> int:
             continue
         finally:
             con.close()
+    if strict:
+        raise RuntimeError("cursor native store cannot be read")
     return 0
 
 

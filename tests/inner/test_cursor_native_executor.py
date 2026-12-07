@@ -143,7 +143,7 @@ class TestRunTurnPreambleInjection:
         monkeypatch.setattr(
             cne,
             "inject_user_message",
-            lambda bridge_dir, content: injected.append(content),
+            lambda bridge_dir, content, **kwargs: injected.append(content),
         )
         write_fork_preamble(tmp_path, "You: earlier")
         ex = CursorNativeExecutor(bridge_dir=tmp_path)
@@ -170,7 +170,7 @@ class TestRunTurnPreambleInjection:
         injected: list[str] = []
         calls = {"n": 0}
 
-        def fake_inject(bridge_dir: Path, content: str) -> None:
+        def fake_inject(bridge_dir: Path, content: str, **kwargs) -> None:
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("tmux target not advertised")
@@ -199,7 +199,7 @@ class TestRunTurnPreambleInjection:
         monkeypatch.setattr(
             cne,
             "inject_user_message",
-            lambda bridge_dir, content: injected.append(content),
+            lambda bridge_dir, content, **kwargs: injected.append(content),
         )
         ex = CursorNativeExecutor(bridge_dir=tmp_path)
         async for _ in ex.run_turn([{"role": "user", "content": "hello"}], [], ""):
@@ -428,3 +428,52 @@ class TestRegistration:
         assert agent is not None
         assert agent.terminal_name == "cursor"
         assert agent.display_name == "Cursor"
+
+
+@pytest.mark.asyncio
+async def test_cancel_drains_worker_before_releasing_injection_lock(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    entered, stopped = threading.Event(), threading.Event()
+
+    def inject(bridge_dir, content, *, cancel_event):
+        entered.set()
+        assert cancel_event.wait(2)
+        stopped.set()
+        raise RuntimeError("cursor_input_cancelled")
+
+    monkeypatch.setattr(cne, "inject_user_message", inject)
+    executor = CursorNativeExecutor(tmp_path)
+
+    async def run():
+        return [e async for e in executor.run_turn([{"role": "user", "content": "hello"}], [], "")]
+
+    task = asyncio.create_task(run())
+    assert await asyncio.to_thread(entered.wait, 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert stopped.is_set()
+    assert not executor._inject_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_unknown_delivery_is_error_without_completion_or_retry(tmp_path, monkeypatch):
+    from omnigent.inner.executor import TurnComplete
+
+    calls = []
+
+    def inject(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("cursor_delivery_unknown: do not replay")
+
+    monkeypatch.setattr(cne, "inject_user_message", inject)
+    executor = CursorNativeExecutor(tmp_path)
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "hello"}], [], "")]
+    assert len(calls) == 1
+    assert not any(isinstance(e, TurnComplete) for e in events)
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].code == "cursor_delivery_unknown"
+    assert not events[0].retryable
+    assert not events[0].undelivered
