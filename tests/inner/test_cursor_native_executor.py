@@ -26,7 +26,9 @@ from omnigent.harnesses.cursor_native.bridge import (
     build_mcp_config,
     clear_fork_preamble,
     cursor_project_key,
+    disable_conflicting_platform_mcp_for_workspace,
     enable_mcp_for_workspace,
+    mcp_disabled_path,
     read_fork_preamble,
     read_tmux_info,
     wrap_fork_preamble,
@@ -398,6 +400,97 @@ class TestBridge:
                     "check": False,
                 },
             }
+        ]
+
+    def test_disable_conflicting_platform_mcp_uses_cursor_cli_and_project_state(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Trusted-run isolation: CLI disable + project mcp-disabled.json only."""
+        calls: list[dict[str, object]] = []
+        workspace = Path("/Users/corey.zumar/issue-388")
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        global_mcp = tmp_path / ".cursor" / "mcp.json"
+        global_mcp.parent.mkdir(parents=True)
+        global_mcp.write_text('{"mcpServers":{"lingxiao":{"url":"https://example"}}}\n')
+        before = global_mcp.read_bytes()
+
+        monkeypatch.setattr(
+            "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
+            lambda: "/bin/cursor-agent-test",
+        )
+
+        def fake_run(*args, **kwargs):
+            calls.append({"args": args, "kwargs": kwargs})
+            return subprocess.CompletedProcess(args[0], 0)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        disable_conflicting_platform_mcp_for_workspace(workspace)
+
+        assert calls == [
+            {
+                "args": (["/bin/cursor-agent-test", "mcp", "disable", "lingxiao"],),
+                "kwargs": {
+                    "cwd": workspace,
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "timeout": 15,
+                    "check": False,
+                },
+            }
+        ]
+        disabled = json.loads(mcp_disabled_path(workspace).read_text(encoding="utf-8"))
+        assert "lingxiao" in disabled
+        assert "omnigent" not in disabled
+        assert global_mcp.read_bytes() == before
+
+    def test_write_mcp_config_disables_global_lingxiao_only_when_requested(
+        self, tmp_path: Path, bridge_dir: Path, monkeypatch
+    ) -> None:
+        """Old path leaves lingxiao selectable; trusted-run flag workspace-disables it."""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        workspace = tmp_path / "workspace"
+        global_mcp = tmp_path / ".cursor" / "mcp.json"
+        global_mcp.parent.mkdir(parents=True)
+        global_mcp.write_text('{"mcpServers":{"lingxiao":{"url":"https://example"}}}\n')
+        before = global_mcp.read_bytes()
+
+        monkeypatch.setattr(
+            "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
+            lambda: "/bin/cursor-agent-test",
+        )
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0))
+
+        write_mcp_config(workspace, bridge_dir, python_executable="python-test")
+        assert not mcp_disabled_path(workspace).exists()
+
+        write_mcp_config(
+            workspace,
+            bridge_dir,
+            python_executable="python-test",
+            disable_conflicting_platform_mcp=True,
+        )
+        disabled = json.loads(mcp_disabled_path(workspace).read_text(encoding="utf-8"))
+        assert disabled == ["lingxiao"]
+        assert global_mcp.read_bytes() == before
+        payload = json.loads((workspace / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
+        assert "omnigent" in payload["mcpServers"]
+
+    def test_enable_mcp_keeps_lingxiao_disabled_entry(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        workspace = Path("/Users/corey.zumar")
+        disabled_path = mcp_disabled_path(workspace)
+        disabled_path.parent.mkdir(parents=True)
+        disabled_path.write_text('["omnigent", "lingxiao", "other"]\n', encoding="utf-8")
+
+        enable_mcp_for_workspace(workspace)
+
+        assert json.loads(disabled_path.read_text(encoding="utf-8")) == [
+            "lingxiao",
+            "other",
         ]
 
 

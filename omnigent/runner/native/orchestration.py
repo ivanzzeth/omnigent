@@ -708,6 +708,11 @@ class _PiNativeLaunchConfig:
         Pi's model default in place.
     :param native_usage_baseline: Server-recorded own-session tokens for Pi
         restarts that lost their local bridge state; absent on older servers.
+    :param platform_issue_run: ``True`` when the session carries a non-empty
+        ``lingxiao_run_id`` label (trusted Lingxiao issue run). Cursor-native
+        launch uses this to workspace-disable the computer-global ``lingxiao``
+        MCP before start/resume so platform tools go only through the run
+        bridge. Unmanaged / personal sessions stay ``False``.
     """
 
     workspace: Path
@@ -720,6 +725,7 @@ class _PiNativeLaunchConfig:
     model_override: str | None = None
     reasoning_effort: str | None = None
     native_usage_baseline: dict[str, int] | None = None
+    platform_issue_run: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1286,6 +1292,7 @@ async def _pi_native_launch_config(
     fork_source_id: str | None = None
     fork_source_external_id: str | None = None
     fork_carry_history = False
+    platform_issue_run = False
     labels = snapshot.get("labels")
     if isinstance(labels, dict):
         _fsi = labels.get(FORK_SOURCE_LABEL_KEY)
@@ -1295,6 +1302,8 @@ async def _pi_native_launch_config(
         if isinstance(_fse, str) and _fse:
             fork_source_external_id = _fse
         fork_carry_history = labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+        run_id = labels.get("lingxiao_run_id")
+        platform_issue_run = isinstance(run_id, str) and bool(run_id.strip())
     model_override = snapshot.get("model_override")
     if model_override is not None:
         if not isinstance(model_override, str) or not model_override:
@@ -1331,6 +1340,7 @@ async def _pi_native_launch_config(
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
         native_usage_baseline=native_usage_baseline,
+        platform_issue_run=platform_issue_run,
     )
 
 
@@ -3218,7 +3228,11 @@ async def _auto_create_cursor_terminal(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-    write_mcp_config(Path(workspace), bridge_dir)
+    write_mcp_config(
+        Path(workspace),
+        bridge_dir,
+        disable_conflicting_platform_mcp=launch_config.platform_issue_run,
+    )
     # Register the cursor ``stop`` hook that captures per-turn token usage into
     # the bridge dir for the usage forwarder below (see cursor_native_usage).
     write_hooks_config(Path(workspace), bridge_dir)

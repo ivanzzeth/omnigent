@@ -87,6 +87,32 @@ async def test_launch_config_defaults_no_fork(monkeypatch: pytest.MonkeyPatch) -
     assert config.fork_source_external_id is None
     assert config.fork_carry_history is False
     assert config.native_usage_baseline is None
+    assert config.platform_issue_run is False
+
+
+@pytest.mark.asyncio
+async def test_launch_config_detects_trusted_platform_issue_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", "/repo")
+    client = _GetClient(
+        {
+            "workspace": "/repo",
+            "labels": {"lingxiao_run_id": "01a25254-2b26-7d22-97b8-00d76294a7c7"},
+        }
+    )
+    config = await _pi_native_launch_config(session_id="conv_1", server_client=client)
+    assert config.platform_issue_run is True
+
+
+@pytest.mark.asyncio
+async def test_launch_config_ignores_blank_lingxiao_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", "/repo")
+    client = _GetClient({"workspace": "/repo", "labels": {"lingxiao_run_id": "  "}})
+    config = await _pi_native_launch_config(session_id="conv_1", server_client=client)
+    assert config.platform_issue_run is False
 
 
 # --------------------------------------------------------------------------
