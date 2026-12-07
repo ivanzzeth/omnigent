@@ -210,9 +210,11 @@ def test_inject_user_message_clears_before_pasting(
     assert any("send-keys" in cmd and "Enter" in cmd for cmd in captured)
 
 
+@pytest.mark.parametrize("interrupt_fails", [False, True])
 def test_cold_resume_interrupt_runs_once_before_paste(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    interrupt_fails: bool,
 ) -> None:
     """Cold-resume flag Escape-clears once, then a single paste/Enter lands."""
     bridge_dir = tmp_path / "bridge"
@@ -238,6 +240,20 @@ def test_cold_resume_interrupt_runs_once_before_paste(
             pane_captures=["Add a follow-up hello marker"],
             on_enter=accept,
         )
+        if interrupt_fails:
+            run_tmux = cursor_native_bridge._run_tmux
+
+            def fail_escape(socket_path, *args, **kwargs):
+                if "Escape" in args:
+                    raise RuntimeError("Escape failed")
+                return run_tmux(socket_path, *args, **kwargs)
+
+            with monkeypatch.context() as attempt:
+                attempt.setattr(cursor_native_bridge, "_run_tmux", fail_escape)
+                with pytest.raises(RuntimeError, match="Escape failed"):
+                    cursor_native_bridge.inject_user_message(bridge_dir, content="failed input")
+            assert not any("paste-buffer" in cmd or "Enter" in cmd for cmd in captured)
+
         cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker")
 
     escapes = [
@@ -253,7 +269,7 @@ def test_cold_resume_interrupt_runs_once_before_paste(
     assert len(pastes) == 1
     assert len(enters) == 1
     assert escapes[0] < pastes[0] < enters[0]
-    assert not cursor_native_bridge.consume_pending_cold_resume_interrupt(bridge_dir)
+    assert not (bridge_dir / cursor_native_bridge._PENDING_COLD_RESUME_INTERRUPT_FILE).exists()
 
 
 def test_hot_inject_without_flag_skips_interrupt(

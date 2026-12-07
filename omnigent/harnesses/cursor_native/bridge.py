@@ -147,16 +147,6 @@ def clear_pending_cold_resume_interrupt(bridge_dir: Path) -> None:
         (bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE).unlink()
 
 
-def consume_pending_cold_resume_interrupt(bridge_dir: Path) -> bool:
-    """Return True once if a cold-resume interrupt is pending, then clear it."""
-    path = bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE
-    if not path.exists():
-        return False
-    with contextlib.suppress(OSError):
-        path.unlink()
-    return True
-
-
 def bridge_dir_for_session_id(session_id: str) -> Path:
     """Return the per-session bridge dir, e.g. ``/tmp/omnigent-<uid>/cursor-native/<hash>``."""
     digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
@@ -962,11 +952,13 @@ def inject_user_message(
     # Cold ``--resume`` of an unfinished native turn restores the old prompt /
     # draft; Escape+clear once before the required idle settle so this new
     # message is the only submission. Hot steering never stamps the flag.
-    if consume_pending_cold_resume_interrupt(bridge_dir):
+    pending_interrupt = bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE
+    if pending_interrupt.exists():
         _settle_pane(
             socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event
         )
         inject_interrupt(bridge_dir, timeout_s=timeout_s)
+        pending_interrupt.unlink(missing_ok=True)
         if not _session_alive(socket_path, tmux_target):
             raise RuntimeError(
                 "cursor_terminal_exited: the TUI exited; restart the session"
