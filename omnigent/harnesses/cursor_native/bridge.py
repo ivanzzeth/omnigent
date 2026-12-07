@@ -14,11 +14,13 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,6 +28,7 @@ from typing import TYPE_CHECKING
 import click
 
 from omnigent._platform import stable_user_id
+from omnigent.native.input_diagnostics import log_input_event
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -72,6 +75,7 @@ _CURSOR_AUTO_APPROVE_TOOLS = [
     "sys_terminal_send",
     "update_comment",
 ]
+_logger = logging.getLogger(__name__)
 _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2
@@ -712,30 +716,49 @@ def _submit_needle(content: str) -> str:
     return stripped[:24] if len(stripped) >= 4 else ""
 
 
-def _settle_pane(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
-    """Best-effort wait until the Cursor input box is ready to receive a paste.
+def _settle_pane(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    """Wait until the Cursor input box is ready to receive a paste.
 
     Accepts the first-run "Trust this workspace" modal (sends ``a`` at most once)
     so the input box can mount, then waits for an idle/running input marker. Falls
-    through after the timeout (mid-turn steering has no idle placeholder) rather
-    than raising.
+    through with False after the timeout; callers decide whether to refuse.
     """
     deadline = time.monotonic() + timeout_s
     trust_accepted = False
     while time.monotonic() < deadline:
+        _check_cancelled(cancel_event)
         pane = _capture_pane(socket_path, tmux_target)
         if any(marker in pane for marker in _IDLE_MARKERS):
-            return
+            return True
         # One-shot, only when no input marker is up (so a later transcript that
         # merely echoes the phrase can't spray repeated keystrokes into the TUI).
         if not trust_accepted and _TRUST_MARKER in pane:
             trust_accepted = True
+            _check_cancelled(cancel_event)
             with contextlib.suppress(RuntimeError):
                 _run_tmux(socket_path, "send-keys", "-t", tmux_target, "a")
         time.sleep(_POLL_INTERVAL_S)
 
+    return False
 
-def _clear_composer(socket_path: str, tmux_target: str) -> None:
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("cursor_input_cancelled")
+
+
+def _clear_composer(
+    socket_path: str,
+    tmux_target: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     """Empty the cursor-agent composer of any leftover draft before a paste.
 
     cursor-agent restores the interrupted prompt back into the composer when a
@@ -747,9 +770,11 @@ def _clear_composer(socket_path: str, tmux_target: str) -> None:
     an already-empty composer is a harmless no-op (unlike ``C-c``, which would
     arm cursor-agent's exit), so this is safe to run before every injection.
     """
+    _check_cancelled(cancel_event)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "End")
     previous = _capture_pane(socket_path, tmux_target)
     for _ in range(_COMPOSER_CLEAR_MAX_ROUNDS):
+        _check_cancelled(cancel_event)
         _run_tmux(
             socket_path,
             "send-keys",
@@ -772,12 +797,14 @@ def inject_user_message(
     *,
     content: str,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """Deliver a web-UI user message into the Cursor TUI via a tmux bracketed paste.
 
     Clears any leftover draft, pastes *content* (multi-line safe via
     ``load-buffer``/``paste-buffer -p`` so interior newlines stay data, not
-    submits), settles, then submits with Enter.
+    submits), settles, then submits once with Enter. Success requires a fresh
+    matching user record in this bridge's native store; it is not model completion.
 
     :param bridge_dir: The cursor-native bridge dir holding ``tmux.json``.
     :param content: User text (non-empty).
@@ -794,13 +821,20 @@ def inject_user_message(
     # pane for the full timeout and the web message is silently lost. A clear
     # error lets run_turn surface ExecutorError so the UI can say "restart".
     if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "cursor terminal is no longer running (the TUI exited); restart the session"
-        )
-    _settle_pane(socket_path, tmux_target, timeout_s=timeout_s)
+        raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
+    if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
+        raise RuntimeError("cursor_input_not_ready: composer did not become ready")
+    from omnigent.harnesses.cursor_native import forwarder
+
+    started_ms = int(time.time() * 1000)
+    store = forwarder._read_state(bridge_dir).store_path
+    try:
+        baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
+    except RuntimeError as exc:
+        raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
-    _clear_composer(socket_path, tmux_target)
+    _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
     with tempfile.NamedTemporaryFile(
         dir=bridge_dir, prefix="paste_", suffix=".bin", delete=False
     ) as paste_file:
@@ -809,6 +843,7 @@ def inject_user_message(
         paste_path = paste_file.name
     try:
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
+        _check_cancelled(cancel_event)
         _run_tmux(
             socket_path,
             "paste-buffer",
@@ -822,19 +857,52 @@ def inject_user_message(
     finally:
         with contextlib.suppress(OSError):
             os.unlink(paste_path)
-    # Wait until the paste is visibly committed to the input box before Enter.
-    # Submitting mid-paste folds the Enter in as a newline (the cursor TUI
-    # coalesces rapid stdin bursts), leaving the message unsent. Poll for the
-    # text, then submit; fall through to a blind submit if no needle is usable.
-    needle = _submit_needle(content)
-    if needle:
-        deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if needle in _capture_pane(socket_path, tmux_target):
-                break
-            time.sleep(_POLL_INTERVAL_S)
+    needle = _submit_needle(content) or content.strip()
+    deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+    while time.monotonic() < deadline:
+        _check_cancelled(cancel_event)
+        if needle and needle in _capture_pane(socket_path, tmux_target):
+            break
+        time.sleep(_POLL_INTERVAL_S)
+    else:
+        raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     time.sleep(_PASTE_SETTLE_S)
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    _check_cancelled(cancel_event)
+    try:
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    except RuntimeError as exc:
+        raise RuntimeError("cursor_delivery_unknown: submit failed; do not replay") from exc
+    log_input_event(_logger, "cursor_input_submitted", stage="awaiting_native_receipt")
+    normalized = _paste_payload_bytes(content).decode("utf-8").replace("\r", "\n")
+    expected = forwarder._unwrap_user_query(f"<user_query>{normalized}</user_query>")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        _check_cancelled(cancel_event)
+        current = forwarder._read_state(bridge_dir).store_path
+        if current and (store is None or current == store):
+            path = Path(current)
+            # New chats are created lazily on first input. A pre-existing chat
+            # without a baseline cannot prove delivery of this attempt.
+            if path.is_file() and (store or forwarder._chat_created_ms(path.parent) >= started_ms):
+                for rowid, blob_id, data in forwarder._read_blob_rows(path, baseline):
+                    item = forwarder._blob_to_item(rowid, blob_id, data, "cursor")
+                    if (
+                        item
+                        and item.item_data
+                        == {"role": "user", "content": [{"type": "input_text", "text": expected}]}
+                        and expected
+                    ):
+                        log_input_event(
+                            _logger,
+                            "cursor_input_accepted",
+                            stage="native_receipt",
+                            matched_item_id=item.source_id or f"cursor:{blob_id}:message",
+                        )
+                        return
+        time.sleep(_POLL_INTERVAL_S)
+    raise RuntimeError(
+        "cursor_delivery_unknown: no fresh matching native user record; do not replay"
+    )
 
 
 def inject_model_command(

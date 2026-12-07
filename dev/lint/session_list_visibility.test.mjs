@@ -140,12 +140,23 @@ for (const [filename, missing] of [
       "utf8",
     );
     assert.deepEqual(analyzeSource(filename, source), []);
+    const visibilityLines = [...source.matchAll(
+      /^\s*visibility(?:: (?:visibility \?\? )?"(?:all|mine|shared|archived)")?,\n/gm,
+    )].filter((match) => {
+      const prefix = source.slice(0, match.index);
+      return prefix.lastIndexOf("new URLSearchParams({") > prefix.lastIndexOf("});");
+    });
+    assert.equal(visibilityLines.length, filename.endsWith("useConversations.ts") ? missing : 0);
+    for (const match of visibilityLines) {
+      const oneMissing = source.slice(0, match.index) + source.slice(match.index + match[0].length);
+      assert.equal(analyzeSource(filename, oneMissing).length, 1);
+    }
     const mutated = source
       .replace(
         /^\s*visibility: (?:visibility \?\? )?"(?:all|mine|shared|archived)",\n/gm,
         "",
       )
-      .replace(/    visibility,\n    pinned: "true",/, '    pinned: "true",')
+      .replace(/^    visibility,\n(?=    (?:pinned: "true"|project),?)/gm, "")
       .replace(/^\s*query\.set\("visibility", "(?:all|mine|shared|archived)"\);\n/gm, "");
     assert.equal(analyzeSource(filename, mutated).length, missing);
   });

@@ -3190,7 +3190,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         ).scalars()
                     )
                 if accessible_set is not None and accessible_project_ids and not shared_only:
-                    accessible_set.update(readable_members or [])
+                    # Split binds materialize member_ids above; only single-bind queries
+                    # retain a Select, and those use acl_pushdown instead of this branch.
+                    readable_ids = cast(list[str], readable_members)
+                    accessible_set.update(readable_ids)
                 if shared_only:
                     # shared_only = accessible but NOT owned
                     qualifying_ids = list((accessible_set or set()) - (owned_set or set()))
