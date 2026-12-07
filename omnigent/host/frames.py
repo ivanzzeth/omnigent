@@ -76,6 +76,7 @@ CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_NATIVE_TASK_PERMISSIONS = "native_task_permissions_v1"
 CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
+CAP_MANAGED_WORKTREE = "managed_worktree_v1"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -654,6 +655,7 @@ class HostCreateWorktreeFrame:
     branch_name: str
     base_branch: str | None = None
     existing_branch: bool = False
+    managed: _JsonObject | None = None
 
 
 @dataclass
@@ -703,6 +705,9 @@ class HostRemoveWorktreeFrame:
     worktree_path: str
     branch: str | None = None
     delete_branch: bool = False
+    managed: _JsonObject | None = None
+    operation_id: str | None = None
+    inspect: bool = False
 
 
 @dataclass
@@ -719,6 +724,7 @@ class HostRemoveWorktreeResultFrame:
     request_id: str
     status: str
     error: str | None = None
+    receipt: _JsonObject | None = None
 
 
 @dataclass
@@ -1634,6 +1640,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "branch_name": frame.branch_name,
                 "base_branch": frame.base_branch,
                 "existing_branch": frame.existing_branch,
+                "managed": frame.managed,
             }
         )
     if isinstance(frame, HostCreateWorktreeResultFrame):
@@ -1656,6 +1663,9 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "worktree_path": frame.worktree_path,
                 "branch": frame.branch,
                 "delete_branch": frame.delete_branch,
+                "managed": frame.managed,
+                "operation_id": frame.operation_id,
+                "inspect": frame.inspect,
             }
         )
     if isinstance(frame, HostRemoveWorktreeResultFrame):
@@ -1665,6 +1675,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "status": frame.status,
                 "error": frame.error,
+                "receipt": frame.receipt,
             }
         )
     if isinstance(frame, HostListWorktreesFrame):
@@ -2646,6 +2657,20 @@ def _decode_list_dir_entry(msg: _JsonObject) -> HostListDirEntry:
     )
 
 
+def _managed_object(msg: _JsonObject, key: str) -> _JsonObject | None:
+    value = msg.get(key)
+    if value is not None and not isinstance(value, dict):
+        raise ValueError(f"frame field must be an object: {key!r}")
+    return value
+
+
+def _managed_inspect(msg: _JsonObject) -> bool:
+    value = msg.get("inspect", False)
+    if not isinstance(value, bool):
+        raise ValueError("frame field must be a bool: 'inspect'")
+    return value
+
+
 def _decode_create_worktree(msg: _JsonObject) -> HostCreateWorktreeFrame:
     """Decode a host.create_worktree request frame.
 
@@ -2661,6 +2686,7 @@ def _decode_create_worktree(msg: _JsonObject) -> HostCreateWorktreeFrame:
         branch_name=_required_str(msg, "branch_name"),
         base_branch=_optional_nullable_str(msg, "base_branch"),
         existing_branch=existing_branch is True,
+        managed=_managed_object(msg, "managed"),
     )
 
 
@@ -2696,6 +2722,9 @@ def _decode_remove_worktree(msg: _JsonObject) -> HostRemoveWorktreeFrame:
         worktree_path=_required_str(msg, "worktree_path"),
         branch=_optional_nullable_str(msg, "branch"),
         delete_branch=delete_branch,
+        managed=_managed_object(msg, "managed"),
+        operation_id=_optional_nullable_str(msg, "operation_id"),
+        inspect=_managed_inspect(msg),
     )
 
 
@@ -2711,6 +2740,7 @@ def _decode_remove_worktree_result(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
         error=_optional_nullable_str(msg, "error"),
+        receipt=_managed_object(msg, "receipt"),
     )
 
 

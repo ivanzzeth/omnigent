@@ -940,6 +940,7 @@ async def _receive_loop(
                     {
                         "status": frame.status,
                         "error": frame.error,
+                        "receipt": frame.receipt,
                     }
                 )
             continue
