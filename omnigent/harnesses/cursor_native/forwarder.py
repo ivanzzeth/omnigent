@@ -317,16 +317,18 @@ def _cursor_state(
     )
 
 
-def clear_cursor_bridge_state(bridge_dir: Path) -> None:
+def clear_cursor_bridge_state(bridge_dir: Path, *, launch_epoch_ms: int = 0) -> None:
     """Remove the persisted forward cursor so a re-created terminal starts clean.
 
     Mirrors codex's ``clear_bridge_state``: the runner calls this when it
     re-creates a cursor terminal, so a stale ``store_path``/``last_rowid`` from a
     prior terminal can't make the new forwarder resume the wrong chat or carry a
-    stale high-water rowid.
+    stale high-water rowid. Seed the new launch epoch before the store is bound.
     """
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
+    if launch_epoch_ms:
+        _write_state(bridge_dir, _ForwardState(launch_epoch_ms=launch_epoch_ms))
 
 
 def _chat_claimed_by_other(bridge_dir: Path, store_path: Path, my_launch_ms: int) -> bool:
@@ -556,6 +558,21 @@ def _strip_control_chars(text: str) -> str:
     return "".join(ch for ch in text if ch >= " " or ch in "\n\t")
 
 
+_INPUT_RECEIPT_RE = re.compile(
+    r"<omnigent_input_receipt>[0-9a-f]{32,64}</omnigent_input_receipt>\n"
+)
+
+
+def _managed_user_query(text: str) -> str | None:
+    """Read the outer wrapper of a managed prompt without parsing its literal body."""
+    _, opening, tail = text.partition("<user_query>")
+    if opening and _INPUT_RECEIPT_RE.match(tail.lstrip()):
+        body, closing, _ = tail.rpartition("</user_query>")
+        if closing:
+            return body.strip()
+    return None
+
+
 def _unwrap_user_query(text: str) -> str | None:
     """Return the human prompt from a stored user blob, or ``None`` to skip it.
 
@@ -563,10 +580,15 @@ def _unwrap_user_query(text: str) -> str | None:
     ``<user_info>…`` context dump cursor prepends has no such wrapper and is not
     a conversation message, so it is skipped.
     """
-    match = _USER_QUERY_RE.search(text)
-    if match is None:
-        return None
-    inner = _FORK_HISTORY_RE.sub("", _strip_control_chars(match.group(1)))
+    managed = _managed_user_query(text)
+    if managed is not None:
+        query = _INPUT_RECEIPT_RE.sub("", managed, count=1)
+    else:
+        match = _USER_QUERY_RE.search(text)
+        if match is None:
+            return None
+        query = match.group(1)
+    inner = _FORK_HISTORY_RE.sub("", _strip_control_chars(query))
     inner = _ATTACHMENT_MARKER_RE.sub("", inner)
     return inner.strip() or None
 
@@ -810,8 +832,7 @@ def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> l
     return items
 
 
-def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _MirrorItem | None:
-    """Convert one ``blobs`` row to a mirror item, or ``None`` to skip it."""
+def _decode_blob(data: object) -> dict[str, object] | None:
     if isinstance(data, (bytes, bytearray)):
         try:
             data = data.decode("utf-8")
@@ -824,6 +845,23 @@ def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _M
     except ValueError:
         return None
     if not isinstance(obj, dict):
+        return None
+    return obj
+
+
+def _matches_user_receipt(data: object, expected: str) -> bool:
+    """Match a complete native submission independently of chat projection."""
+    obj = _decode_blob(data)
+    if obj is None or obj.get("role") != "user":
+        return False
+    content = obj.get("content")
+    return isinstance(content, list) and _managed_user_query(_content_text(content)) == expected
+
+
+def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _MirrorItem | None:
+    """Convert one ``blobs`` row to a mirror item, or ``None`` to skip it."""
+    obj = _decode_blob(data)
+    if obj is None:
         return None
     role = obj.get("role")
     response_id = f"cursor:{blob_id}"[:_RESPONSE_ID_MAX_LEN]
@@ -840,7 +878,8 @@ def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _M
                     response_id=response_id,
                 )
             return None
-        prompt = _unwrap_user_query(_content_text(content))
+        raw = _content_text(content)
+        prompt = _unwrap_user_query(raw)
         if not prompt:
             return None
         return _MirrorItem(

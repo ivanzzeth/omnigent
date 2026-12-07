@@ -24,13 +24,14 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
 
 from omnigent._platform import stable_user_id
-from omnigent.native.input_diagnostics import log_input_event
+from omnigent.native.input_diagnostics import current_input_attributes, log_input_event
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -775,7 +776,9 @@ def _placeholder_matches_content(match: re.Match[str], content: str) -> bool:
     )
 
 
-def _line_looks_like_active_paste(line: str, *, pane: str, line_index: int, line_count: int) -> bool:
+def _line_looks_like_active_paste(
+    line: str, *, pane: str, line_index: int, line_count: int
+) -> bool:
     """Reject transcript leftovers; accept composer-region fold markers."""
     stripped = line.lstrip()
     if "→" in line or stripped.startswith((">", "❯")):
@@ -794,9 +797,7 @@ def _folded_paste_confirmed(pane: str, content: str) -> bool:
         match = _PASTED_PLACEHOLDER_RE.search(line)
         if match is None:
             continue
-        if not _line_looks_like_active_paste(
-            line, pane=pane, line_index=index, line_count=total
-        ):
+        if not _line_looks_like_active_paste(line, pane=pane, line_index=index, line_count=total):
             continue
         if _placeholder_matches_content(match, content):
             return True
@@ -937,11 +938,10 @@ def inject_user_message(
     from omnigent.harnesses.cursor_native import forwarder
 
     started_ms = int(time.time() * 1000)
-    store = forwarder._read_state(bridge_dir).store_path
-    try:
-        baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
-    except RuntimeError as exc:
-        raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
+    # Bind the native bytes to one submission, including direct calls and retries.
+    attempt = current_input_attributes().get("delivery_attempt_id", "")
+    envelope = f"<omnigent_input_receipt>{attempt}{uuid.uuid4().hex}</omnigent_input_receipt>"
+    payload = f"{envelope}\n{content}"
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
     _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
@@ -949,7 +949,7 @@ def inject_user_message(
         dir=bridge_dir, prefix="paste_", suffix=".bin", delete=False
     ) as paste_file:
         # Trailing newline absorbs any trailing backslash so it can't escape Enter.
-        paste_file.write(_paste_payload_bytes(content + "\n"))
+        paste_file.write(_paste_payload_bytes(payload + "\n"))
         paste_path = paste_file.name
     try:
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
@@ -970,42 +970,65 @@ def inject_user_message(
     deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
-        if _draft_confirmed(_capture_pane(socket_path, tmux_target), content):
+        pane = _capture_pane(socket_path, tmux_target)
+        if _draft_confirmed(pane, content) or _folded_paste_confirmed(pane, payload):
             break
         time.sleep(_POLL_INTERVAL_S)
     else:
         raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     time.sleep(_PASTE_SETTLE_S)
     _check_cancelled(cancel_event)
+    state = forwarder._read_state(bridge_dir)
+    store = state.store_path
+    # The CLI can write chat metadata before inject, while the forwarder binds
+    # the store only after Enter. Snapshot eligible existing stores
+    # at the submit boundary: a store can appear while the draft is settling.
+    # Only the original forwarder can bind the receipt store.
+    launch_floor_ms = state.launch_epoch_ms or started_ms
+    late_baselines: dict[Path, int | None] = {}
+    try:
+        baseline = forwarder._get_current_rowid(Path(store), strict=True) if store else 0
+        if not store:
+            for path in forwarder._cursor_chats_root().glob("*/*/store.db"):
+                late_baselines[path] = None
+                if forwarder._chat_created_ms(path.parent) >= launch_floor_ms:
+                    with contextlib.suppress(RuntimeError):
+                        late_baselines[path] = forwarder._get_current_rowid(path, strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
+    _check_cancelled(cancel_event)
     try:
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     except RuntimeError as exc:
         raise RuntimeError("cursor_delivery_unknown: submit failed; do not replay") from exc
     log_input_event(_logger, "cursor_input_submitted", stage="awaiting_native_receipt")
-    normalized = _paste_payload_bytes(content).decode("utf-8").replace("\r", "\n")
-    expected = forwarder._unwrap_user_query(f"<user_query>{normalized}</user_query>")
+    expected = _paste_payload_bytes(payload).decode("utf-8").replace("\r", "\n").strip()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
-        current = forwarder._read_state(bridge_dir).store_path
-        if current and (store is None or current == store):
+        current_state = forwarder._read_state(bridge_dir)
+        current = current_state.store_path
+        if (
+            current
+            and (
+                not state.launch_epoch_ms or current_state.launch_epoch_ms == state.launch_epoch_ms
+            )
+            and (store is None or current == store)
+        ):
             path = Path(current)
-            # New chats are created lazily on first input. A pre-existing chat
-            # without a baseline cannot prove delivery of this attempt.
-            if path.is_file() and (store or forwarder._chat_created_ms(path.parent) >= started_ms):
-                for rowid, blob_id, data in forwarder._read_blob_rows(path, baseline):
-                    item = forwarder._blob_to_item(rowid, blob_id, data, "cursor")
-                    if (
-                        item
-                        and item.item_data
-                        == {"role": "user", "content": [{"type": "input_text", "text": expected}]}
-                        and expected
-                    ):
+            receipt_after = baseline if store else late_baselines.get(path, 0)
+            if (
+                receipt_after is not None
+                and path.is_file()
+                and (store or forwarder._chat_created_ms(path.parent) >= launch_floor_ms)
+            ):
+                for _, blob_id, data in forwarder._read_blob_rows(path, receipt_after):
+                    if forwarder._matches_user_receipt(data, expected):
                         log_input_event(
                             _logger,
                             "cursor_input_accepted",
                             stage="native_receipt",
-                            matched_item_id=item.source_id or f"cursor:{blob_id}:message",
+                            matched_item_id=f"cursor:{blob_id}:message",
                         )
                         return
         time.sleep(_POLL_INTERVAL_S)

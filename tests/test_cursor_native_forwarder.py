@@ -379,6 +379,14 @@ class TestStateRoundTrip:
         # idempotent: clearing an absent state must not raise
         fwd.clear_cursor_bridge_state(tmp_path)
 
+    def test_clear_seeds_launch_epoch_without_old_store(self, tmp_path: Path) -> None:
+        fwd._write_state(tmp_path, fwd._ForwardState(store_path="/old/store.db", last_rowid=7))
+        fwd.clear_cursor_bridge_state(tmp_path, launch_epoch_ms=123)
+        state = fwd._read_state(tmp_path)
+        assert state.launch_epoch_ms == 123
+        assert state.store_path is None
+        assert state.last_rowid == 0
+
 
 class TestChatClaim:
     """``_chat_claimed_by_other`` keeps one cursor chat → one mirroring session.
@@ -1575,9 +1583,7 @@ class TestNativeTools:
                 poster,
                 until=lambda b: fwd._read_state(b).last_rowid >= 1,
             )
-            bad_calls = [
-                i for i in poster.calls if i.item_data.get("call_id") == "call-bad"
-            ]
+            bad_calls = [i for i in poster.calls if i.item_data.get("call_id") == "call-bad"]
             assert len(bad_calls) == fwd._MAX_ITEM_POST_ATTEMPTS
             delivered_ids = [
                 i.item_data.get("call_id")
@@ -1593,9 +1599,7 @@ class TestNativeTools:
         finally:
             writer.close()
 
-    async def test_partial_row_progress_survives_forwarder_restart(
-        self, tmp_path, monkeypatch
-    ):
+    async def test_partial_row_progress_survives_forwarder_restart(self, tmp_path, monkeypatch):
         store = tmp_path / "store.db"
         call = {
             "type": "tool-call",
