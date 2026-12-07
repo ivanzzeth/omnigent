@@ -303,14 +303,25 @@ def list_cursor_cli_model_options(
 ) -> list[CursorModelOption]:
     """Discover base-model picker options from the installed Cursor CLI."""
     executable = resolve_cursor_executable(env=env)
-    completed = subprocess.run(
-        [executable, "models"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        env=dict(env) if env is not None else None,
-    )
+
+    def query(argument: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [executable, argument],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=dict(env) if env is not None else None,
+        )
+
+    try:
+        completed = query("models")
+    except subprocess.CalledProcessError as exc:
+        # Older CLI versions expose the inventory only through --list-models.
+        detail = (exc.stderr or "").lower()
+        if "unknown command 'models'" not in detail and 'unknown command "models"' not in detail:
+            raise
+        completed = query("--list-models")
     return parse_cursor_cli_model_options(completed.stdout)
 
 

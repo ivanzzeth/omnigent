@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from types import SimpleNamespace
 from typing import Any
 
@@ -306,3 +307,30 @@ class TestIsValidCursorChatId:
     )
     def test_rejects_malformed_or_empty(self, chat_id: str | None) -> None:
         assert cursor_native.is_valid_cursor_chat_id(chat_id) is False
+
+
+@pytest.mark.parametrize(
+    "stderr,fallback", [("error: unknown command 'models'", True), ("login required", False)]
+)
+def test_cursor_model_options_only_falls_back_for_cli_syntax(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, fallback: bool
+) -> None:
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    calls = []
+
+    def run(command: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append(command)
+        if command[-1] == "models":
+            raise subprocess.CalledProcessError(1, command, stderr=stderr)
+        return SimpleNamespace(stdout="auto - Auto (current, default)")
+
+    monkeypatch.setattr(cursor_native.subprocess, "run", run)
+    if fallback:
+        assert cursor_native.list_cursor_cli_model_options()[0]["id"] == "auto"
+        assert calls == [["/opt/cursor-agent", "models"], ["/opt/cursor-agent", "--list-models"]]
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            cursor_native.list_cursor_cli_model_options()
+        assert len(calls) == 1

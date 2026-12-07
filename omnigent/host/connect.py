@@ -3646,6 +3646,41 @@ class HostProcess:
                 models=with_source(pi_models),
             )
 
+        if harness == "cursor":
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error="cursor_sdk_catalog_unsupported",
+            )
+
+        if harness == "cursor-native":
+            from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
+
+            try:
+                cursor_models = await asyncio.to_thread(
+                    list_cursor_cli_model_options, timeout_s=4.0
+                )
+            except click.ClickException:
+                error = "cursor_cli_missing"
+            except subprocess.TimeoutExpired:
+                error = "cursor_cli_timeout"
+            except ValueError:
+                error = "cursor_catalog_invalid"
+            except Exception:
+                _logger.warning("Cursor model catalog unavailable", exc_info=True)
+                error = "cursor_cli_failed"
+            else:
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    models=with_source(cursor_models),
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error=error,
+            )
+
         if harness == "devin-native":
             # devin authenticates through its own CLI login; the host shells
             # ``devin models list`` (list_devin_cli_model_options) to preview the
