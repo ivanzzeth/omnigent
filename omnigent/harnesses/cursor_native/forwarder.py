@@ -52,7 +52,6 @@ import httpx
 from omnigent.harnesses.cursor_native import status as cursor_native_status
 from omnigent.harnesses.cursor_native.bridge import FORK_HISTORY_CLOSE_TAG, FORK_HISTORY_OPEN_TAG
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
-from omnigent.native._native_post_delivery import post_may_have_been_delivered
 
 _logger = logging.getLogger(__name__)
 
@@ -502,6 +501,7 @@ class _MirrorItem:
     item_type: str
     item_data: dict[str, object]
     response_id: str
+    source_id: str = ""
 
 
 def _read_blob_rows(store_path: Path, last_rowid: int) -> list[tuple[int, str, object]]:
@@ -665,14 +665,70 @@ def _read_new_items(store_path: Path, last_rowid: int, agent_name: str) -> list[
     items: list[_MirrorItem] = []
     rows = _read_blob_rows(store_path, last_rowid)
     for rowid, blob_id, data in rows:
-        item = _blob_to_item(rowid, blob_id, data, agent_name)
-        if item is not None:
-            items.append(item)
+        mirrored = _blob_to_items(rowid, blob_id, data, agent_name)
+        if mirrored:
+            items.extend(mirrored)
         else:
             # A skipped row (system prompt, context dump, non-JSON Merkle node)
             # still advances the cursor so it is never reconsidered: emit a
             # sentinel carrying just the rowid.
             items.append(_MirrorItem(rowid=rowid, item_type="", item_data={}, response_id=""))
+    return items
+
+
+def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> list[_MirrorItem]:
+    """Preserve every text/tool item in a Cursor blob, with replay-stable identity."""
+    try:
+        obj = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
+    except (ValueError, UnicodeDecodeError):
+        return []
+    if not isinstance(obj, dict):
+        return []
+    items = []
+    message = _blob_to_item(rowid, blob_id, data, agent_name)
+    if message is not None:
+        message.source_id = f"cursor:{blob_id}:message"
+        items.append(message)
+    content = obj.get("content")
+    if not isinstance(content, list):
+        return items
+    for index, part in enumerate(content):
+        if not isinstance(part, dict):
+            continue
+        call_id = part.get("toolCallId")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if obj.get("role") == "assistant" and part.get("type") == "tool-call":
+            name = part.get("toolName")
+            if not isinstance(name, str) or not name:
+                continue
+            item_type = "function_call"
+            item_data: dict[str, object] = {
+                "call_id": call_id,
+                "name": name,
+                "agent": agent_name,
+                "arguments": json.dumps(part.get("args", {}), ensure_ascii=False),
+            }
+        elif obj.get("role") == "tool" and part.get("type") == "tool-result":
+            item_type = "function_call_output"
+            result = part.get("result", "")
+            item_data = {
+                "call_id": call_id,
+                "output": result
+                if isinstance(result, str)
+                else json.dumps(result, ensure_ascii=False),
+            }
+        else:
+            continue
+        items.append(
+            _MirrorItem(
+                rowid=rowid,
+                item_type=item_type,
+                item_data=item_data,
+                response_id=f"cursor:{blob_id}"[:_RESPONSE_ID_MAX_LEN],
+                source_id=f"cursor:{blob_id}:{index}",
+            )
+        )
     return items
 
 
@@ -798,6 +854,7 @@ async def _post_conversation_item(
                 "item_type": item.item_type,
                 "item_data": item.item_data,
                 "response_id": item.response_id,
+                "source_id": item.source_id,
             },
         },
     )
@@ -923,11 +980,8 @@ async def forward_cursor_store_to_session(
     A failed item POST never silently re-posts forever: a server *rejection* (a
     4xx, or a 5xx such as a failed DB insert) is retried for up to
     ``_MAX_ITEM_POST_ATTEMPTS`` polls and then skipped so one poison item can't
-    wedge the mirror — or flood the app — indefinitely; an *ambiguous* failure
-    (request sent, response lost) is skipped at once since external items aren't
-    deduped and a retry could duplicate the bubble; a *connection* failure
-    (server unreachable) is retried indefinitely so an outage never drops the
-    conversation.
+    wedge the mirror indefinitely. Transport failures (including a lost response)
+    retry with the same source_id, reusing the server's idempotent append.
 
     :param base_url: Omnigent server base URL.
     :param headers: Static HTTP headers (auth normally via ``auth``).
@@ -946,7 +1000,7 @@ async def forward_cursor_store_to_session(
     # Bounded-retry-then-skip guard (see the post loop below): the rowid whose
     # POST is currently being rejected and how many consecutive rejections it
     # has seen. Reset whenever the cursor advances past an item.
-    failed_rowid = 0
+    failed_source_id = ""
     failed_attempts = 0
     # Track whether the cursor chat id has been persisted as external_session_id
     # so the cold-resume path can pass ``--resume <chatId>`` to cursor-agent.
@@ -1057,7 +1111,7 @@ async def forward_cursor_store_to_session(
                         items = await asyncio.to_thread(
                             _read_new_items, store_path, last_rowid, agent_name
                         )
-                        for item in items:
+                        for item_index, item in enumerate(items):
                             if item.item_type == "compaction_completed":
                                 # cursor finished /summarize: tell the web UI so
                                 # its "Compacting…" spinner upgrades to the
@@ -1099,7 +1153,7 @@ async def forward_cursor_store_to_session(
                                         session_id,
                                         exc_info=True,
                                     )
-                                failed_rowid = failed_attempts = 0
+                                failed_source_id, failed_attempts = "", 0
                                 last_rowid = item.rowid
                                 _write_state(
                                     bridge_dir,
@@ -1116,29 +1170,15 @@ async def forward_cursor_store_to_session(
                                         client, session_id=session_id, item=item
                                     )
                                 except httpx.HTTPError as exc:
-                                    if post_may_have_been_delivered(exc):
-                                        # Ambiguous: the request was sent but its
-                                        # response was lost, so the server may have
-                                        # already committed this item. External
-                                        # items aren't deduped, so re-posting would
-                                        # duplicate the web bubble — skip past it.
-                                        _logger.warning(
-                                            "cursor forwarder skipping item after an "
-                                            "ambiguous POST failure (may already be "
-                                            "committed); session=%s rowid=%s",
-                                            session_id,
-                                            item.rowid,
-                                            exc_info=True,
-                                        )
-                                    elif isinstance(exc, httpx.HTTPStatusError):
+                                    if isinstance(exc, httpx.HTTPStatusError):
                                         # The server received and rejected the item
                                         # (a 4xx, or a 5xx like the response_id
                                         # truncation that wedged the mirror). Retry
                                         # a bounded number of polls, then skip so one
                                         # poison item can't wedge the mirror — and
                                         # flood the app — forever.
-                                        if item.rowid != failed_rowid:
-                                            failed_rowid, failed_attempts = item.rowid, 0
+                                        if item.source_id != failed_source_id:
+                                            failed_source_id, failed_attempts = item.source_id, 0
                                         failed_attempts += 1
                                         if failed_attempts < _MAX_ITEM_POST_ATTEMPTS:
                                             _logger.warning(
@@ -1162,11 +1202,8 @@ async def forward_cursor_store_to_session(
                                             item.rowid,
                                         )
                                     else:
-                                        # Connection-level failure: the server is
-                                        # unreachable, which is not this item's
-                                        # fault. Retry indefinitely so an outage
-                                        # never drops the conversation; the poll
-                                        # cadence and supervisor ride it out.
+                                        # Retry transport loss with the same source_id;
+                                        # the server may already have committed it.
                                         _logger.warning(
                                             "cursor forwarder POST could not reach the "
                                             "server; retrying; session=%s rowid=%s",
@@ -1176,10 +1213,15 @@ async def forward_cursor_store_to_session(
                                         )
                                         retrying_items = True
                                         break
-                            # Reached on a successful post, an ambiguous-delivery
-                            # skip, a quarantine, or a non-posted sentinel row:
+                            # Reached on a successful post, a quarantine, or a sentinel:
                             # advance past this item and reset the failure counter.
-                            failed_rowid = failed_attempts = 0
+                            if item.source_id == failed_source_id:
+                                failed_source_id, failed_attempts = "", 0
+                            if (
+                                item_index + 1 < len(items)
+                                and items[item_index + 1].rowid == item.rowid
+                            ):
+                                continue
                             last_rowid = item.rowid
                             _write_state(
                                 bridge_dir,

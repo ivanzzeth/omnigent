@@ -1,0 +1,54 @@
+{
+  "blobs": [
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool-call",
+          "toolCallId": "call-fixture-001",
+          "toolName": "safe_fixture_tool",
+          "args": {
+            "namespace": "[REDACTED]",
+            "toolName": "safe_fixture_tool",
+            "mcpDetails": {
+              "description": "[REDACTED]"
+            },
+            "arguments": {
+              "issue_id": "[REDACTED]"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "call-fixture-001",
+          "toolName": "safe_fixture_tool",
+          "result": "[REDACTED]",
+          "experimental_content": [
+            {
+              "type": "text",
+              "text": "[REDACTED]"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "items": [
+    {
+      "type": "function_call",
+      "call_id": "call-fixture-001",
+      "name": "safe_fixture_tool",
+      "arguments": "{\"namespace\": \"[REDACTED]\", \"toolName\": \"safe_fixture_tool\", \"mcpDetails\": {\"description\": \"[REDACTED]\"}, \"arguments\": {\"issue_id\": \"[REDACTED]\"}}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call-fixture-001",
+      "output": "[REDACTED]"
+    }
+  ]
+}
