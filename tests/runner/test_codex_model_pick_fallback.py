@@ -51,7 +51,7 @@ class _LaunchHarness:
     probe: AsyncMock
     response_status: dict[str, int]
 
-    async def launch(self) -> SessionResourceView:
+    async def launch(self, **kwargs: Any) -> SessionResourceView:
         """Run the production launch path, including snapshot and catalog reads."""
         return await runner_native._auto_create_codex_terminal(
             _SESSION_ID,
@@ -59,6 +59,7 @@ class _LaunchHarness:
             lambda _sid, _event: None,
             agent_spec=self.agent_spec,
             server_client=self.server_client,
+            **kwargs,
         )
 
     def catalog_shape(self, *, ambient: bool = False) -> codex_app.NativeCodexLaunch:
@@ -809,3 +810,41 @@ async def test_newer_pick_survives_reset_after_slow_fallback_launch(
     assert harness.snapshot["model_override"] == new_pick
     assert harness.resets == [{"expected_model_override": _RETIRED_PICK}]
     assert harness.builds[0]["model"] == _PROVIDER_DEFAULT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+async def test_codex_discovers_current_relay_before_start(
+    resume: bool,
+    codex_launch_harness: _LaunchHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial discovery must not snapshot the relay left by an older launch."""
+    harness = codex_launch_harness
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(_SESSION_ID)
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    relay_path = bridge_dir / "tool_relay.json"
+    relay_path.write_text(json.dumps({"tools": ["issue_estimate_reference"]}))
+    current = ["issue_estimate_reference", "issue_estimates_get", "issue_estimate_append"]
+    if resume:
+        harness.snapshot["external_session_id"] = "019e96aa-0be2-7343-8d3b-6f914d60936c"
+        monkeypatch.setattr(
+            "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+        )
+        monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+        monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    async def ensure_relay(session_id: str, **kwargs: Any) -> None:
+        assert session_id == _SESSION_ID
+        assert kwargs == {"explicit_bridge_dir": bridge_dir, "await_notify": False}
+        relay_path.write_text(json.dumps({"tools": current}))
+        harness.events.append("relay-ready")
+
+    async def start() -> None:
+        assert json.loads(relay_path.read_text())["tools"] == current
+        harness.events.append("app-server-start")
+
+    harness.app_server.start.side_effect = start
+    await harness.launch(ensure_comment_relay=ensure_relay)
+    assert harness.events.index("relay-ready") < harness.events.index("app-server-start")
+    assert harness.events.count("relay-ready") == 1
