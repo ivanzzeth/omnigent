@@ -63,6 +63,7 @@ class McpExecutionRegistry:
         self._entries: dict[tuple[str, str, str], _Execution] = {}
         self._operation_leases: dict[tuple[str, str], int] = {}
         self._released_at: dict[tuple[str, str], float] = {}
+        self._cancelled_operations: dict[tuple[str, str], float] = {}
 
     def retain_operation(self, session_id: str, operation_id: str) -> None:
         """Keep an operation reattachable while its originating call is live."""
@@ -88,7 +89,8 @@ class McpExecutionRegistry:
     def has_operation(self, session_id: str, operation_id: str) -> bool:
         """Return whether an operation is reserved or has a retained step."""
         self._prune()
-        if (session_id, operation_id) in self._operation_leases:
+        operation_key = (session_id, operation_id)
+        if operation_key in self._operation_leases or operation_key in self._cancelled_operations:
             return True
         return any(
             stored_session == session_id and stored_operation == operation_id
@@ -107,6 +109,8 @@ class McpExecutionRegistry:
         """Run one logical step once, or attach to its retained task/result."""
         self._prune()
         key = (session_id, operation_id, step)
+        if key[:2] in self._cancelled_operations:
+            raise McpExecutionConflict("Originating MCP call ended; operation cancelled")
         fingerprint = _fingerprint(params)
         entry = self._entries.get(key)
         if entry is not None:
@@ -136,8 +140,25 @@ class McpExecutionRegistry:
         # Its cancellation must not propagate into the external operation.
         return await asyncio.shield(entry.task)
 
+    async def cancel_operation(self, session_id: str, operation_id: str) -> None:
+        """End an originating call's work, retaining cancelled steps against replay."""
+        # Fence delayed tunnel requests before yielding to cancellation cleanup.
+        self._cancelled_operations[(session_id, operation_id)] = monotonic()
+        tasks = [
+            entry.task
+            for key, entry in self._entries.items()
+            if key[:2] == (session_id, operation_id) and not entry.task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def cancel_session(self, session_id: str) -> None:
         """Cancel and forget retained operations for a deleted session."""
+        for key in tuple(self._cancelled_operations):
+            if key[0] == session_id:
+                self._cancelled_operations.pop(key, None)
         for key in tuple(self._operation_leases):
             if key[0] == session_id:
                 self._operation_leases.pop(key, None)
@@ -159,6 +180,11 @@ class McpExecutionRegistry:
     def _prune(self) -> None:
         """Bound unleased completed results; never evict live caller work."""
         now = monotonic()
+        for key, ended_at in tuple(self._cancelled_operations.items()):
+            if now - ended_at >= _COMPLETED_TTL_S:
+                self._cancelled_operations.pop(key, None)
+        while len(self._cancelled_operations) > _MAX_COMPLETED:
+            self._cancelled_operations.pop(next(iter(self._cancelled_operations)))
         completed: list[tuple[tuple[str, str, str], _Execution, float]] = []
         for key, entry in tuple(self._entries.items()):
             if entry.completed_at is None:

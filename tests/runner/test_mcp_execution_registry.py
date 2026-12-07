@@ -136,3 +136,54 @@ async def test_reattach_rejects_changed_execution_parameters() -> None:
         )
 
     assert invocations == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_operation_fences_late_steps_and_is_scoped() -> None:
+    """Ending one original call rejects even a first delivery arriving late."""
+    registry = McpExecutionRegistry()
+    calls = []
+
+    async def work():
+        calls.append("executed")
+        return McpExecutionResult(200, {"result": {}})
+
+    await registry.cancel_operation("session", "ended")
+    for step in ("initial", "approval"):
+        with pytest.raises(McpExecutionConflict, match="operation cancelled"):
+            await registry.execute(
+                session_id="session",
+                operation_id="ended",
+                step=step,
+                params={},
+                run=work,
+            )
+    assert calls == []
+    for session, operation in (("other-session", "ended"), ("session", "other-call")):
+        await registry.execute(
+            session_id=session,
+            operation_id=operation,
+            step="initial",
+            params={},
+            run=work,
+        )
+    assert calls == ["executed", "executed"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_operation_retention_uses_existing_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation fences share the existing finite result-retention budget."""
+    clock = 0.0
+    monkeypatch.setattr(mcp_execution_registry_mod, "monotonic", lambda: clock)
+    monkeypatch.setattr(mcp_execution_registry_mod, "_COMPLETED_TTL_S", 1.0)
+    monkeypatch.setattr(mcp_execution_registry_mod, "_MAX_COMPLETED", 2)
+    registry = McpExecutionRegistry()
+    for operation in ("first", "second", "third"):
+        await registry.cancel_operation("session", operation)
+    assert not registry.has_operation("session", "first")
+    assert registry.has_operation("session", "second")
+    clock = 2.0
+    assert not registry.has_operation("session", "second")
+    assert not registry.has_operation("session", "third")

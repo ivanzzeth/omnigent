@@ -341,6 +341,11 @@ class ProxyMcpManager:
             registry.retain_operation(self._session_id, operation_id)
         try:
             return await self._call_tool_with_operation(tool_name, arguments, operation_id)
+        except BaseException:
+            if registry is not None:
+                # Tunnel waiters may detach; failure of the originating call is final.
+                await registry.cancel_operation(self._session_id, operation_id)
+            raise
         finally:
             if registry is not None:
                 registry.release_operation(self._session_id, operation_id)
