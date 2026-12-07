@@ -188,6 +188,32 @@ def test_workspace_head_reads_current_checkout_and_reports_unavailable(
     assert after == _git_value(repo, "rev-parse", "HEAD")
     assert before != after
     assert github_resource.github_info(str(tmp_path))["workspace_head"] is None
+    assert github_resource.github_info(str(tmp_path))["workspace_branch"] is None
+
+
+@pytest.mark.parametrize("checkout", ["feature", "other-branch", None])
+def test_selected_component_pr_keeps_actual_workspace_identity(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, checkout: str | None
+) -> None:
+    url = "https://github.com/component/repo/pull/18"
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url(url)], relationship="created", source="test"
+    )
+    monkeypatch.setattr(pr_resource, "_workspace_providers", lambda _root: [])
+    monkeypatch.setattr(
+        pr_resource,
+        "_reference_info",
+        lambda *_args: {"branch": "component/pr", "pr": {"head_sha": "remote"}},
+    )
+    monkeypatch.setattr(pr_resource, "_session_prs_with_titles", lambda *_args: [])
+    if checkout is None:
+        _git(repo, "checkout", "--detach")
+    elif checkout != "feature":
+        _git(repo, "checkout", "-b", checkout)
+    info = pr_resource.pr_info(str(repo), session_id="session", pr_url=url)
+    assert info["branch"] == "component/pr"
+    assert info["workspace_branch"] == checkout
+    assert info["workspace_head"] == _git_value(repo, "rev-parse", "HEAD")
 
 
 def test_tracked_github_pr_info_carries_the_provider_fields(

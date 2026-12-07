@@ -447,6 +447,8 @@ def pr_info(
     # A remote PR head does not identify the checkout the host is using.
     code, head = _git_output(["rev-parse", "--verify", "HEAD^{commit}"], cwd=root)
     workspace_head = head.strip() if code == 0 else None
+    code, branch = _git_output(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=root)
+    workspace_branch = branch.strip() if code == 0 else None
     if session_id is None:
         info = _workspace_info(root)
         provider_id = info.get("provider")
@@ -454,6 +456,7 @@ def pr_info(
             provider_display(provider_id) if isinstance(provider_id, str) else None
         )
         info["workspace_head"] = workspace_head
+        info["workspace_branch"] = workspace_branch
         return info
     request_deadline = time.monotonic() + _PR_TITLE_REQUEST_SECONDS
     registry = SessionPrRegistry(session_id)
@@ -512,6 +515,7 @@ def pr_info(
         provider_display(provider_id) if isinstance(provider_id, str) else None
     )
     info["workspace_head"] = workspace_head
+    info["workspace_branch"] = workspace_branch
     return info
 
 
