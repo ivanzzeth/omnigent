@@ -210,6 +210,146 @@ def test_inject_user_message_clears_before_pasting(
     assert any("send-keys" in cmd and "Enter" in cmd for cmd in captured)
 
 
+def test_cold_resume_interrupt_runs_once_before_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold-resume flag Escape-clears once, then a single paste/Enter lands."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=_TARGET)
+    cursor_native_bridge.mark_pending_cold_resume_interrupt(bridge_dir)
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    store = tmp_path / "store.db"
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
+    with _make_store(store, []) as writer:
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+        def accept():
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("new", json.dumps(_user(_submitted_query("hello marker")))),
+            )
+            writer.commit()
+
+        captured = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=["Add a follow-up hello marker"],
+            on_enter=accept,
+        )
+        cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker")
+
+    escapes = [
+        i
+        for i, cmd in enumerate(captured)
+        if "send-keys" in cmd and "Escape" in cmd
+    ]
+    pastes = [i for i, cmd in enumerate(captured) if "paste-buffer" in cmd]
+    enters = [
+        i for i, cmd in enumerate(captured) if "send-keys" in cmd and "Enter" in cmd
+    ]
+    assert len(escapes) == 1
+    assert len(pastes) == 1
+    assert len(enters) == 1
+    assert escapes[0] < pastes[0] < enters[0]
+    assert not cursor_native_bridge.consume_pending_cold_resume_interrupt(bridge_dir)
+
+
+def test_hot_inject_without_flag_skips_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live/hot inject must not Escape — only cold-resume stamps the flag."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=_TARGET)
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    store = tmp_path / "store.db"
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
+    with _make_store(store, []) as writer:
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+        def accept():
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("new", json.dumps(_user(_submitted_query("hello marker")))),
+            )
+            writer.commit()
+
+        captured = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=["Add a follow-up hello marker"],
+            on_enter=accept,
+        )
+        cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker")
+
+    assert not any("Escape" in cmd for cmd in captured)
+    assert sum("paste-buffer" in cmd for cmd in captured) == 1
+
+
+def test_cold_resume_interrupt_flag_is_consumed_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second inject after cold-resume must not Escape again."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=_TARGET)
+    cursor_native_bridge.mark_pending_cold_resume_interrupt(bridge_dir)
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    store = tmp_path / "store.db"
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
+    writer = _make_store(store, [])
+    try:
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+        def accept1():
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("a", json.dumps(_user(_submitted_query("first")))),
+            )
+            writer.commit()
+
+        captured1 = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=["Add a follow-up first"],
+            on_enter=accept1,
+        )
+        cursor_native_bridge.inject_user_message(bridge_dir, content="first")
+        assert sum("Escape" in cmd for cmd in captured1) == 1
+
+        def accept2():
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("b", json.dumps(_user(_submitted_query("second")))),
+            )
+            writer.commit()
+
+        captured2 = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=["Add a follow-up second"],
+            on_enter=accept2,
+        )
+        cursor_native_bridge.inject_user_message(bridge_dir, content="second")
+        assert not any("Escape" in cmd for cmd in captured2)
+    finally:
+        writer.close()
+
+
+def test_clear_bridge_state_drops_cold_resume_interrupt_flag(tmp_path: Path) -> None:
+    """Fresh-terminal clear must not leave a stale Escape pending."""
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+
+    bridge_dir = tmp_path / "bridge"
+    cursor_native_bridge.mark_pending_cold_resume_interrupt(bridge_dir)
+    assert (bridge_dir / cursor_native_bridge._PENDING_COLD_RESUME_INTERRUPT_FILE).exists()
+    fwd.clear_cursor_bridge_state(bridge_dir, launch_epoch_ms=1)
+    assert not (bridge_dir / cursor_native_bridge._PENDING_COLD_RESUME_INTERRUPT_FILE).exists()
+
+
 # Idle marker so _settle_pane returns and _clear_composer settles at once.
 _IDLE = "Add a follow-up"
 

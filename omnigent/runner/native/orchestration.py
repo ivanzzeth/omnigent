@@ -3187,6 +3187,14 @@ async def _auto_create_cursor_terminal(
                 extra={"session_id": session_id},
             )
             resume_chat_id = None
+    else:
+        # One-shot: the first new-message inject Escape-clears any unfinished
+        # restored turn/draft before pasting. Not a second recovery authority.
+        from omnigent.harnesses.cursor_native.bridge import (
+            mark_pending_cold_resume_interrupt,
+        )
+
+        mark_pending_cold_resume_interrupt(bridge_dir)
     # A fork bound to cursor carries history as a text preamble: cursor's
     # conversation is server-backed, so there's no local store to seed for
     # ``--resume`` (a fresh fork has no prior chat anyway → ``not preseeded``).

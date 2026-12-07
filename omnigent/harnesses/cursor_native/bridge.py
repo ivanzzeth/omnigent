@@ -129,6 +129,32 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 50
 # slightly after the turn stops. Wait for the pane to stop changing (generation
 # ended and the draft settled) before clearing it, bounded by this timeout.
 _INTERRUPT_SETTLE_TIMEOUT_S = 2.0
+#: One-shot marker for cold ``--resume``: the next :func:`inject_user_message`
+#: must Escape/clear any restored unfinished turn or draft before pasting. Set
+#: by the runner after a successful ``preseed_resume_state``; consumed once.
+_PENDING_COLD_RESUME_INTERRUPT_FILE = "pending_cold_resume_interrupt"
+
+
+def mark_pending_cold_resume_interrupt(bridge_dir: Path) -> None:
+    """Stamp that the next new-message inject must settle an unfinished resume."""
+    _ensure_dir(bridge_dir)
+    (bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE).write_text("", encoding="utf-8")
+
+
+def clear_pending_cold_resume_interrupt(bridge_dir: Path) -> None:
+    """Drop a stale cold-resume interrupt marker (fresh terminal / clear path)."""
+    with contextlib.suppress(OSError):
+        (bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE).unlink()
+
+
+def consume_pending_cold_resume_interrupt(bridge_dir: Path) -> bool:
+    """Return True once if a cold-resume interrupt is pending, then clear it."""
+    path = bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE
+    if not path.exists():
+        return False
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return True
 
 
 def bridge_dir_for_session_id(session_id: str) -> Path:
@@ -933,6 +959,18 @@ def inject_user_message(
     # error lets run_turn surface ExecutorError so the UI can say "restart".
     if not _session_alive(socket_path, tmux_target):
         raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
+    # Cold ``--resume`` of an unfinished native turn restores the old prompt /
+    # draft; Escape+clear once before the required idle settle so this new
+    # message is the only submission. Hot steering never stamps the flag.
+    if consume_pending_cold_resume_interrupt(bridge_dir):
+        _settle_pane(
+            socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event
+        )
+        inject_interrupt(bridge_dir, timeout_s=timeout_s)
+        if not _session_alive(socket_path, tmux_target):
+            raise RuntimeError(
+                "cursor_terminal_exited: the TUI exited; restart the session"
+            )
     if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
         raise RuntimeError("cursor_input_not_ready: composer did not become ready")
     from omnigent.harnesses.cursor_native import forwarder
