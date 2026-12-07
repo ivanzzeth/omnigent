@@ -1535,6 +1535,9 @@ def native_claude_auth_env_unset(
 
 def build_native_claude_terminal_env(
     claude_config: ClaudeNativeUcodeConfig | None,
+    *,
+    skills_filter: str | list[str] = "all",
+    cwd: str | None = None,
 ) -> dict[str, str]:
     """
     Build env overrides for a native Claude Code terminal process.
@@ -1549,6 +1552,8 @@ def build_native_claude_terminal_env(
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
         ``None`` means use Claude Code's own native auth.
+    :param skills_filter: Ambient skill selection for this local launch.
+    :param cwd: Local terminal cwd used to resolve user settings.
     :returns: Environment overrides for the terminal process, e.g.
         ``{"ENABLE_TOOL_SEARCH": "true"}``.
     """
@@ -1557,6 +1562,29 @@ def build_native_claude_terminal_env(
         _CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV: "1",
         _CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV: "1",
     }
+    if skills_filter == "none" and claude_config is None:
+        # --setting-sources "" also hides user provider settings. Read only
+        # connection/model env locally; never enable ambient hooks or skills,
+        # execute a user apiKeyHelper, or send credentials through session config.
+        from omnigent.inner.claude_sdk_executor import _claude_user_settings_env
+
+        provider_fields = {
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            "ANTHROPIC_SMALL_FAST_MODEL",
+        }
+        terminal_env.update(
+            {
+                key: value
+                for key, value in _claude_user_settings_env(cwd).items()
+                if key in provider_fields and key not in os.environ
+            }
+        )
     if claude_config is not None:
         terminal_env.update(claude_config.env)
         terminal_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
