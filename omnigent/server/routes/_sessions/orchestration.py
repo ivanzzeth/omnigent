@@ -97,6 +97,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
+from omnigent.runner.preparation_protocol import preparation_timeout
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
@@ -1530,6 +1531,8 @@ def _build_session_response(
         native_usage_baseline=native_usage_baseline,
         last_task_error=last_task_error,
         external_session_id=conv.external_session_id,
+        preparation_binding=conv.preparation_binding,
+        preparation_result=conv.preparation_result,
         terminal_launch_args=conv.terminal_launch_args,
         # Replay outstanding approval prompts into the snapshot.
         # The live SSE stream has no buffer, so a prompt emitted
@@ -5758,7 +5761,9 @@ async def _ensure_runner_session_initialized(
             resp = await initializer.initialize(
                 conv,
                 runner_client,
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                timeout=preparation_timeout(
+                    conv.preparation_binding, _RUNNER_SESSION_INIT_TIMEOUT_S
+                ),
                 suppress_recovery_turn=suppress_recovery_turn,
                 resume_interrupted_turn=resume_interrupted_turn,
                 trigger=trigger,
@@ -5774,11 +5779,14 @@ async def _ensure_runner_session_initialized(
                     suppress_recovery_turn=suppress_recovery_turn,
                     resume_interrupted_turn=resume_interrupted_turn,
                 ),
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                timeout=preparation_timeout(
+                    conv.preparation_binding, _RUNNER_SESSION_INIT_TIMEOUT_S
+                ),
             )
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,
             runner_inference_verified,
+            runner_preparation_verified,
         )
 
         if is_session_agent_removed(resp):
@@ -5787,6 +5795,12 @@ async def _ensure_runner_session_initialized(
             if require_success or conv.inference_snapshot is not None:
                 raise _agent_removed()
             return False
+        if not runner_preparation_verified(conv, resp):
+            raise OmnigentError(
+                "Project preparation is not ready; "
+                "inspect the original session observation before retrying.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
         if not runner_inference_verified(conv, resp):
             raise OmnigentError(
                 "The runner did not accept this session's saved inference configuration",
@@ -5805,7 +5819,12 @@ async def _ensure_runner_session_initialized(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        if require_success or conv.inference_snapshot is not None:
+        if (
+            require_success
+            or conv.inference_snapshot is not None
+            or conv.preparation_binding is not None
+            or "lingxiao_preparation" in conv.labels
+        ):
             raise OmnigentError(
                 "The recovered runner did not finish session initialization.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -11881,6 +11900,9 @@ async def _create_session_from_existing_agent(
         )
         with creation_stage("create_persistence_ms"):
             conv = conversation_store.create_conversation(
+                preparation_binding=body.preparation_binding.model_dump()
+                if body.preparation_binding
+                else None,
                 agent_id=agent.id,
                 title=body.title,
                 parent_conversation_id=body.parent_session_id,

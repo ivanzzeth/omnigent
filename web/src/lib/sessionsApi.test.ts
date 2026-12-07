@@ -1897,3 +1897,21 @@ describe("importLocalSessions", () => {
     expect(fetchMock.mock.calls[1][0]).toBe("/v1/imports/local");
   });
 });
+
+it("preserves complete preparation metadata through the session wire boundary", async () => {
+  const binding = { definition: { command: "完整声明".repeat(200) } };
+  const result = { schema_version: 1, status: "failed", reason: "不可写缓存".repeat(200) };
+  fetchMock.mockResolvedValueOnce(
+    mockJsonResponse({
+      id: "conv_prepare",
+      agent_id: "agent",
+      status: "idle",
+      created_at: 0,
+      preparation_binding: binding,
+      preparation_result: result,
+    }),
+  );
+  const session = await getSession("conv_prepare");
+  expect(session.preparationBinding).toEqual(binding);
+  expect(session.preparationResult).toEqual(result);
+});

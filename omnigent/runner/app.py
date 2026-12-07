@@ -2498,6 +2498,22 @@ def create_runner_app(
         # envelope is gone, and on the codex family the class decides whether
         # the session gets the extended model catalog and the spawn-routing
         # endpoint at all.
+        preparation_result = None
+        if (
+            init_context.envelope is not None
+            and init_context.envelope.snapshot.preparation is not None
+        ):
+            snapshot = init_context.envelope.snapshot
+            binding = snapshot.preparation
+            assert binding is not None
+            if (
+                snapshot.workspace is None
+                or binding.run_id != snapshot.labels.get("lingxiao_run_id")
+                or binding.agent_id != snapshot.labels.get("lingxiao_agent_id")
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "preparation_binding_mismatch"}
+                )
         _routing_class = init_context.routing_class
         remember_session_routing_class(session_id, _routing_class)
         if init_context.envelope is not None:
@@ -2584,6 +2600,32 @@ def create_runner_app(
             if _start_data is not None:
                 _apply_sandbox_override_from_start_data(spec, _start_data)
 
+            if (
+                init_context.envelope is not None
+                and init_context.envelope.snapshot.preparation is not None
+            ):
+                from omnigent.runner.preparation import prepare_session
+
+                snapshot = init_context.envelope.snapshot
+                binding = snapshot.preparation
+                assert binding is not None and snapshot.workspace is not None
+                preparation_result = await prepare_session(
+                    binding,
+                    workspace=Path(snapshot.workspace),
+                    session_id=session_id,
+                    host_id=snapshot.host_id,
+                    harness=harness_name,
+                    terminal_launch_args=snapshot.terminal_launch_args,
+                )
+                if preparation_result["status"] != "passed":
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "project_preparation_failed",
+                            "preparation": preparation_result,
+                        },
+                    )
+
             await _ensure_session_subagent_router(
                 session_id,
                 harness_name,
@@ -2658,6 +2700,14 @@ def create_runner_app(
             harness_name = "runner-test-default"
             spawn_env = None
 
+        if (
+            init_context.envelope is not None
+            and init_context.envelope.snapshot.preparation is not None
+            and preparation_result is None
+        ):
+            return JSONResponse(
+                status_code=409, content={"error": "preparation_adapter_unavailable"}
+            )
         try:
             await process_manager.get_client(
                 session_id,
@@ -3192,6 +3242,7 @@ def create_runner_app(
                     else None
                 ),
                 "terminal_ready": terminal_ready,
+                **({"preparation": preparation_result} if preparation_result is not None else {}),
                 **(
                     {"inference_config_verified": True}
                     if init_context.envelope is not None
@@ -3217,16 +3268,61 @@ def create_runner_app(
         if not isinstance(session_id, str) or not isinstance(agent_id, str):
             return await _initialize_session(body)
         sub_agent_name = body.get("sub_agent_name")
+        for old_key, old_task in _session_init_tasks.items():
+            if old_key[0] == session_id and old_task.done() and not old_task.cancelled():
+                if old_task.exception() is None:
+                    old_response = old_task.result()
+                    old_payload = json.loads(bytes(old_response.body))
+                    if old_payload.get("preparation", {}).get("reason") == "cleanup_unproven":
+                        return old_response
         try:
             envelope = parse_runner_session_init_envelope(body)
         except ValueError:
             return await _initialize_session(body)
+        preparation_key = envelope.recovery_id if envelope is not None else None
+        if envelope is not None and envelope.snapshot.preparation is not None:
+            from omnigent.runner.preparation_protocol import preparation_digest
+
+            preparation_key = preparation_digest(
+                [
+                    envelope.snapshot.preparation.model_dump(),
+                    envelope.recovery_id,
+                    envelope.snapshot.workspace,
+                    envelope.snapshot.host_id,
+                    envelope.snapshot.harness_override,
+                    envelope.snapshot.terminal_launch_args,
+                ]
+            )
         key = (
             session_id,
             agent_id,
             sub_agent_name if isinstance(sub_agent_name, str) else None,
-            envelope.recovery_id if envelope is not None else None,
+            preparation_key,
         )
+        if envelope is not None and envelope.snapshot.preparation is not None:
+            previous = [
+                task
+                for old_key, task in _session_init_tasks.items()
+                if old_key[0] == session_id and old_key != key and not task.done()
+            ]
+            for retired in previous:
+                retired.cancel()
+            if previous:
+                finished, pending = await asyncio.wait(
+                    set(previous), timeout=_SESSION_INIT_CANCEL_TIMEOUT_S
+                )
+                if pending:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "previous_preparation_cleanup_unproven",
+                        },
+                    )
+                for retired in finished:
+                    if not retired.cancelled() and retired.exception() is None:
+                        payload = json.loads(bytes(retired.result().body))
+                        if payload.get("preparation", {}).get("reason") == "cleanup_unproven":
+                            return retired.result()
         task = _session_init_tasks.get(key)
         if task is None:
             task = asyncio.create_task(
@@ -3236,6 +3332,10 @@ def create_runner_app(
             _session_init_tasks[key] = task
 
             def _drop_completed_init(done: asyncio.Task[JSONResponse]) -> None:
+                if not done.cancelled() and done.exception() is None:
+                    payload = json.loads(bytes(done.result().body))
+                    if payload.get("preparation", {}).get("reason") == "cleanup_unproven":
+                        return
                 if _session_init_tasks.get(key) is done:
                     _session_init_tasks.pop(key, None)
 

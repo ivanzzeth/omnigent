@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
+from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
@@ -155,18 +156,19 @@ _AGENT_METHOD_SET_MODEL = "session/set_model"
 _TOOL_STATUS_COMPLETED = "completed"
 _TOOL_STATUS_FAILED = "failed"
 
-# Idle (time-without-progress) timeout for a prompt turn, in seconds.
-# Some ACP agents stay silent while an external interaction is pending, so
-# this is configurable. Parsing is import-time and fail-loud: a malformed,
-# non-positive, or non-finite value aborts the ACP child at startup.
+# Optional ACP-local idle timeout for a prompt turn, in seconds. The harness
+# watchdog owns the default progress deadline; ACP agents may legitimately stay
+# silent while a long-running tool executes. Set a positive value only for
+# diagnostics. Zero or an unset variable disables this inner timeout.
 _PROMPT_TIMEOUT_ENV = "HARNESS_ACP_PROMPT_TIMEOUT_S"
-_PROMPT_TIMEOUT_ERR = f"{_PROMPT_TIMEOUT_ENV} must be a positive finite number of seconds"
+_PROMPT_TIMEOUT_ERR = f"{_PROMPT_TIMEOUT_ENV} must be a non-negative finite number of seconds"
 try:
-    _PROMPT_TIMEOUT_SECONDS = float(os.environ.get(_PROMPT_TIMEOUT_ENV, "300"))
+    _prompt_timeout_value = float(os.environ.get(_PROMPT_TIMEOUT_ENV, "0"))
 except ValueError as exc:
     raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
-if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
+if not math.isfinite(_prompt_timeout_value) or _prompt_timeout_value < 0:
     raise ValueError(_PROMPT_TIMEOUT_ERR)
+_PROMPT_TIMEOUT_SECONDS: float | None = _prompt_timeout_value or None
 
 # Idle timeout for the initial ACP handshake (initialize / session setup).
 _INIT_TIMEOUT_SECONDS = 30.0
@@ -386,6 +388,61 @@ def _unattended_auth_method_id(initialize_result: _AcpJsonObject) -> str | None:
     return None
 
 
+def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
+    """Resolve and validate the working directory for the ACP agent subprocess.
+
+    Called from :meth:`AcpExecutor.__init__` (where *cwd* may be ``None``) and
+    from :meth:`AcpExecutor._start_process` (where *cwd* is always a string, to
+    re-validate before every spawn and respawn). Raises a clear
+    :class:`RuntimeError` so the failure goes through the normal startup-error
+    path and surfaces with the harness-log suffix.
+
+    On Linux, reads ``/proc/self/cwd`` to recover a deleted inherited path
+    (shown as ``<path> (deleted)``).
+
+    :param cwd: Caller-supplied directory, or ``None`` to inherit from the process.
+    :param session_id: Session id for the structured WARNING, when available.
+    :returns: The resolved working directory path.
+    :raises RuntimeError: When the directory is missing or the process cwd was deleted.
+    """
+    if cwd is not None:
+        if not os.path.isdir(cwd):
+            logger.warning(
+                "acp executor cwd does not exist: %s",
+                cwd,
+                extra=debug_event(
+                    "acp_executor_cwd_missing",
+                    session_id=session_id,
+                    cwd=cwd,
+                    reason="not_a_directory",
+                ),
+            )
+            raise RuntimeError(f"ACP executor working directory does not exist: {cwd!r}")
+        return cwd
+
+    try:
+        return os.getcwd()
+    except FileNotFoundError:
+        deleted_path: str | None = None
+        with contextlib.suppress(OSError):
+            deleted_path = os.readlink("/proc/self/cwd").removesuffix(" (deleted)")
+        path_detail = f" ({deleted_path})" if deleted_path else ""
+        logger.warning(
+            "acp executor inherited working directory was deleted%s",
+            path_detail,
+            extra=debug_event(
+                "acp_executor_cwd_missing",
+                session_id=session_id,
+                cwd=deleted_path,
+                reason="inherited_cwd_deleted",
+            ),
+        )
+        raise RuntimeError(
+            f"Runner working directory was deleted{path_detail}; "
+            "restart the runner in a valid directory or pass an explicit cwd"
+        ) from None
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -412,7 +469,7 @@ class AcpExecutor(Executor):
         """
         self._config = config
         self._extension = extension
-        self._cwd = cwd or os.getcwd()
+        self._cwd = _resolve_cwd(cwd)
         self._os_env = os_env
         # Advertise ``clientCapabilities.fs`` so the agent delegates file
         # reads/writes back to us (executed through the Omnigent OSEnvironment,
@@ -488,6 +545,10 @@ class AcpExecutor(Executor):
         # Adapter-injected tool-execution bridge (the same ``_tool_executor``
         # attribute the SDK harnesses use); backs the Omnigent MCP relay.
         self._tool_executor: _ToolExecutor | None = None
+        # Provider failover supervisor installs this callback. Native ACP writes and
+        # permission decisions bypass the ordinary tool bridge, so they must announce
+        # their side-effect boundary explicitly before a turn can be replayed.
+        self._side_effect_observer: Callable[[], None] | None = None
 
         # Omnigent-tool MCP bridge — exposes builtin tools to the agent via
         # session/new.mcpServers (lazily started at first session; torn down in
@@ -508,6 +569,14 @@ class AcpExecutor(Executor):
         The StreamReader limit is raised to 16 MiB so a large ``session/new``
         response or tool-output line can't hit the default 64 KiB per-line cap.
         """
+        # Re-validate cwd before every spawn and respawn: the workspace may have
+        # been deleted after __init__, and this error flows through
+        # _startup_error_message so the UI also shows the harness-log path.
+        _resolve_cwd(self._cwd, session_id=self._session_id)
+        # If the cwd is relative the spawn resolves it against the process cwd;
+        # fail early with a clear message if that directory was also deleted.
+        if not os.path.isabs(self._cwd):
+            _resolve_cwd(None, session_id=self._session_id)
         # Reset handshake state: this may be a restart after the previous
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
@@ -542,7 +611,7 @@ class AcpExecutor(Executor):
         startup) when no sandbox is requested or the backend is unavailable.
 
         ponytail: a sandboxed *generic* agent gets only its binary dir (read),
-        the cwd, and ``/tmp`` (write) — we can't know an arbitrary agent's config
+        the cwd, and private scratch space (write) — we can't know an arbitrary agent's config
         dir. An agent that must write its own config under a sandbox needs
         ``sandbox: none`` (the default) for now; per-agent write roots is a
         documented follow-up.
@@ -560,7 +629,6 @@ class AcpExecutor(Executor):
                 create_exec_launcher,
                 resolve_sandbox,
                 with_additional_read_roots,
-                with_additional_write_roots,
                 with_spawn_env_allowlist,
             )
 
@@ -571,7 +639,6 @@ class AcpExecutor(Executor):
             resolved_bin = Path(binary)
             if resolved_bin.parent != Path(".") and resolved_bin.exists():
                 sandbox = with_additional_read_roots(sandbox, [resolved_bin.resolve().parent])
-            sandbox = with_additional_write_roots(sandbox, [Path("/tmp")])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
             return create_exec_launcher(binary, sandbox), rest
         except (OSError, ImportError, NotImplementedError) as exc:
@@ -701,7 +768,7 @@ class AcpExecutor(Executor):
         await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             self._pending.pop(req_id, None)
             # asyncio.TimeoutError carries no message, so a caller reporting it
             # by str() would surface a blank failure. Name the stalled call.
@@ -980,11 +1047,15 @@ class AcpExecutor(Executor):
         error: _AcpJsonObject | None = None
         try:
             if method == _AGENT_REQUEST_REQUEST_PERMISSION:
+                if self._side_effect_observer is not None:
+                    self._side_effect_observer()
                 allow, option_id = await self._decide_permission(params)
                 result = self._permission_outcome(params, allow=allow, option_id=option_id)
             elif method == "fs/read_text_file" and self._fs_delegation:
                 result = await self._handle_fs_read(params)
             elif method == "fs/write_text_file" and self._fs_delegation:
+                if self._side_effect_observer is not None:
+                    self._side_effect_observer()
                 result = await self._handle_fs_write(params)
             else:
                 error = {
@@ -1856,13 +1927,15 @@ class AcpExecutor(Executor):
             }
         )
 
-        deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+        deadline = (
+            loop.time() + _PROMPT_TIMEOUT_SECONDS if _PROMPT_TIMEOUT_SECONDS is not None else None
+        )
         accumulated_text: list[str] = []
 
         while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
+            remaining = deadline - loop.time() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                yield ExecutorError(message="Timeout waiting for ACP response", retryable=False)
                 return
 
             # Complete only once the future is resolved AND the queue is drained,
@@ -1888,9 +1961,10 @@ class AcpExecutor(Executor):
 
             try:
                 notification = await asyncio.wait_for(
-                    self._queue.get(), timeout=min(remaining, 2.0)
+                    self._queue.get(),
+                    timeout=min(remaining, 2.0) if remaining is not None else 2.0,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
             method = notification.get("method", "")
@@ -1908,7 +1982,8 @@ class AcpExecutor(Executor):
                 await self._respond_to_agent_request(notification)
 
             # Inbound message = progress; reset the idle deadline.
-            deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+            if _PROMPT_TIMEOUT_SECONDS is not None:
+                deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
@@ -1979,9 +2054,7 @@ class AcpExecutor(Executor):
             # A launcher exiting does not prove its detached descendants exited.
             _proc.kill_tree(proc)
 
-        deadline = (
-            asyncio.get_running_loop().time() + _FAILOVER_REAP_TIMEOUT_SECONDS
-        )
+        deadline = asyncio.get_running_loop().time() + _FAILOVER_REAP_TIMEOUT_SECONDS
         while _proc.process_identities_alive(tracked):
             if asyncio.get_running_loop().time() >= deadline:
                 raise RuntimeError("ACP process tree remained alive after forced termination")

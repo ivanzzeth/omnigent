@@ -90,6 +90,7 @@ from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.runner.preparation_protocol import encode_preparation
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
@@ -269,6 +270,12 @@ def _to_conversation(
         session_state=session_state,
         git_metadata_grant=_read_git_metadata_grant(meta.git_metadata_grant if meta else None),
         session_usage=session_usage,
+        preparation_binding=json.loads(meta.preparation_binding)
+        if meta and meta.preparation_binding
+        else None,
+        preparation_result=json.loads(meta.preparation_result)
+        if meta and meta.preparation_result
+        else None,
         session_todos=session_todos,
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
@@ -382,6 +389,7 @@ def _new_session_metadata_row(
     project_id: str | None = None,
     host_id: str | None = None,
     inference_snapshot: str | None = None,
+    preparation_binding: str | None = None,
 ) -> SqlConversationMetadata:
     """
     Build the Omnigent metadata row paired with a new session conversation.
@@ -409,6 +417,7 @@ def _new_session_metadata_row(
         project_id=project_id,
         host_id=host_id,
         inference_snapshot=inference_snapshot,
+        preparation_binding=preparation_binding,
         workspace=workspace,
         git_branch=git_branch,
         git_metadata_grant=git_metadata_grant.model_dump_json() if git_metadata_grant else None,
@@ -1037,6 +1046,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         git_metadata_grant: GitMetadataGrant | None = None,
         conversation_id: str | None = None,
         project_id: str | None = None,
+        preparation_binding: dict[str, Any] | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         labels: dict[str, str] | None = None,
         reasoning_effort: str | None = None,
@@ -1114,6 +1124,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_terminal_launch_args = (
             json.dumps(terminal_launch_args) if terminal_launch_args is not None else None
         )
+        encoded_preparation_binding = encode_preparation(preparation_binding, binding=True)
         encoded_inference_snapshot = (
             json.dumps(inference_snapshot) if inference_snapshot is not None else None
         )
@@ -1212,6 +1223,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     git_metadata_grant=git_metadata_grant.model_dump_json()
                     if git_metadata_grant
                     else None,
+                    preparation_binding=encoded_preparation_binding,
                     inference_snapshot=encoded_inference_snapshot,
                     project_id=project_id,
                 )
@@ -1596,6 +1608,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.session_state = _encode_session_state(state, todos)
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
+
+    def set_preparation_result(
+        self, conversation_id: str, binding: dict[str, Any] | None, result: dict[str, Any] | None
+    ) -> None:
+        if result is not None and result.get("session_id") != conversation_id:
+            raise ValueError("preparation result belongs to another session")
+        encoded_binding = encode_preparation(binding, binding=True)
+        encoded_result = encode_preparation(result)
+
+        def write(session: Session) -> None:
+            changed = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.id == conversation_id,
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.preparation_binding == encoded_binding,
+                    )
+                    .values(preparation_result=encoded_result)
+                ),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("preparation binding changed; retry the original task")
+
+        run_write_transaction(self._session_immediate, "set_preparation_result", write)
 
     def set_session_usage(
         self,
@@ -4546,6 +4584,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        preparation_binding: dict[str, Any] | None = None,
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -4625,6 +4664,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             host_id=host_id,
             inference_snapshot=inference_snapshot,
             created_by=created_by,
+            preparation_binding=preparation_binding,
         )
 
     def _create_session_with_agent_with_id(
@@ -4649,12 +4689,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        preparation_binding: dict[str, Any] | None = None,
     ) -> CreatedSession:
         """Body of :meth:`create_session_with_agent` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
         lets a subclass inject one (MAS's WHS-homed store injects the WHS node id)."""
         from omnigent.stores.conversation_store import ConversationNotFoundError
 
+        encoded_preparation_binding = encode_preparation(preparation_binding, binding=True)
         now = now_epoch()
         encoded_overrides = _encode_session_overrides(
             {
@@ -4731,6 +4773,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 terminal_launch_args=terminal_launch_args,
                 host_id=host_id,
                 inference_snapshot=encoded_inference_snapshot,
+                preparation_binding=encoded_preparation_binding,
             )
             session.add(agent_row)
             session.add(meta_row)

@@ -33,6 +33,7 @@ from omnigent.entities import (
 )
 from omnigent.entities.conversation import GitMetadataGrant
 from omnigent.inner.native_attachments import reject_authored_framework_notices
+from omnigent.runner.preparation_protocol import PreparationBinding, PreparationResult
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -1671,6 +1672,7 @@ class _SessionCreateRequestBase(BaseModel):
     initial_input: SessionStartupInput | None = None
     mcp_registry_services: list[McpRegistryServiceId] = Field(default_factory=list, max_length=40)
     title: str | None = Field(default=None, max_length=USER_SESSION_TITLE_MAX_CHARS)
+    preparation_binding: PreparationBinding | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     parent_session_id: str | None = None
     sub_agent_name: str | None = None
@@ -1906,6 +1908,8 @@ class SessionCreateMetadata(BaseModel):
         ``sandbox_providers``); ``None`` takes the server's first. Only
         valid with ``host_type: "managed"``.
     """
+
+    preparation_binding: PreparationBinding | None = None
 
     inference_configuration_revision: str | None = None
 
@@ -2414,6 +2418,8 @@ class SessionResponse(BaseModel):
     created_at: int
     updated_at: int | None = None
     title: str | None = None
+    preparation_binding: PreparationBinding | None = None
+    preparation_result: PreparationResult | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     runner_id: str | None = None
     host_id: str | None = None

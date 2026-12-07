@@ -10860,6 +10860,9 @@ def _persist_stored_session_bundle(
             git_branch=metadata.git.branch_name if metadata.git else None,
             git_metadata_grant=git_metadata_grant,
             terminal_launch_args=metadata.terminal_launch_args,
+            preparation_binding=metadata.preparation_binding.model_dump()
+            if metadata.preparation_binding
+            else None,
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
@@ -10945,6 +10948,9 @@ def _persist_session_for_uploaded_agent(
             git_branch=metadata.git.branch_name if metadata.git else None,
             git_metadata_grant=git_metadata_grant,
             terminal_launch_args=metadata.terminal_launch_args,
+            preparation_binding=metadata.preparation_binding.model_dump()
+            if metadata.preparation_binding
+            else None,
             project_id=metadata.project_id,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,

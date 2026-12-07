@@ -489,3 +489,109 @@ def test_fork_does_not_inherit_archived_at_label(
     forked = conversation_store.get_conversation(fork.id)
     assert forked is not None
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
+
+
+@pytest.mark.parametrize(
+    "unicode_text", ["x" * 2048, "完整准备声明" * 300], ids=["ascii", "unicode"]
+)
+def test_preparation_roundtrip_uses_metadata_not_label_limit(conversation_store, unicode_text):
+    from omnigent.runner.preparation_protocol import PreparationBinding, encode_preparation
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    binding = PreparationBinding.model_validate(
+        {
+            "org_id": "org",
+            "project_id": "project",
+            "connection_id": "connection",
+            "connection_revision": 1,
+            "run_id": "run",
+            "generation": 1,
+            "agent_id": "agent",
+            "host_id": "host",
+            "role": "reviewer",
+            "definition": {
+                "schema_version": 1,
+                "components": [
+                    {
+                        "name": "component",
+                        "locks": ["lock"],
+                        "check": {"argv": ["echo", unicode_text]},
+                    }
+                ],
+            },
+        }
+    ).model_dump()
+    result = {
+        "schema_version": 1,
+        "status": "failed",
+        "session_id": "pending",
+        "reason": unicode_text,
+    }
+    assert len(encode_preparation(binding, binding=True)) > 256
+    conv = conversation_store.create_conversation(
+        agent_id="a" * 32, preparation_binding=binding, labels={"normal": unicode_text}
+    )
+    result["session_id"] = conv.id
+    conversation_store.set_preparation_result(conv.id, binding, result)
+    got = conversation_store.get_conversation(conv.id)
+    assert got.preparation_binding == binding
+    assert got.preparation_result == result
+    assert got.labels["normal"] == unicode_text[:256]
+    payload = build_runner_session_init_payload(got, server_version="test")
+    assert payload["session_init"]["snapshot"]["preparation"] == binding
+    stale = {**binding, "generation": 2}
+    with pytest.raises(ValueError, match="binding changed"):
+        conversation_store.set_preparation_result(conv.id, stale, result)
+    assert conversation_store.get_conversation(conv.id).preparation_result == result
+
+
+def test_preparation_size_limits_and_nullable_compatibility(conversation_store):
+    from omnigent.runner.preparation_protocol import (
+        PREPARATION_RESULT_MAX_BYTES,
+        encode_preparation,
+    )
+
+    conv = conversation_store.create_conversation()
+    assert conv.preparation_binding is None
+    assert conv.preparation_result is None
+    value = {"schema_version": 1, "status": "unsupported", "session_id": conv.id, "reason": ""}
+    overhead = len(encode_preparation(value).encode())
+    value["reason"] = "x" * (PREPARATION_RESULT_MAX_BYTES - overhead)
+    assert len(encode_preparation(value).encode()) == PREPARATION_RESULT_MAX_BYTES
+    value["reason"] += "x"
+    with pytest.raises(ValueError, match="storage limit"):
+        encode_preparation(value)
+
+
+def test_preparation_binding_byte_limit_is_checked_before_session_insert(conversation_store):
+    from omnigent.runner.preparation_protocol import (
+        PREPARATION_MAX_BYTES,
+        PreparationBinding,
+        encode_preparation,
+    )
+
+    value = PreparationBinding.model_validate(
+        {
+            "org_id": "org",
+            "project_id": "project",
+            "connection_id": "connection",
+            "connection_revision": 1,
+            "run_id": "run",
+            "generation": 1,
+            "agent_id": "agent",
+            "host_id": "host",
+            "role": "reviewer",
+            "definition": {
+                "schema_version": 1,
+                "components": [
+                    {"name": "component", "locks": ["lock"], "check": {"argv": ["echo", ""]}}
+                ],
+            },
+        }
+    ).model_dump()
+    argv = value["definition"]["components"][0]["check"]["argv"]
+    argv[1] = "x" * (PREPARATION_MAX_BYTES - len(encode_preparation(value, binding=True).encode()))
+    assert len(encode_preparation(value, binding=True).encode()) == PREPARATION_MAX_BYTES
+    argv[1] += "x"
+    with pytest.raises(ValueError, match="storage limit"):
+        conversation_store.create_conversation(preparation_binding=value)

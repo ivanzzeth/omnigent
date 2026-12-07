@@ -14,6 +14,12 @@ import httpx
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
+from omnigent.runner.preparation_protocol import (
+    PREPARATION_LABEL,
+    PreparationBinding,
+    preparation_digest,
+    preparation_timeout,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.update_check import _read_build_info
 
@@ -36,6 +42,36 @@ def runner_inference_verified(conversation: Conversation, response: httpx.Respon
     except ValueError:
         return False
     return isinstance(payload, dict) and payload.get("inference_config_verified") is True
+
+
+def runner_preparation_verified(conversation: Conversation, response: httpx.Response) -> bool:
+    raw = conversation.preparation_binding
+    if raw is None:
+        return PREPARATION_LABEL not in conversation.labels
+    try:
+        binding = PreparationBinding.model_validate(raw)
+        prepared = response.json()["preparation"]
+        from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+        return (
+            response.status_code < 300
+            and prepared["schema_version"] == 1
+            and prepared["status"] == "passed"
+            and prepared["validation_status"] == "passed"
+            and prepared["session_id"] == conversation.id
+            and prepared["workspace"] == conversation.workspace
+            and prepared["binding"] == binding.model_dump(exclude={"definition"})
+            and prepared["definition_hash"] == preparation_digest(binding.definition.model_dump())
+            and prepared["mode_hash"]
+            == preparation_digest(
+                [
+                    _resolve_harness(conversation),
+                    conversation.terminal_launch_args,
+                ]
+            )
+        )
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 _BODY_SNIPPET_MAX = 500
@@ -157,6 +193,11 @@ class RunnerSessionInitializer:
 
     def is_initialized(self, conversation: Conversation, runner_client: httpx.AsyncClient) -> bool:
         """Whether initialization accepted this session on its current tunnel."""
+        if (
+            conversation.preparation_binding is not None
+            or PREPARATION_LABEL in conversation.labels
+        ):
+            return False  # A previous response cannot prove current on-disk fingerprints.
         runner_id, agent_id = conversation.runner_id, conversation.agent_id
         if runner_id is None or agent_id is None:
             return False
@@ -198,6 +239,15 @@ class RunnerSessionInitializer:
         if generation is None:
             generation = self.generation_for(runner_id, runner_client)
         self.require_generation(runner_id, runner_client, generation)
+        if conversation.preparation_binding is None and PREPARATION_LABEL in conversation.labels:
+            return httpx.Response(
+                409,
+                json={
+                    "error": "legacy_preparation_unsupported",
+                    "next_step": "Rebind the original task with a current SDK and typed metadata.",
+                },
+            )
+        timeout = preparation_timeout(conversation.preparation_binding, timeout)
         connection = self._registry.get(runner_id)
         if conversation.terminal_launch_args or conversation.git_metadata_grant:
             from omnigent.server.native_permissions_compatibility import (
@@ -238,10 +288,27 @@ class RunnerSessionInitializer:
             generation,
             conversation.id,
             agent_id,
-            conversation.sub_agent_name,
+            (
+                preparation_digest([conversation.sub_agent_name, conversation.preparation_binding])
+                if (
+                    conversation.preparation_binding is not None
+                    or PREPARATION_LABEL in conversation.labels
+                )
+                else conversation.sub_agent_name
+            ),
             resume_interrupted_turn,
         )
         task = self._tasks.get(key)
+        if (
+            (
+                conversation.preparation_binding is not None
+                or PREPARATION_LABEL in conversation.labels
+            )
+            and task is not None
+            and task.done()
+        ):
+            self._tasks.pop(key, None)
+            task = None
         if task is None and self._agent_store is not None:
             async with store_slots or nullcontext():
                 agent = await asyncio.to_thread(self._agent_store.get, agent_id)
@@ -285,6 +352,25 @@ class RunnerSessionInitializer:
             )
 
             async def post_session_init() -> httpx.Response:
+                if (
+                    conversation.preparation_binding is not None
+                    or PREPARATION_LABEL in conversation.labels
+                ) and self._conversation_store is not None:
+                    await asyncio.to_thread(
+                        self._conversation_store.set_preparation_result,
+                        conversation.id,
+                        conversation.preparation_binding,
+                        (
+                            {
+                                "schema_version": 1,
+                                "status": "pending",
+                                "session_id": conversation.id,
+                                "binding": PreparationBinding.model_validate(
+                                    conversation.preparation_binding
+                                ).model_dump(exclude={"definition"}),
+                            }
+                        ),
+                    )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
                         _filesystem_attachment_in_history,
@@ -358,7 +444,67 @@ class RunnerSessionInitializer:
                 self._tasks.pop(key, None)
             raise
         self.require_generation(runner_id, runner_client, generation)
-        if not runner_inference_verified(conversation, response):
+        if (
+            conversation.preparation_binding is not None
+            or PREPARATION_LABEL in conversation.labels
+        ) and self._conversation_store is not None:
+            current = await asyncio.to_thread(
+                self._conversation_store.get_conversation, conversation.id
+            )
+            if (
+                current is None
+                or current.runner_id != conversation.runner_id
+                or current.preparation_binding != conversation.preparation_binding
+                or current.workspace != conversation.workspace
+                or current.host_id != conversation.host_id
+                or current.harness_override != conversation.harness_override
+                or current.terminal_launch_args != conversation.terminal_launch_args
+            ):
+                raise ConnectionError("preparation task binding changed while initializing")
+            try:
+                observed_payload = response.json()
+                summary = (
+                    observed_payload.get("preparation")
+                    if isinstance(observed_payload, dict)
+                    else None
+                )
+            except ValueError:
+                summary = None
+            if not isinstance(summary, dict):
+                summary = {
+                    "schema_version": 1,
+                    "status": "unsupported",
+                    "reason": "runner_preparation_protocol_not_acknowledged",
+                    "session_id": conversation.id,
+                    "next_step": (
+                        "Upgrade the original Host/Runner SDK to match Hosted, "
+                        "then retry the original task."
+                    ),
+                }
+            if summary.get("status") == "passed" and not runner_preparation_verified(
+                conversation, response
+            ):
+                summary = {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "session_id": conversation.id,
+                    "validation_status": "unknown",
+                    "reason": "runner_preparation_binding_mismatch",
+                    "next_step": "Rebind the original task and inspect the Runner response.",
+                }
+            await asyncio.to_thread(
+                self._conversation_store.set_preparation_result,
+                conversation.id,
+                conversation.preparation_binding,
+                summary,
+            )
+        if not runner_preparation_verified(conversation, response):
+            response = httpx.Response(
+                409,
+                json={"error": "project_preparation_not_ready_inspect_session_observation"},
+                request=httpx.Request("POST", "/v1/sessions"),
+            )
+        elif not runner_inference_verified(conversation, response):
             response = httpx.Response(
                 409,
                 json={"error": "The runner did not accept this session's inference configuration"},

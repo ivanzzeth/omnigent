@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -565,3 +566,137 @@ async def test_import_with_unowned_or_unknown_project_is_404(
         )
         assert response.status_code == 404, response.text
         assert "Project not found" in response.text
+
+
+@pytest.mark.parametrize("encoding", ["json", "multipart", "multipart_reused"])
+@pytest.mark.parametrize("status", ["failed", "passed", "wrong_generation"])
+async def test_complete_preparation_create_store_init_result_and_api(
+    project_create_client, db_uri, status, encoding
+):
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
+    from tests.server.test_runner_session_init import _Client, _Registry
+
+    declaration = {
+        "org_id": "org",
+        "project_id": "project",
+        "connection_id": "connection",
+        "connection_revision": 1,
+        "run_id": "run",
+        "generation": 1,
+        "agent_id": CUSTOM_AGENT_ID,
+        "host_id": "host",
+        "role": "reviewer",
+        "definition": {
+            "schema_version": 1,
+            "components": [
+                {
+                    "name": "component",
+                    "locks": ["lock"],
+                    "check": {"argv": ["echo", "完整声明" * 150]},
+                }
+            ],
+        },
+    }
+    if encoding == "json":
+        response = await project_create_client.post(
+            "/v1/sessions",
+            headers=_headers(),
+            json={
+                "agent_id": CUSTOM_AGENT_ID,
+                "workspace": "/task/reviewer",
+                "preparation_binding": declaration,
+                "labels": {"ordinary": "x" * 600},
+            },
+        )
+    else:
+        bundle = build_agent_bundle(name="preparation-upload")
+        payload = {
+            "preparation_binding": declaration,
+            "labels": {"ordinary": "x" * 600},
+            "workspace": "/task/reviewer",
+        }
+        if encoding == "multipart_reused":
+            warmup = await project_create_client.post(
+                "/v1/sessions",
+                headers=_headers(),
+                data={"metadata": "{}"},
+                files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+            )
+            assert warmup.status_code == 201, warmup.text
+        response = await project_create_client.post(
+            "/v1/sessions",
+            headers=_headers(),
+            data={"metadata": json.dumps(payload)},
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
+    assert response.status_code == 201, response.text
+    sid = response.json()["id" if encoding == "json" else "session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.get_conversation(sid)
+    assert conversation.labels["ordinary"] == "x" * 256
+    assert (
+        conversation.preparation_binding["definition"]["components"][0]["check"]["argv"][1]
+        == "完整声明" * 150
+    )
+    # Original initializer and transaction write the original Runner response.
+    conversation.runner_id = "b" * 32
+    store.set_runner_id(sid, conversation.runner_id)
+    client = _Client()
+    client.release.set()
+    prepared = {
+        "schema_version": 1,
+        "status": "failed",
+        "session_id": sid,
+        "reason": "不可写缓存" * 150,
+        "validation_status": "unknown",
+    }
+    if status != "failed":
+        from omnigent.runner.preparation_protocol import preparation_digest
+        from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+        bound = conversation.preparation_binding
+        prepared.update(
+            status="passed",
+            validation_status="passed",
+            workspace=conversation.workspace,
+            binding={k: v for k, v in bound.items() if k != "definition"},
+            definition_hash=preparation_digest(bound["definition"]),
+            mode_hash=preparation_digest(
+                [_resolve_harness(conversation), conversation.terminal_launch_args]
+            ),
+        )
+        if status == "wrong_generation":
+            prepared["binding"]["generation"] += 1
+    client.response_json = {"preparation": prepared}
+    initializer = RunnerSessionInitializer(
+        _Registry(), server_version="test", conversation_store=store
+    )
+    result = await initializer.initialize(conversation, client, timeout=10)
+    assert result.status_code == (201 if status == "passed" else 409)
+    assert (
+        client.calls[0]["session_init"]["snapshot"]["preparation"]
+        == conversation.preparation_binding
+    )
+    read = await project_create_client.get(f"/v1/sessions/{sid}", headers=_headers())
+    assert read.status_code == 200, read.text
+    if status == "wrong_generation":
+        assert read.json()["preparation_result"]["status"] == "failed"
+        assert read.json()["preparation_result"]["reason"] == "runner_preparation_binding_mismatch"
+    else:
+        assert read.json()["preparation_result"] == prepared
+    assert read.json()["preparation_binding"] == conversation.preparation_binding
+
+
+async def test_legacy_truncated_preparation_is_explicitly_unsupported():
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
+    from tests.server.test_runner_session_init import _Client, _conversation, _Registry
+
+    conversation = _conversation()
+    conversation.labels["lingxiao_preparation"] = '{"truncated":' + "x" * 243
+    client = _Client()
+    initializer = RunnerSessionInitializer(_Registry(), server_version="test")
+    response = await initializer.initialize(conversation, client, timeout=10)
+    assert response.status_code == 409
+    assert response.json()["error"] == "legacy_preparation_unsupported"
+    assert response.json()["next_step"]
+    assert client.calls == []
