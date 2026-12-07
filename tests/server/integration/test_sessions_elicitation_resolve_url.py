@@ -1506,8 +1506,8 @@ def test_mrtr_response_no_session_id_stays_form(monkeypatch: pytest.MonkeyPatch)
     assert "url" not in params
 
 
-@pytest.mark.parametrize("failed_stop", [True, False], ids=["failed-stop", "other-session"])
-async def test_stop_does_not_revoke_unaffected_hook(client, monkeypatch, failed_stop):
+@pytest.mark.parametrize("case", ["failed-stop", "other-session", "callback-during-stop"])
+async def test_stop_preserves_request_lifecycle(client, monkeypatch, case):
     from unittest.mock import AsyncMock
 
     from omnigent.errors import ErrorCode, OmnigentError
@@ -1516,6 +1516,7 @@ async def test_stop_does_not_revoke_unaffected_hook(client, monkeypatch, failed_
         _drain_until_elicitation,
     )
 
+    failed_stop = case == "failed-stop"
     agent = await create_test_agent(client, "stop-isolation")
     session_id = await _create_session(client, agent["id"])
     other_id = await _create_session(client, agent["id"])
@@ -1545,20 +1546,44 @@ async def test_stop_does_not_revoke_unaffected_hook(client, monkeypatch, failed_
         stop = AsyncMock(return_value=True)
         if failed_stop:
             stop.side_effect = OmnigentError("stop refused", code=ErrorCode.RUNNER_UNAVAILABLE)
+        if case == "callback-during-stop":
+
+            async def resolve_during_stop(*_args):
+                sessions_route._signal_harness_elicitation_resolved_by_id(
+                    session_id, event["elicitation_id"]
+                )
+                session_stream.publish(
+                    session_id,
+                    {
+                        "type": "response.elicitation_resolved",
+                        "elicitation_id": event["elicitation_id"],
+                    },
+                )
+                assert (await asyncio.wait_for(asyncio.shield(hook), 2)).content == b""
+                return True
+
+            stop.side_effect = resolve_during_stop
         monkeypatch.setattr(sessions_route, "_stop_session_via_runner", stop)
-        target = session_id if failed_stop else other_id
+        target = other_id if case == "other-session" else session_id
         response = await client.post(
             f"/v1/sessions/{target}/events", json={"type": "stop_session", "data": {}}
         )
         assert response.status_code == (503 if failed_stop else 202), response.text
         stop.assert_awaited_once()
-        assert not hook.done()
+        if case != "callback-during-stop":
+            assert not hook.done()
         response = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
             json={"action": "accept"},
         )
         assert response.status_code == 202
-        assert (await hook).json()["action"] == "accept"
+        if case == "callback-during-stop":
+            replay = await client.post(
+                f"/v1/sessions/{session_id}/hooks/codex-elicitation-request", json=payload
+            )
+            assert replay.json()["action"] == "cancel"
+        else:
+            assert (await hook).json()["action"] == "accept"
     finally:
         hook.cancel()
         await asyncio.gather(hook, return_exceptions=True)

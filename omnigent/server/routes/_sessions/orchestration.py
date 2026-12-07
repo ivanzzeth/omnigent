@@ -2284,10 +2284,16 @@ def _cancelled_harness_elicitation(session_id: str, elicitation_id: str) -> bool
     return tombstone is not None and tombstone.session_id == session_id and tombstone.cancelled
 
 
-def _cancel_pending_harness_elicitations(session_id: str) -> None:
+def _cancel_pending_harness_elicitations(
+    session_id: str, stopped_requests: list[dict[str, Any]]
+) -> None:
     """Terminate this session's known requests only after its stop has succeeded."""
     _prune_pre_resolved_harness_elicitations()
-    for event in pending_elicitations.snapshot_for(session_id):
+    requests = {
+        event["elicitation_id"]: event
+        for event in [*stopped_requests, *pending_elicitations.snapshot_for(session_id)]
+    }
+    for event in requests.values():
         elicitation_id = event["elicitation_id"]
         if event["params"].get("target_session_id") not in (None, session_id):
             continue

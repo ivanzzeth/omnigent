@@ -1662,6 +1662,7 @@ def register_events_routes(
             return wake_conv, _client
 
         if body.type == _STOP_SESSION_TYPE:
+            stopped_requests = pending_elicitations.snapshot_for(session_id)
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
@@ -1876,7 +1877,7 @@ def register_events_routes(
                         conversation_store,
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
                     )
-            _cancel_pending_harness_elicitations(session_id)
+            _cancel_pending_harness_elicitations(session_id, stopped_requests)
             # Stop is non-sticky: no persistent marker is written. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on
