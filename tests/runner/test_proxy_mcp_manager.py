@@ -542,6 +542,33 @@ async def test_call_tool_reattaches_expired_execution_after_server_disconnect(
 
 
 @pytest.mark.asyncio
+async def test_call_tool_503_fails_original_write_without_replay_then_recovers() -> None:
+    """A 503 has no proof of non-execution, so report it instead of resending."""
+    transport = _StubTransport(
+        [
+            _json_resp({}, status=503),
+            _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "content": [{"type": "text", "text": "healthy"}],
+                    },
+                }
+            ),
+        ]
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://hosted") as client:
+        manager = ProxyMcpManager(session_id="conv_test", ap_client=client)
+        with pytest.raises(RuntimeError, match="503"):
+            await manager.call_tool(None, "write", {"request_id": "original"})
+        assert len(transport.calls) == 1
+        assert transport.calls[0].body["params"]["arguments"] == {"request_id": "original"}
+        assert await manager.call_tool(None, "read", {}) == "healthy"
+    assert [call.body["params"]["name"] for call in transport.calls] == ["write", "read"]
+
+
+@pytest.mark.asyncio
 async def test_call_tool_is_error_returns_json_error_string() -> None:
     """``isError=True`` in result must be returned as a JSON error string, not raised.
 

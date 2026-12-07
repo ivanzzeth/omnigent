@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -1365,6 +1366,7 @@ class ClaudeNativeToolRelay:
         advertised_url: str,
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
+        cancelled: threading.Event,
     ) -> None:
         """
         Initialize the relay handle.
@@ -1375,6 +1377,7 @@ class ClaudeNativeToolRelay:
         :param advertised_url: Base URL advertised in ``tool_relay.json``.
         :param relay_info: Current relay advertisement, including its stable token.
         :param tool_executor: Callback for the current tool surface.
+        :param cancelled: Relay lifetime cancellation signal.
         :returns: None.
         """
         self._bridge_dir = bridge_dir
@@ -1382,6 +1385,7 @@ class ClaudeNativeToolRelay:
         self._advertised_url = advertised_url
         self._relay_info = relay_info
         self._tool_executor = tool_executor
+        self._cancelled = cancelled
 
     def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
@@ -1413,6 +1417,7 @@ class ClaudeNativeToolRelay:
 
         :returns: None.
         """
+        self._cancelled.set()
         relay_file = self._bridge_dir / _TOOL_RELAY_FILE
         # A newer relay that overwrote the file advertises a different url
         # (this relay's socket is still bound, so its port is unique), so the
@@ -7126,14 +7131,18 @@ def start_tool_relay(
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
+    cancelled = threading.Event()
 
     async def _execute_current_tool(name: str, arguments: _JsonObject) -> object:
+        if cancelled.is_set():
+            raise RuntimeError("tool relay closed before dispatch")
         return await relay._tool_executor(name, arguments)
 
     handler_cls = _tool_relay_handler_factory(
         token,
         _execute_current_tool,
         loop,
+        cancelled=cancelled,
         policy_client=policy_client,
         session_id=session_id,
         bridge_dir=bridge_dir,
@@ -7163,6 +7172,7 @@ def start_tool_relay(
         advertised_url=advertised_url,
         relay_info=relay_info,
         tool_executor=tool_executor,
+        cancelled=cancelled,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -7434,6 +7444,7 @@ def _tool_relay_handler_factory(
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     *,
+    cancelled: threading.Event | None = None,
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     bridge_dir: Path | None = None,
@@ -7446,6 +7457,7 @@ def _tool_relay_handler_factory(
     :param tool_executor: Existing harness callback used to
         dispatch one tool call.
     :param loop: Event loop that owns ``tool_executor``.
+    :param cancelled: Relay lifetime cancellation signal.
     :param policy_client: Optional async httpx client for proxying
         ``/policies/evaluate`` to the Omnigent server.
     :param session_id: Session id for the ``/policies/evaluate`` path.
@@ -7525,7 +7537,9 @@ def _tool_relay_handler_factory(
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
-            self._send_json(_run_relay_tool(tool_executor, loop, name, arguments))
+            self._send_json(
+                _run_relay_tool(tool_executor, loop, name, arguments, cancelled=cancelled)
+            )
 
         def _respond_hook_output(self, output: dict[str, object] | None) -> None:
             """Answer a hook-evaluate request with final hook output JSON.
@@ -7777,6 +7791,8 @@ def _run_relay_tool(
     loop: asyncio.AbstractEventLoop,
     name: str,
     arguments: _JsonObject,
+    *,
+    cancelled: threading.Event | None = None,
 ) -> _JsonObject:
     """
     Execute one relay tool call on the harness event loop.
@@ -7786,15 +7802,31 @@ def _run_relay_tool(
     :param loop: Event loop that owns ``tool_executor``.
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
+    :param cancelled: Relay lifetime cancellation signal.
     :returns: MCP tool-call response.
     """
+    if cancelled is not None and cancelled.is_set():
+        return _mcp_error("tool relay closed before dispatch; call was not retried")
     future = asyncio.run_coroutine_threadsafe(
         _await_tool_result(tool_executor(name, arguments)), loop
     )
     try:
-        result = future.result(timeout=_TOOL_CALL_TIMEOUT_S)
+        deadline = time.monotonic() + _TOOL_CALL_TIMEOUT_S
+        while not future.done():
+            if cancelled is not None and cancelled.is_set():
+                raise RuntimeError("tool relay closed; completion unknown; call was not retried")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    "tool relay budget expired; completion unknown; call was not retried"
+                )
+            concurrent.futures.wait((future,), timeout=min(remaining, 0.1))
+        result = future.result()
     except Exception as exc:  # noqa: BLE001 - relay converts callback failures to MCP errors.
-        return _mcp_error(f"Omnigent tool dispatch failed: {exc}")
+        reason = str(exc) or type(exc).__name__
+        return _mcp_error(f"Omnigent tool dispatch failed: {reason}")
+    finally:
+        future.cancel()
     return _mcp_response_from_tool_result(result)
 
 
@@ -7997,7 +8029,9 @@ class _McpProgressHeartbeat:
         # ``progress`` to increase on every notification; a constant value may
         # be ignored (or rejected) by conforming clients.
         tick = 0
-        while not self._stop_event.is_set():
+        # A lost callback must not renew the client deadline beyond this transport budget.
+        deadline = time.monotonic() + _TOOL_RELAY_POST_TIMEOUT_S
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
             tick += 1
             notification: _JsonObject = {
                 "jsonrpc": "2.0",
@@ -8011,7 +8045,7 @@ class _McpProgressHeartbeat:
                 _write_jsonrpc(notification, self._stdout_lock, framed=self._framed)
             except Exception:  # noqa: BLE001 - progress failure must not interrupt execution
                 break
-            if self._stop_event.wait(self._interval_s):
+            if self._stop_event.wait(min(self._interval_s, max(0, deadline - time.monotonic()))):
                 break
 
     def __enter__(self) -> _McpProgressHeartbeat:

@@ -6802,6 +6802,117 @@ async def test_channel_server_relays_active_omnigent_tools(
             proc.wait(timeout=5.0)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "close", "cancel", "503"])
+async def test_relay_timeout_cancels_original_callback_and_keeps_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A lost callback ends within budget without replaying a write."""
+    monkeypatch.setattr(
+        claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.05 if failure == "timeout" else 10
+    )
+    bridge_dir = tmp_path / "relay"
+    bridge_dir.mkdir()
+    cancelled = asyncio.Event()
+    started = asyncio.Event()
+    invocations = []
+    packets = []
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_write_jsonrpc",
+        lambda value, *args, **kwargs: packets.append(value),
+    )
+
+    async def execute(name, arguments):
+        invocations.append((name, arguments))
+        if name == "write":
+            try:
+                started.set()
+                if failure == "503":
+                    httpx.Response(
+                        503, request=httpx.Request("POST", "http://hosted/mcp")
+                    ).raise_for_status()
+                if failure == "cancel":
+                    raise asyncio.CancelledError
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        return "healthy"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "write", "description": "", "parameters": {"type": "object"}}],
+        tool_executor=execute,
+        loop=asyncio.get_running_loop(),
+    )
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    try:
+        call = asyncio.create_task(
+            asyncio.to_thread(
+                claude_native_bridge._handle_and_write_mcp_request,
+                "original-rpc-id",
+                "tools/call",
+                {
+                    "name": "write",
+                    "arguments": {"request_id": "original"},
+                    "_meta": {"progressToken": "original-progress"},
+                },
+                {},
+                bridge_dir,
+                threading.Lock(),
+                False,
+                slots,
+            )
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        if failure == "close":
+            await asyncio.to_thread(relay.close)
+        await asyncio.wait_for(call, 2)
+        responses = [packet for packet in packets if "id" in packet]
+        assert len(responses) == 1
+        assert responses[0]["id"] == "original-rpc-id"
+        assert responses[0]["result"]["isError"] is True
+        assert slots.acquire(blocking=False)
+        assert any(packet.get("method") == "notifications/progress" for packet in packets)
+        await asyncio.wait_for(cancelled.wait(), 0.5)
+        if failure == "close":
+            assert invocations == [("write", {"request_id": "original"})]
+            assert not (bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).exists()
+        else:
+            healthy = await asyncio.to_thread(
+                claude_native_bridge._call_relay_tool, bridge_dir, "read", {}
+            )
+            assert not healthy.get("isError")
+            assert json.loads(healthy["content"][0]["text"]) == {"result": "healthy"}
+            assert invocations == [("write", {"request_id": "original"}), ("read", {})]
+    finally:
+        await asyncio.to_thread(relay.close)
+
+
+def test_relay_heartbeat_stops_when_transport_budget_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A vanished HTTP callback cannot renew the native client's wait forever."""
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.03)
+    notifications = []
+    monkeypatch.setattr(
+        claude_native_bridge, "_write_jsonrpc", lambda value, *a, **k: notifications.append(value)
+    )
+    heartbeat = claude_native_bridge._McpProgressHeartbeat(
+        "original", threading.Lock(), interval_s=0.005
+    )
+    try:
+        heartbeat.start()
+        assert heartbeat._thread is not None
+        heartbeat._thread.join(timeout=0.5)
+        assert not heartbeat._thread.is_alive()
+        assert notifications
+        assert all(item["params"]["progressToken"] == "original" for item in notifications)
+    finally:
+        heartbeat.stop()
+
+
 def test_call_relay_tool_returns_mcp_error_on_read_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
