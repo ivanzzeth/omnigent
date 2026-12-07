@@ -949,17 +949,33 @@ def inject_user_message(
     # error lets run_turn surface ExecutorError so the UI can say "restart".
     if not _session_alive(socket_path, tmux_target):
         raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
-    # Cold ``--resume`` of an unfinished native turn restores the old prompt /
-    # draft; Escape+clear once before the required idle settle so this new
-    # message is the only submission. Hot steering never stamps the flag.
+    # Cold ``--resume`` restores an unfinished turn/draft; Escape+clear once
+    # before paste. Hot steering never stamps the flag. Pin Escape to this
+    # launch and only consume the marker while we still own tmux.json — a newer
+    # cold resume may rewrite the shared bridge_dir mid-flight.
     pending_interrupt = bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE
     if pending_interrupt.exists():
+        owned_socket, owned_target = socket_path, tmux_target
         _settle_pane(
-            socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event
+            owned_socket, owned_target, timeout_s=timeout_s, cancel_event=cancel_event
         )
-        inject_interrupt(bridge_dir, timeout_s=timeout_s)
+        inject_interrupt(
+            bridge_dir,
+            timeout_s=timeout_s,
+            socket_path=owned_socket,
+            tmux_target=owned_target,
+        )
+        current = read_tmux_info(bridge_dir)
+        if (
+            current is None
+            or current["socket_path"] != owned_socket
+            or current["tmux_target"] != owned_target
+        ):
+            raise RuntimeError(
+                "cursor_terminal_exited: the TUI exited; restart the session"
+            )
         pending_interrupt.unlink(missing_ok=True)
-        if not _session_alive(socket_path, tmux_target):
+        if not _session_alive(owned_socket, owned_target):
             raise RuntimeError(
                 "cursor_terminal_exited: the TUI exited; restart the session"
             )
@@ -1210,27 +1226,27 @@ def _wait_for_pane_settle(socket_path: str, tmux_target: str, *, timeout_s: floa
         previous = current
 
 
-def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:
+def inject_interrupt(
+    bridge_dir: Path,
+    *,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    socket_path: str | None = None,
+    tmux_target: str | None = None,
+) -> None:
     """Cancel the in-flight Cursor turn and clear the composer.
 
-    Sends ``Escape`` to stop the running turn, then clears the input box:
-    cursor-agent restores the interrupted prompt into the composer on cancel, so
-    without this the leftover prompt sits in the box and prepends the next
-    message (the web UI's Stop button would otherwise leave a half-sent draft).
-    The harness ``run_turn`` returns right after the paste, so the runner's
-    in-process cancel floor can't reach the turn — this is the analog of
-    :func:`inject_user_message` for the web UI's Stop button.
+    Sends ``Escape`` then clears the restored draft. Optional *socket_path* /
+    *tmux_target* pin Escape to one launch (cold-resume must not re-read a
+    rewritten ``tmux.json``). Analog of :func:`inject_user_message` for Stop.
 
     :raises RuntimeError: If the tmux target is not advertised or send-keys fails.
     """
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
-    socket_path = info["socket_path"]
-    tmux_target = info["tmux_target"]
+    if socket_path is None or tmux_target is None:
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+        socket_path = info["socket_path"]
+        tmux_target = info["tmux_target"]
     # No ``-l``: tmux must interpret ``Escape`` as a key name.
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Escape")
-    # Let the cancel land and the restored draft settle, then clear it. The
-    # next injection also clears (defense in depth), but clearing here means the
-    # composer is empty the moment the user looks at the TUI after pressing Stop.
     _wait_for_pane_settle(socket_path, tmux_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S)
     _clear_composer(socket_path, tmux_target)
 

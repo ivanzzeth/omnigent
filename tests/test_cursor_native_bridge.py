@@ -370,6 +370,77 @@ def test_clear_bridge_state_drops_cold_resume_interrupt_flag(tmp_path: Path) -> 
 _IDLE = "Add a follow-up"
 
 
+def test_old_interrupt_cannot_consume_new_launch_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Superseded Escape must leave the newer cold-resume marker for next inject."""
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    bridge_dir = tmp_path / "bridge"
+    old_target, new_target = "cursor-epoch-100:0.0", "cursor-epoch-200:0.0"
+    write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=old_target)
+    cursor_native_bridge.mark_pending_cold_resume_interrupt(bridge_dir)
+    marker = bridge_dir / cursor_native_bridge._PENDING_COLD_RESUME_INTERRUPT_FILE
+    store = tmp_path / "store.db"
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
+    alive_targets = {old_target}
+
+    class _HasSessionResult(_FakeCompleted):
+        def __init__(self, alive: bool) -> None:
+            super().__init__()
+            self.returncode = 0 if alive else 1
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> _FakeCompleted:
+        del kwargs
+        if "has-session" in cmd:
+            target = cmd[cmd.index("-t") + 1] if "-t" in cmd else ""
+            return _HasSessionResult(target in alive_targets)
+        if "send-keys" in cmd and "Escape" in cmd:
+            alive_targets.discard(old_target)
+            alive_targets.add(new_target)
+            write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=new_target)
+            cursor_native_bridge.mark_pending_cold_resume_interrupt(bridge_dir)
+            return _FakeCompleted()
+        if "capture-pane" in cmd:
+            return _FakeCompleted(stdout=_IDLE)
+        if "paste-buffer" in cmd or ("send-keys" in cmd and "Enter" in cmd):
+            raise AssertionError("superseded launch must not paste/Enter")
+        return _FakeCompleted()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with pytest.raises(RuntimeError, match="cursor_terminal_exited"):
+        cursor_native_bridge.inject_user_message(bridge_dir, content="stale epoch input")
+    assert marker.exists(), "old epoch deleted new epoch cleanup"
+
+    with _make_store(store, []) as writer:
+        fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
+
+        def accept():
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("new", json.dumps(_user(_submitted_query("fresh after replace")))),
+            )
+            writer.commit()
+
+        captured = _install_fake_tmux(
+            monkeypatch,
+            pane_captures=["Add a follow-up fresh after replace"],
+            on_enter=accept,
+        )
+        cursor_native_bridge.inject_user_message(
+            bridge_dir, content="fresh after replace"
+        )
+
+    escapes = [i for i, c in enumerate(captured) if "send-keys" in c and "Escape" in c]
+    pastes = [i for i, c in enumerate(captured) if "paste-buffer" in c]
+    enters = [i for i, c in enumerate(captured) if "send-keys" in c and "Enter" in c]
+    assert len(escapes) == len(pastes) == len(enters) == 1
+    assert escapes[0] < pastes[0] < enters[0]
+    assert not marker.exists()
+
+
 def _prepare_bridge(tmp_path: Path) -> Path:
     """Write a tmux target so ``_wait_for_tmux_info`` resolves in-process."""
     bridge_dir = tmp_path / "bridge"
