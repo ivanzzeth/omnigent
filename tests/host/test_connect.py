@@ -760,13 +760,13 @@ async def test_handle_model_options_rejects_unsupported_harness() -> None:
     host = _make_host_process()
 
     result = await host._handle_model_options(
-        HostModelOptionsFrame(request_id="req_models", harness="cursor-native"),
+        HostModelOptionsFrame(request_id="req_models", harness="unsupported-test"),
     )
 
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="model options are unsupported for harness 'cursor-native'",
+        error="model options are unsupported for harness 'unsupported-test'",
     )
 
 
@@ -10042,3 +10042,51 @@ async def test_host_publishes_stored_workspace_at_startup(
 
     assert host._origin_workspace_id == "1965859176160743"
     assert os.environ[debug_logging.ORIGIN_WORKSPACE_ID_ENV_VAR] == "1965859176160743"
+
+
+async def test_handle_model_options_cursor_auto_and_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    probe = Mock(
+        return_value=cursor_native.parse_cursor_cli_model_options(
+            "auto - Auto (current, default)\ngpt-5 - GPT 5"
+        )
+    )
+    monkeypatch.setattr(cursor_native, "list_cursor_cli_model_options", probe)
+    host = _make_host_process()
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="cursor-auto", harness="cursor-native")
+    )
+    assert result.status == "ok"
+    assert result.models[0]["id"] == "auto"
+    assert result.models[0]["isDefault"] is True
+    assert result.models[0]["isCurrent"] is True
+    assert result.models[0]["source"]["name"] == "cursor-agent"
+    assert result.routable_models == []
+    sdk = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="cursor-sdk", harness="cursor")
+    )
+    assert sdk.status == "failed" and sdk.error == "cursor_sdk_catalog_unsupported"
+    assert probe.call_count == 1
+
+    for failure, code in [
+        (click.ClickException("missing"), "cursor_cli_missing"),
+        (subprocess.TimeoutExpired("cursor-agent", 10), "cursor_cli_timeout"),
+        (ValueError("invalid output"), "cursor_catalog_invalid"),
+        (
+            subprocess.CalledProcessError(1, "cursor-agent", stderr="token=secret"),
+            "cursor_cli_failed",
+        ),
+    ]:
+        probe.side_effect = failure
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="failed", harness="cursor-native")
+        )
+        assert result.status == "failed" and result.models == [] and result.error == code
+    probe.side_effect = None
+    recovered = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="retry", harness="cursor-native")
+    )
+    assert recovered.status == "ok" and recovered.models[0]["id"] == "auto"
