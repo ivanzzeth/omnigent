@@ -593,6 +593,7 @@ async def test_post_conversation_item_shape() -> None:
         item_type="message",
         item_data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         response_id="cursor:bid",
+        source_id="cursor:bid:message",
     )
     await fwd._post_conversation_item(client, session_id="conv_1", item=item)  # type: ignore[arg-type]
     url, body = client.posts[0]
@@ -602,6 +603,7 @@ async def test_post_conversation_item_shape() -> None:
         "item_type": "message",
         "item_data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         "response_id": "cursor:bid",
+        "source_id": "cursor:bid:message",
     }
 
 
@@ -765,19 +767,20 @@ class TestForwardLoopPostFailures:
         assert fwd._read_state(bridge).last_rowid == 3
 
     @pytest.mark.asyncio
-    async def test_ambiguous_failure_is_skipped_without_retry(
+    async def test_ambiguous_failure_retries_with_stable_identity(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # A ReadTimeout means the request was sent but the response was lost:
-        # the server may have committed the item, and external items aren't
-        # deduped, so a retry could duplicate the bubble. The loop must skip the
-        # item after a SINGLE attempt — not the bounded-retry burst.
+        # Stable source IDs allow replay after a lost response.
         store = tmp_path / "store.db"
         self._seed(store, [("b1", "one"), ("b2", "two")])
         req = httpx.Request("POST", "http://test")
 
         def fail(item: fwd._MirrorItem):
-            return httpx.ReadTimeout("response lost", request=req) if item.rowid == 1 else None
+            return (
+                httpx.ReadTimeout("response lost", request=req)
+                if item.rowid == 1 and len(poster.calls) == 1
+                else None
+            )
 
         poster = _FakePoster(fail)
         bridge = await _drive_forwarder(
@@ -787,8 +790,9 @@ class TestForwardLoopPostFailures:
             poster,
             until=lambda b: fwd._read_state(b).last_rowid >= 2,
         )
-        assert sum(it.rowid == 1 for it in poster.calls) == 1
-        assert [it.rowid for it in poster.delivered] == [2]
+        assert sum(it.rowid == 1 for it in poster.calls) == 2
+        assert poster.calls[0].source_id == poster.calls[1].source_id
+        assert [it.rowid for it in poster.delivered] == [1, 2]
         assert fwd._read_state(bridge).last_rowid == 2
 
     @pytest.mark.asyncio
@@ -1409,3 +1413,103 @@ async def test_persist_native_compaction_item_no_store_skips_messages() -> None:
     assert body["type"] == "compaction"
     assert body["data"]["last_item_id"] == "item_abc"
     assert "compacted_messages" not in body["data"]
+
+
+class TestNativeTools:
+    @pytest.mark.parametrize("reject", [False, True])
+    async def test_wal_tools_replay_whole_blob_after_partial_delivery(
+        self, tmp_path, monkeypatch, reject
+    ):
+        store = tmp_path / "store.db"
+        call = {
+            "type": "tool-call",
+            "toolCallId": "call-fixture-001",
+            "toolName": "safe_fixture_tool",
+            "args": {"arguments": {"issue_id": "[REDACTED]"}},
+        }
+        result = {
+            "type": "tool-result",
+            "toolCallId": "call-fixture-001",
+            "toolName": "safe_fixture_tool",
+            "result": "[REDACTED]",
+            "experimental_content": [{"type": "text", "text": "[REDACTED]"}],
+        }
+        writer = _make_store(
+            store,
+            [
+                (
+                    "call-blob",
+                    {"role": "assistant", "content": [{"type": "text", "text": "working"}, call]},
+                ),
+                ("result-blob", {"role": "tool", "content": [result]}),
+            ],
+            wal=True,
+        )
+        try:
+            failed = False
+
+            def fail(item):
+                nonlocal failed
+                if item.item_type == "function_call":
+                    if reject:
+                        return _http_status_error(400)
+                    if not failed:
+                        failed = True
+                        return httpx.ReadTimeout("response lost")
+                return None
+
+            poster = _FakePoster(fail)
+            bridge = await _drive_forwarder(
+                monkeypatch,
+                tmp_path,
+                store,
+                poster,
+                until=lambda b: fwd._read_state(b).last_rowid == 2,
+            )
+            attempts = fwd._MAX_ITEM_POST_ATTEMPTS if reject else 2
+            assert [i.item_type for i in poster.calls] == [
+                "message",
+                "function_call",
+            ] * attempts + ["function_call_output"]
+            assert poster.calls[0].source_id == poster.calls[2].source_id
+            assert poster.calls[1].source_id == poster.calls[3].source_id
+            assert poster.calls[1].item_data["call_id"] == poster.calls[-1].item_data["call_id"]
+            assert fwd._read_new_items(store, fwd._read_state(bridge).last_rowid, "a") == []
+        finally:
+            writer.close()
+
+
+async def test_production_tool_shapes_reach_original_server_publisher(monkeypatch):
+    from omnigent.entities.conversation import ConversationItem
+    from omnigent.server.routes._sessions import helpers, orchestration
+    from omnigent.server.routes.sessions import SessionEventInput
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/cursor_native_tools.json").read_text())
+    published = []
+    monkeypatch.setattr(
+        helpers.session_stream, "publish", lambda session, event: published.append(event)
+    )
+    for index, blob in enumerate(fixture["blobs"]):
+        items = fwd._blob_to_items(
+            index + 1, f"blob-{index}", json.dumps(blob), "cursor-native-ui"
+        )
+        assert len(items) == 1
+        client = _RecordingClient()
+        await fwd._post_conversation_item(client, session_id="conv_1", item=items[0])
+        body = SessionEventInput.model_validate(client.posts[0][1])
+        parsed = orchestration._new_external_conversation_item("conv_1", body)
+        replay = orchestration._new_external_conversation_item("conv_1", body)
+        assert parsed.stable_id == replay.stable_id
+        assert parsed.stable_id
+        persisted = ConversationItem(
+            id=parsed.stable_id,
+            type=parsed.type,
+            data=parsed.data,
+            status="completed",
+            created_at=0,
+            response_id=parsed.response_id,
+        )
+        helpers._publish_external_conversation_item("conv_1", persisted)
+        expected = fixture["items"][index]
+        assert published[-1]["type"] == "response.output_item.done"
+        assert {key: published[-1]["item"][key] for key in expected} == expected
