@@ -16,12 +16,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -85,6 +87,11 @@ _PASTE_BUFFER = "omnigent-cursor-paste"
 # sending Enter — submitting before the TUI commits the paste folds the Enter
 # into the paste as a newline and the message sits unsent.
 _PASTE_COMMIT_TIMEOUT_S = 5.0
+# cursor-agent collapses multi-line / long pastes into a composer placeholder
+# (pinned CLI 2026.12.04): ``[Pasted: N lines]`` with a truncated preview and
+# ``paste again or double-click to expand``. Matching the raw needle against the
+# pane then false-rejects real drafts (SDK40 / #387,#377).
+_PASTED_PLACEHOLDER_RE = re.compile(r"\[Pasted:\s*\d+\s+lines?\]", re.IGNORECASE)
 # Pause between the ``/model`` filter landing and Enter. cursor-agent's
 # composer debounces input (~1.5s); an Enter fired too soon selects a stale
 # picker highlight. See the cursor-native e2e_ui TUI-driving notes.
@@ -708,12 +715,55 @@ def send_cursor_pane_keys(bridge_dir: Path, *keys: str) -> None:
 
 def _submit_needle(content: str) -> str:
     """A stable single-line substring used to confirm the paste rendered in the pane."""
+    needles = _draft_needles(content)
+    return needles[0] if needles else ""
+
+
+def _draft_needles(content: str) -> list[str]:
+    """Candidate pane markers: each substantial line, truncated for capture match.
+
+    Prefer lines of length ≥4 (stable against tiny UI noise). If the whole
+    paste is shorter — e.g. a single CJK character — keep the stripped text so
+    short prompts still confirm.
+    """
+    needles: list[str] = []
     for line in content.splitlines():
         stripped = line.strip()
         if len(stripped) >= 4:
-            return stripped[:24]
+            needles.append(stripped[:24])
+    if needles:
+        return needles
     stripped = content.strip()
-    return stripped[:24] if len(stripped) >= 4 else ""
+    return [stripped[:24]] if stripped else []
+
+
+def _comparable_draft_text(text: str) -> str:
+    """Reduce draft text to characters a pane capture can match after hard wraps."""
+    return "".join(
+        ch for ch in text if not ch.isspace() and unicodedata.category(ch) not in {"Cc", "Cf"}
+    )
+
+
+def _draft_confirmed(pane: str, content: str) -> bool:
+    """Return whether the composer shows this paste as a draft.
+
+    Small pastes render a line verbatim (or wrapped across rows). Multi-line /
+    long pastes may (a) collapse to ``[Pasted: N lines]`` or (b) keep a scrolled
+    preview where the *first* line is off-screen but a later line remains —
+    pinned CLI 2026.12.04 showed both. Any substantial line needle, or the fold
+    placeholder, is enough to prove the TUI accepted the paste before Enter.
+    Attribution of *which* input still comes from the native store receipt.
+    """
+    if _PASTED_PLACEHOLDER_RE.search(pane):
+        return True
+    comparable_pane = _comparable_draft_text(pane)
+    for needle in _draft_needles(content):
+        if needle in pane:
+            return True
+        target = _comparable_draft_text(needle)
+        if target and target in comparable_pane:
+            return True
+    return False
 
 
 def _settle_pane(
@@ -857,11 +907,10 @@ def inject_user_message(
     finally:
         with contextlib.suppress(OSError):
             os.unlink(paste_path)
-    needle = _submit_needle(content) or content.strip()
     deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
-        if needle and needle in _capture_pane(socket_path, tmux_target):
+        if _draft_confirmed(_capture_pane(socket_path, tmux_target), content):
             break
         time.sleep(_POLL_INTERVAL_S)
     else:
