@@ -24,13 +24,14 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import click
 
 from omnigent._platform import stable_user_id
-from omnigent.native.input_diagnostics import log_input_event
+from omnigent.native.input_diagnostics import current_input_attributes, log_input_event
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -937,6 +938,10 @@ def inject_user_message(
     from omnigent.harnesses.cursor_native import forwarder
 
     started_ms = int(time.time() * 1000)
+    # Bind the native bytes to one submission, including direct calls and retries.
+    attempt = current_input_attributes().get("delivery_attempt_id", "")
+    envelope = f"<omnigent_input_receipt>{attempt}{uuid.uuid4().hex}</omnigent_input_receipt>"
+    payload = f"{envelope}\n{content}"
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
     _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
@@ -944,7 +949,7 @@ def inject_user_message(
         dir=bridge_dir, prefix="paste_", suffix=".bin", delete=False
     ) as paste_file:
         # Trailing newline absorbs any trailing backslash so it can't escape Enter.
-        paste_file.write(_paste_payload_bytes(content + "\n"))
+        paste_file.write(_paste_payload_bytes(payload + "\n"))
         paste_path = paste_file.name
     try:
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
@@ -965,7 +970,8 @@ def inject_user_message(
     deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
-        if _draft_confirmed(_capture_pane(socket_path, tmux_target), content):
+        pane = _capture_pane(socket_path, tmux_target)
+        if _draft_confirmed(pane, content) or _folded_paste_confirmed(pane, payload):
             break
         time.sleep(_POLL_INTERVAL_S)
     else:
@@ -996,8 +1002,7 @@ def inject_user_message(
     except RuntimeError as exc:
         raise RuntimeError("cursor_delivery_unknown: submit failed; do not replay") from exc
     log_input_event(_logger, "cursor_input_submitted", stage="awaiting_native_receipt")
-    normalized = _paste_payload_bytes(content).decode("utf-8").replace("\r", "\n")
-    expected = forwarder._unwrap_user_query(f"<user_query>{normalized}</user_query>")
+    expected = _paste_payload_bytes(payload).decode("utf-8").replace("\r", "\n").strip()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         _check_cancelled(cancel_event)
@@ -1018,13 +1023,10 @@ def inject_user_message(
                 and (store or forwarder._chat_created_ms(path.parent) >= launch_floor_ms)
             ):
                 for rowid, blob_id, data in forwarder._read_blob_rows(path, receipt_after):
-                    item = forwarder._blob_to_item(rowid, blob_id, data, "cursor")
-                    if (
-                        item
-                        and item.item_data
-                        == {"role": "user", "content": [{"type": "input_text", "text": expected}]}
-                        and expected
-                    ):
+                    item = forwarder._blob_to_item(
+                        rowid, blob_id, data, "cursor", receipt_text=expected
+                    )
+                    if item:
                         log_input_event(
                             _logger,
                             "cursor_input_accepted",

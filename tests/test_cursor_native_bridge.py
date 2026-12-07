@@ -15,6 +15,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+from uuid import UUID
 
 import click
 import pytest
@@ -24,6 +25,18 @@ from omnigent.harnesses.cursor_native.bridge import write_tmux_target
 
 _SOCK = "/tmp/example/cursor.sock"
 _TARGET = "cursor:0.0"
+
+
+@pytest.fixture(autouse=True)
+def _fixed_receipt_nonce(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(cursor_native_bridge, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=1)))
+
+
+def _submitted_query(text):
+    receipt = f"<omnigent_input_receipt>{1:032x}</omnigent_input_receipt>"
+    return f"<user_query>{receipt}\n{text}</user_query>"
 
 
 class _FakeCompleted:
@@ -172,7 +185,7 @@ def test_inject_user_message_clears_before_pasting(
                 "INSERT INTO blobs VALUES (?, ?)",
                 (
                     "new",
-                    json.dumps(_user("<user_query>hello marker</user_query>")),
+                    json.dumps(_user(_submitted_query("hello marker"))),
                 ),
             )
             writer.commit()
@@ -720,8 +733,8 @@ def test_resume_receipt_is_fresh_and_attributable(tmp_path, monkeypatch, receipt
             if receipt == "submit_failed":
                 raise RuntimeError("tmux command failed")
             if receipt != "old_only":
-                data = (
-                    payload if receipt == "matching" else _user("<user_query>other</user_query>")
+                data = _user(
+                    _submitted_query("hello marker" if receipt == "matching" else "other")
                 )
                 writer.execute("INSERT INTO blobs VALUES (?, ?)", ("new", json.dumps(data)))
                 writer.commit()
@@ -761,7 +774,7 @@ def test_new_chat_receipt_uses_original_forwarder_binding(tmp_path, monkeypatch)
         (tmp_path / "meta.json").write_text(
             json.dumps({"createdAtMs": int(cursor_native_bridge.time.time() * 1000)})
         )
-        writer = _make_store(store, [("new", _user("<user_query>好</user_query>"))], wal=True)
+        writer = _make_store(store, [("new", _user(_submitted_query("好")))], wal=True)
         writer.close()
         fwd._write_state(bridge_dir, fwd._ForwardState(store_path=str(store)))
 
@@ -797,7 +810,7 @@ def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch)
         writer = sqlite3.connect(store)
         writer.execute(
             "INSERT INTO blobs VALUES (?, ?)",
-            ("new", json.dumps(_user("<user_query>hello marker</user_query>"))),
+            ("new", json.dumps(_user(_submitted_query("hello marker")))),
         )
         writer.commit()
         writer.close()
@@ -810,7 +823,9 @@ def test_late_store_accepts_chat_meta_before_inject_start(tmp_path, monkeypatch)
     cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker", timeout_s=0.05)
 
 
-@pytest.mark.parametrize("arrival", ["prelaunch", "before_inject", "during_draft"])
+@pytest.mark.parametrize(
+    "arrival", ["prelaunch", "before_inject", "during_draft", "inside_submit"]
+)
 def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, arrival):
     """Even within the launch window, an existing row cannot acknowledge this Enter."""
     from omnigent.harnesses.cursor_native import forwarder as fwd
@@ -847,11 +862,13 @@ def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, arrival):
             return draft_confirmed(pane, content)
 
         monkeypatch.setattr(cursor_native_bridge, "_draft_confirmed", confirm)
-    else:
+    elif arrival != "inside_submit":
         create_old_store()
     fwd._write_state(bridge_dir, fwd._ForwardState(launch_epoch_ms=launch_ms))
 
     def accept():
+        if arrival == "inside_submit":
+            create_old_store()
         fwd._write_state(
             bridge_dir,
             fwd._ForwardState(store_path=str(store), launch_epoch_ms=launch_ms),
@@ -908,7 +925,7 @@ async def test_executor_completes_only_after_store_acceptance(tmp_path, monkeypa
                     "INSERT INTO blobs VALUES (?, ?)",
                     (
                         "accepted",
-                        json.dumps(_user("<user_query>hello marker</user_query>")),
+                        json.dumps(_user(_submitted_query("hello marker"))),
                     ),
                 )
 
