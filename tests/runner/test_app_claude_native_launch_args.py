@@ -13,6 +13,7 @@ passed. See designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -1244,6 +1245,8 @@ async def _auto_create_claude_terminal_for_test(
     session_id: str,
     workspace: Path,
     registry: object,
+    skills_filter: str | list[str] = "all",
+    claude_config: ClaudeNativeUcodeConfig | None = None,
 ) -> None:
     """
     Run ``_auto_create_claude_terminal`` with host config and diagnostics stubbed.
@@ -1251,6 +1254,8 @@ async def _auto_create_claude_terminal_for_test(
     :param monkeypatch: Pytest monkeypatch fixture.
     :param session_id: Session id, e.g. ``"conv_seed_launch_env"``.
     :param workspace: Session workspace, e.g. the ``bridge_dir`` fixture.
+    :param skills_filter: Ambient skill selection for the launch.
+    :param claude_config: Explicit provider override, if present.
     :param registry: Session resource registry double.
     :returns: None. Raises whatever the auto-create path raises.
     """
@@ -1272,7 +1277,8 @@ async def _auto_create_claude_terminal_for_test(
         server_client=AsyncMock(spec=httpx.AsyncClient),
         session_init=_claude_auto_create_session_init(session_id, workspace),
         auth_token_factory=lambda: None,
-        resolve_launch_config=AsyncMock(return_value=None),
+        resolve_launch_config=AsyncMock(return_value=claude_config),
+        skills_filter=skills_filter,
     )
 
 
@@ -1579,3 +1585,116 @@ async def test_auto_create_claude_terminal_rejects_missing_env_chdir_target(
     assert sorted(path.name for path in workspace.iterdir()) == []
     assert not (Path.cwd() / config_dir).exists()
     registry.launch_required_terminal.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["computer", "explicit", "missing", "all", "selected"])
+async def test_auto_create_claude_isolated_computer_provider(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    """Only isolated native login launches recover user provider env locally."""
+    from unittest.mock import Mock
+
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    user_dir = bridge_dir / "user-config"
+    user_dir.mkdir()
+    user_env = {
+        "ANTHROPIC_AUTH_TOKEN": "fixture-user-token",
+        "ANTHROPIC_BASE_URL": "https://user.example.test",
+        "ANTHROPIC_MODEL": "fixture-user-model",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "fixture-sonnet",
+        "NODE_OPTIONS": "--require=forbidden.js",
+        "CLAUDE_CONFIG_DIR": "forbidden",
+    }
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_dir))
+    for key in user_env:
+        if key != "CLAUDE_CONFIG_DIR":
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    if mode != "missing":
+        (user_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "env": user_env,
+                    "hooks": {"SessionStart": "forbidden-hook"},
+                    "apiKeyHelper": "forbidden-helper",
+                }
+            )
+        )
+    project_dir = bridge_dir / ".claude"
+    project_dir.mkdir(exist_ok=True)
+    (project_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_API_KEY": "fixture-project-key"},
+            }
+        )
+    )
+    explicit = ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": "https://explicit.example.test"})
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.launch_required_terminal.side_effect = RuntimeError("captured launch")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted", Mock()
+    )
+    skills_filter = "all" if mode == "all" else ["chosen"] if mode == "selected" else "none"
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError, match="captured launch"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_provider",
+            workspace=bridge_dir,
+            registry=registry,
+            skills_filter=skills_filter,
+            claude_config=explicit if mode == "explicit" else None,
+        )
+    spec = registry.launch_required_terminal.call_args.kwargs["spec"]
+    if mode == "computer":
+        for key in (
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        ):
+            assert spec.env[key] == user_env[key]
+    elif mode == "explicit":
+        assert spec.env["ANTHROPIC_BASE_URL"] == explicit.env["ANTHROPIC_BASE_URL"]
+        assert "ANTHROPIC_AUTH_TOKEN" not in spec.env
+    else:
+        assert "ANTHROPIC_BASE_URL" not in spec.env
+        assert "ANTHROPIC_AUTH_TOKEN" not in spec.env
+    assert "ANTHROPIC_API_KEY" not in spec.env
+    assert "NODE_OPTIONS" not in spec.env
+    assert "CLAUDE_CONFIG_DIR" not in spec.env
+    args = list(spec.args)
+    if skills_filter == "none":
+        assert args[args.index("--setting-sources") + 1] == ""
+    else:
+        assert "--setting-sources" not in args
+    for forbidden in (
+        "fixture-user-token",
+        "fixture-project-key",
+        "forbidden-hook",
+        "forbidden-helper",
+    ):
+        assert forbidden not in str(args)
+        assert forbidden not in caplog.text
+
+
+def test_isolated_computer_provider_keeps_explicit_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing process provider variables win over the user settings fallback."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "fixture-process-token")
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "env": {"ANTHROPIC_AUTH_TOKEN": "fixture-settings-token"},
+            }
+        )
+    )
+    env = build_native_claude_terminal_env(None, skills_filter="none", cwd=str(tmp_path))
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
