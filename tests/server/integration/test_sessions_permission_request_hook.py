@@ -2089,8 +2089,10 @@ async def test_publish_elicitation_resolved_keeps_verdict_and_reason_exclusive(
     assert "reason" not in captured[2]
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
 async def test_pre_resolved_elicitation_tombstone_expires_before_hook_registration(
     monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
 ) -> None:
     """
     Expired pre-resolved tombstones are not consumed by later hooks.
@@ -2111,6 +2113,7 @@ async def test_pre_resolved_elicitation_tombstone_expires_before_hook_registrati
         _harness_pre_resolved_elicitations["elicit_expired"] = _PreResolvedHarnessElicitation(
             session_id="conv_123",
             created_at=now - 11.0,
+            cancelled=cancelled,
         )
 
         assert not sessions_route._consume_pre_resolved_harness_elicitation(

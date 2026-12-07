@@ -434,7 +434,9 @@ from omnigent.util.session_lifecycle import (
 )
 
 
-def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
+def _harness_elicitation_request_fingerprint(
+    params: ElicitationRequestParams, *, cancelled: bool = False
+) -> str:
     """
     Digest one elicitation's request params for tombstone matching.
 
@@ -445,11 +447,15 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
     logical question.
 
     :param params: The elicitation's request params.
+    :param cancelled: Ignore delivery retries only for a terminal stop decision.
     :returns: A sha256 hex digest of the canonicalized params, e.g.
         ``"9f86d081..."``.
     """
+    data = params.model_dump(mode="json")
+    if cancelled:
+        data.pop("native_delivery", None)
     canonical = json.dumps(
-        params.model_dump(mode="json"),
+        data,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -541,7 +547,12 @@ async def _publish_and_wait_for_harness_elicitation(
     settled_action: str | None = None
     try:
         tombstone = _consume_pre_resolved_harness_elicitation(
-            session_id, elicitation_id, request_fingerprint
+            session_id,
+            elicitation_id,
+            request_fingerprint,
+            cancelled_request_fingerprint=_harness_elicitation_request_fingerprint(
+                params, cancelled=True
+            ),
         )
         if tombstone is not None:
             # Verdict from the un-parked gap; None = terminal answered (fail-ask).
@@ -2274,6 +2285,49 @@ async def _persist_model_change_note(
     _publish_external_conversation_item(session_id, persisted_items[0])
 
 
+def _cancelled_harness_elicitation(session_id: str, elicitation_id: str) -> bool:
+    """Check the original tombstone authority without extending its lifetime."""
+    _prune_pre_resolved_harness_elicitations()
+    tombstone = _harness_pre_resolved_elicitations.get(elicitation_id)
+    return tombstone is not None and tombstone.session_id == session_id and tombstone.cancelled
+
+
+def _cancel_pending_harness_elicitations(
+    session_id: str, stopped_requests: list[dict[str, Any]]
+) -> None:
+    """Terminate this session's known requests only after its stop has succeeded."""
+    _prune_pre_resolved_harness_elicitations()
+    requests = {
+        event["elicitation_id"]: event
+        for event in [*stopped_requests, *pending_elicitations.snapshot_for(session_id)]
+    }
+    for event in requests.values():
+        elicitation_id = event["elicitation_id"]
+        if event["params"].get("target_session_id") not in (None, session_id):
+            continue
+        if _harness_elicitation_owners.get(elicitation_id) not in (None, session_id):
+            continue
+        result = ElicitationResult(action="cancel")
+        _harness_pre_resolved_elicitations[elicitation_id] = _PreResolvedHarnessElicitation(
+            session_id=session_id,
+            created_at=time.time(),
+            result=result,
+            request_fingerprint=_harness_elicitation_request_fingerprint(
+                ElicitationRequestParams.model_validate(event["params"]), cancelled=True
+            ),
+            cancelled=True,
+        )
+        future = _harness_elicitation_registry.get(elicitation_id)
+        if _harness_elicitation_owners.get(elicitation_id) == session_id:
+            if future is not None and not future.done():
+                future.set_result(result)
+            parked = _harness_parked_elicitations.get(elicitation_id)
+            if parked is not None:
+                parked.resolved_elsewhere.set()
+        _publish_elicitation_resolved(session_id, elicitation_id, action="cancel")
+    _prune_pre_resolved_harness_elicitations()
+
+
 async def _resolve_native_delivery(
     session_id: str,
     elicitation_id: str,
@@ -2281,6 +2335,8 @@ async def _resolve_native_delivery(
     conversation_store: ConversationStore | None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
+    if _cancelled_harness_elicitation(session_id, elicitation_id):
+        return True
     entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
     if entry is None:
         return False
@@ -2400,6 +2456,10 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
+    if isinstance(elicitation_id, str) and _cancelled_harness_elicitation(
+        session_id, elicitation_id
+    ):
+        return
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
