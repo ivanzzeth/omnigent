@@ -256,15 +256,9 @@ def test_cold_resume_interrupt_runs_once_before_paste(
 
         cursor_native_bridge.inject_user_message(bridge_dir, content="hello marker")
 
-    escapes = [
-        i
-        for i, cmd in enumerate(captured)
-        if "send-keys" in cmd and "Escape" in cmd
-    ]
+    escapes = [i for i, cmd in enumerate(captured) if "send-keys" in cmd and "Escape" in cmd]
     pastes = [i for i, cmd in enumerate(captured) if "paste-buffer" in cmd]
-    enters = [
-        i for i, cmd in enumerate(captured) if "send-keys" in cmd and "Enter" in cmd
-    ]
+    enters = [i for i, cmd in enumerate(captured) if "send-keys" in cmd and "Enter" in cmd]
     assert len(escapes) == 1
     assert len(pastes) == 1
     assert len(enters) == 1
@@ -429,9 +423,7 @@ def test_old_interrupt_cannot_consume_new_launch_marker(
             pane_captures=["Add a follow-up fresh after replace"],
             on_enter=accept,
         )
-        cursor_native_bridge.inject_user_message(
-            bridge_dir, content="fresh after replace"
-        )
+        cursor_native_bridge.inject_user_message(bridge_dir, content="fresh after replace")
 
     escapes = [i for i, c in enumerate(captured) if "send-keys" in c and "Escape" in c]
     pastes = [i for i, c in enumerate(captured) if "paste-buffer" in c]
@@ -1139,6 +1131,41 @@ def test_late_store_rejects_old_same_text(tmp_path, monkeypatch, arrival):
         )
     assert sum("paste-buffer" in cmd for cmd in calls) == 1
     assert sum("Enter" in cmd and "send-keys" in cmd for cmd in calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (None, "cursor_mcp_discovery_timeout"),
+        ("new_epoch", "cursor_mcp_superseded"),
+        ("cancel", "cursor_input_cancelled"),
+        ("ready", "cursor_delivery_unknown"),
+    ],
+)
+def test_managed_cursor_gates_input_on_current_discovery(tmp_path, monkeypatch, change, reason):
+    import threading
+
+    bridge_dir = _prepare_bridge(tmp_path)
+    monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path)
+    cursor_native_bridge.begin_managed_mcp_startup(bridge_dir)
+    write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=_TARGET)
+    cancelled = threading.Event()
+    calls = _install_fake_tmux(monkeypatch, pane_captures=[_IDLE + " hello marker"])
+
+    def tick(_):
+        if change == "cancel":
+            cancelled.set()
+        elif change == "new_epoch":
+            (bridge_dir / "cursor-mcp-startup.json").write_text('{"epoch":"replacement"}')
+
+    if change == "ready":
+        monkeypatch.setattr(cursor_native_bridge, "_managed_mcp_discovered", lambda *_: True)
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", tick)
+    with pytest.raises(RuntimeError, match=reason):
+        cursor_native_bridge.inject_user_message(
+            bridge_dir, content="hello marker", timeout_s=0.02, cancel_event=cancelled
+        )
+    assert sum("Enter" in cmd for cmd in calls) == (change == "ready")
 
 
 def test_cancelled_paste_never_sends_enter(tmp_path, monkeypatch):
