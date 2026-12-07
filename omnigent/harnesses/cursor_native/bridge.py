@@ -114,6 +114,13 @@ _PASTED_PLACEHOLDER_RE = re.compile(
 # Line/char counts on the fold marker can be off by one vs ``splitlines`` /
 # ``len`` (Root: 151 pasted lines → ``+152 lines``). Keep the window tight.
 _PASTED_COUNT_TOLERANCE = 2
+# Composer captures ~8 rows. More substantial lines than that cannot all stay
+# on-screen without folding; a tail-only needle then collides with a truncated
+# paste (Root sdk45 cold resume: Line063..149 of 151 → delivery_unknown).
+_LONG_DRAFT_NEEDLE_THRESHOLD = 8
+# Before Enter, one clear+re-paste when a long draft looks partial. Still pre-
+# submit — not an unknown replay.
+_PASTE_PARTIAL_RETRIES = 1
 # Pause between the ``/model`` filter landing and Enter. cursor-agent's
 # composer debounces input (~1.5s); an Enter fired too soon selects a stale
 # picker highlight. See the cursor-native e2e_ui TUI-driving notes.
@@ -907,42 +914,75 @@ def _line_looks_like_active_paste(
     return line_index >= max(0, line_count - 8)
 
 
-def _folded_paste_confirmed(pane: str, content: str) -> bool:
-    """True when an attributable Cursor fold placeholder is in the composer."""
+def _active_composer_fold_matches(pane: str) -> list[re.Match[str]]:
+    """Fold placeholders that sit in the live composer, not transcript history."""
     lines = pane.splitlines()
     total = len(lines)
+    matches: list[re.Match[str]] = []
     for index, line in enumerate(lines):
         match = _PASTED_PLACEHOLDER_RE.search(line)
         if match is None:
             continue
         if not _line_looks_like_active_paste(line, pane=pane, line_index=index, line_count=total):
             continue
-        if _placeholder_matches_content(match, content):
-            return True
-    return False
+        matches.append(match)
+    return matches
+
+
+def _folded_paste_confirmed(pane: str, content: str) -> bool:
+    """True when an attributable Cursor fold placeholder is in the composer."""
+    return any(
+        _placeholder_matches_content(match, content)
+        for match in _active_composer_fold_matches(pane)
+    )
+
+
+def _needle_visible_in_pane(pane: str, needle: str) -> bool:
+    """Whether *needle* appears in the pane, allowing hard-wrap gaps."""
+    if needle in pane:
+        return True
+    target = _comparable_draft_text(needle)
+    return bool(target) and target in _comparable_draft_text(pane)
+
+
+def _partial_long_paste_visible(pane: str, content: str, payload: str) -> bool:
+    """True when the composer shows a long paste that is not yet attributable.
+
+    Wrong-size fold (e.g. ``+87 lines`` for a 151-line prompt) or scrolled tail
+    lines without a matching fold mean the head/receipt may be missing — clear
+    and re-paste before Enter rather than submitting a truncated draft.
+    """
+    needles = _draft_needles(content)
+    if len(needles) <= _LONG_DRAFT_NEEDLE_THRESHOLD:
+        return False
+    folds = _active_composer_fold_matches(pane)
+    if folds:
+        return not any(
+            _placeholder_matches_content(match, content)
+            or _placeholder_matches_content(match, payload)
+            for match in folds
+        )
+    return any(_needle_visible_in_pane(pane, needle) for needle in needles)
 
 
 def _draft_confirmed(pane: str, content: str) -> bool:
     """Return whether the composer shows this paste as a draft.
 
-    Small pastes render a line verbatim (or wrapped across rows). Multi-line /
-    long pastes may (a) collapse to ``[Pasted text #1 +N lines]`` /
-    ``[Pasted: N lines]`` or (b) keep a scrolled preview where the *first* line
-    is off-screen but a later line remains — pinned CLI 2026.12.04 showed both.
-    Any substantial line needle, or an *attributable* fold placeholder, is
-    enough to prove the TUI accepted the paste before Enter. Delivery of *which*
-    input still requires the native store receipt.
+    Small pastes render a line verbatim (or wrapped across rows). Long pastes
+    collapse to ``[Pasted text #1 +N lines]`` / ``[Pasted: N lines]`` with an
+    attributable count. A *wrong-size* active fold must not fall through to
+    tail needles — Root sdk45 cold resume kept Line063..149 of 151 and the old
+    any-needle gate unlocked Enter on that truncated draft. Short pastes may
+    still confirm from a scrolled later line. Delivery of *which* input still
+    requires the native store receipt.
     """
-    if _folded_paste_confirmed(pane, content):
-        return True
-    comparable_pane = _comparable_draft_text(pane)
-    for needle in _draft_needles(content):
-        if needle in pane:
-            return True
-        target = _comparable_draft_text(needle)
-        if target and target in comparable_pane:
-            return True
-    return False
+    folds = _active_composer_fold_matches(pane)
+    if folds:
+        return any(_placeholder_matches_content(match, content) for match in folds)
+    needles = _draft_needles(content)
+    if len(needles) > _LONG_DRAFT_NEEDLE_THRESHOLD:
+        return False
+    return any(_needle_visible_in_pane(pane, needle) for needle in needles)
 
 
 def _settle_pane(
@@ -1085,6 +1125,11 @@ def inject_user_message(
         pending_interrupt.unlink(missing_ok=True)
         if not _session_alive(owned_socket, owned_target):
             raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
+        # Let Escape/restored-draft churn finish before the readiness gate and
+        # the large bracketed paste (Root: cold-resume PTY dropped paste head).
+        _wait_for_pane_settle(
+            owned_socket, owned_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S
+        )
     if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
         raise RuntimeError("cursor_input_not_ready: composer did not become ready")
     if epoch:
@@ -1106,6 +1151,8 @@ def inject_user_message(
     attempt = current_input_attributes().get("delivery_attempt_id", "")
     envelope = f"<omnigent_input_receipt>{attempt}{uuid.uuid4().hex}</omnigent_input_receipt>"
     payload = f"{envelope}\n{content}"
+    long_draft = len(_draft_needles(content)) > _LONG_DRAFT_NEEDLE_THRESHOLD
+    paste_attempts = 1 + (_PASTE_PARTIAL_RETRIES if long_draft else 0)
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
     _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
@@ -1116,30 +1163,48 @@ def inject_user_message(
         paste_file.write(_paste_payload_bytes(payload + "\n"))
         paste_path = paste_file.name
     try:
-        _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
-        _check_cancelled(cancel_event)
-        _run_tmux(
-            socket_path,
-            "paste-buffer",
-            "-p",  # bracketed-paste markers — the TUI keeps newlines as data
-            "-d",  # drop the buffer after pasting
-            "-b",
-            _PASTE_BUFFER,
-            "-t",
-            tmux_target,
-        )
+        confirmed = False
+        for paste_attempt in range(paste_attempts):
+            if paste_attempt:
+                _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
+                _wait_for_pane_settle(
+                    socket_path, tmux_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S
+                )
+            _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
+            _check_cancelled(cancel_event)
+            _run_tmux(
+                socket_path,
+                "paste-buffer",
+                "-p",  # bracketed-paste markers — the TUI keeps newlines as data
+                "-d",  # drop the buffer after pasting
+                "-b",
+                _PASTE_BUFFER,
+                "-t",
+                tmux_target,
+            )
+            deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+            last_pane = ""
+            while time.monotonic() < deadline:
+                _check_cancelled(cancel_event)
+                last_pane = _capture_pane(socket_path, tmux_target)
+                if _draft_confirmed(last_pane, content) or _folded_paste_confirmed(
+                    last_pane, payload
+                ):
+                    confirmed = True
+                    break
+                time.sleep(_POLL_INTERVAL_S)
+            if confirmed:
+                break
+            if paste_attempt + 1 < paste_attempts and _partial_long_paste_visible(
+                last_pane, content, payload
+            ):
+                continue
+            raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
+        if not confirmed:
+            raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     finally:
         with contextlib.suppress(OSError):
             os.unlink(paste_path)
-    deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
-    while time.monotonic() < deadline:
-        _check_cancelled(cancel_event)
-        pane = _capture_pane(socket_path, tmux_target)
-        if _draft_confirmed(pane, content) or _folded_paste_confirmed(pane, payload):
-            break
-        time.sleep(_POLL_INTERVAL_S)
-    else:
-        raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     time.sleep(_PASTE_SETTLE_S)
     _check_cancelled(cancel_event)
     state = forwarder._read_state(bridge_dir)

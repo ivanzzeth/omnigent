@@ -883,10 +883,98 @@ def _synthetic_prompt_lines(n: int) -> str:
             _synthetic_prompt_lines(151),
             False,
         ),
+        # Root sdk45 cold-resume truncation: composer kept Line063..149 only.
+        # Tail needles must not confirm a long paste without an attributable fold.
+        (
+            _IDLE
+            + "\ntion requested.\n"
+            + "\n".join(
+                f"Line {i:03d}: synthetic fixture data, no operation requested."
+                for i in range(63, 150)
+            )
+            + "\n  Auto\n",
+            "intro line\n"
+            + "\n".join(
+                f"Line {i:03d}: synthetic fixture data, no operation requested."
+                for i in range(150)
+            ),
+            False,
+        ),
+        (
+            "→ [Pasted text #1 +87 lines]\n  Auto\n",
+            "intro line\n"
+            + "\n".join(
+                f"Line {i:03d}: synthetic fixture data, no operation requested."
+                for i in range(150)
+            ),
+            False,
+        ),
     ],
 )
 def test_draft_confirmed_accepts_folded_or_wrapped_paste(pane, content, expected):
     assert cursor_native_bridge._draft_confirmed(pane, content) is expected
+
+
+def test_truncated_long_paste_withholds_enter(tmp_path, monkeypatch):
+    """sdk45 counterexample: truncated long draft must not unlock Enter.
+
+    Cold resume persisted only Line063..149 (87 lines) of a 151-line prompt;
+    the old any-needle gate treated that scrolled tail as confirmed and
+    submitted into ``cursor_delivery_unknown``. Withhold Enter instead.
+    """
+    bridge_dir = _prepare_bridge(tmp_path)
+    content = "intro line\n" + "\n".join(
+        f"Line {i:03d}: synthetic fixture data, no operation requested." for i in range(150)
+    )
+    truncated = (
+        _IDLE
+        + "\ntion requested.\n"
+        + "\n".join(
+            f"Line {i:03d}: synthetic fixture data, no operation requested."
+            for i in range(63, 150)
+        )
+        + "\n  Auto\n"
+    )
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(cursor_native_bridge, "_INTERRUPT_SETTLE_TIMEOUT_S", 0.0)
+    captured = _install_fake_tmux(monkeypatch, pane_captures=[truncated])
+    with pytest.raises(RuntimeError, match="cursor_draft_unconfirmed"):
+        cursor_native_bridge.inject_user_message(bridge_dir, content=content, timeout_s=0.01)
+    assert sum("paste-buffer" in cmd for cmd in captured) == 2  # one clear+re-paste
+    assert not any("Enter" in cmd and "send-keys" in cmd for cmd in captured)
+
+
+def test_partial_long_fold_retries_then_confirms(tmp_path, monkeypatch):
+    """Wrong-size fold clears and re-pastes once; full fold then may submit."""
+    bridge_dir = _prepare_bridge(tmp_path)
+    content = _synthetic_prompt_lines(151)
+    pane_partial = "→ [Pasted text #1 +87 lines]\n  Auto\n"
+    pane_full = _ROOT_PASTED_TEXT_PANE
+    captured: list[list[str]] = []
+    paste_count = {"n": 0}
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> _FakeCompleted:
+        del kwargs
+        captured.append(cmd)
+        if "paste-buffer" in cmd:
+            paste_count["n"] += 1
+        if "capture-pane" in cmd:
+            if paste_count["n"] == 0:
+                return _FakeCompleted(stdout=_IDLE)
+            if paste_count["n"] == 1:
+                return _FakeCompleted(stdout=pane_partial)
+            return _FakeCompleted(stdout=pane_full)
+        return _FakeCompleted()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(cursor_native_bridge, "_INTERRUPT_SETTLE_TIMEOUT_S", 0.0)
+    with pytest.raises(RuntimeError, match="cursor_delivery_unknown"):
+        cursor_native_bridge.inject_user_message(bridge_dir, content=content, timeout_s=0.01)
+    assert paste_count["n"] == 2
+    assert sum("Enter" in cmd and "send-keys" in cmd for cmd in captured) == 1
 
 
 def test_root_pasted_text_format_rejects_colon_only_candidate():
