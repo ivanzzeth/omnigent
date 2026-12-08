@@ -6648,8 +6648,9 @@ def test_post_tools_changed_preserves_programming_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent_epoch", [None, "previous-launch"])
 async def test_cursor_discovery_receipt_after_complete_stdio_list(
-    subprocess_bridge_root, monkeypatch
+    subprocess_bridge_root, monkeypatch, parent_epoch
 ):
     from omnigent.harnesses.claude_native import bridge
     from omnigent.harnesses.cursor_native import bridge as cursor_bridge
@@ -6659,13 +6660,20 @@ async def test_cursor_discovery_receipt_after_complete_stdio_list(
     bridge_dir = subprocess_bridge_root / "cursor-session"
     cursor_bridge.write_mcp_bridge_config(bridge_dir)
     epoch = cursor_bridge.begin_managed_mcp_startup(bridge_dir)
-    monkeypatch.setenv(bridge.CURSOR_MCP_EPOCH_ENV, epoch)
+    if parent_epoch is None:
+        monkeypatch.delenv(bridge.CURSOR_MCP_EPOCH_ENV, raising=False)
+    else:
+        monkeypatch.setenv(bridge.CURSOR_MCP_EPOCH_ENV, parent_epoch)
     command = cursor_bridge.build_mcp_config(bridge_dir)["mcpServers"]["omnigent"]
+    # Cursor passes configured MCP variables, not arbitrary TUI environment.
+    child_env = os.environ.copy()
+    child_env.update(command["env"])
     proc = subprocess.Popen(
         [command["command"], *command["args"]],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        env=child_env,
     )
     assert proc.stdin is not None and proc.stdout is not None
 
