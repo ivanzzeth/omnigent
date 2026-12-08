@@ -1446,6 +1446,98 @@ async def test_persist_native_compaction_item_no_store_skips_messages() -> None:
 
 
 class TestNativeTools:
+    async def test_checkpoint_long_tool_is_mirrored_before_result(self, tmp_path, monkeypatch):
+        # Production #398 / #374: AwaitShell's 180s wait only existed inside
+        # a protobuf checkpoint; Core's 120s idle window never saw its start.
+        call_id = "checkpoint-await-shell"
+        call = {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "checkpoint prose must stay private"},
+                {
+                    "type": "tool-call",
+                    "toolCallId": call_id,
+                    "toolName": "CallDynamicTool",
+                    "args": {
+                        "namespace": "cursor",
+                        "toolName": "AwaitShell",
+                        "arguments": {
+                            "shell_id": "fixture",
+                            "block_until_ms": 180000,
+                            "label": "等待测试",
+                        },
+                    },
+                },
+            ],
+            "providerOptions": {"cursor": {"pendingToolCallStartedAtMs": 1796704729812}},
+        }
+        raw = (
+            b"\x00\xff checkpoint { noise "
+            + json.dumps(call, ensure_ascii=False).encode()
+            + b"\x00\xfe"
+        )
+        store = tmp_path / "store.db"
+        writer = _make_store(store, [("checkpoint-blob", raw)], wal=True)
+        try:
+            poster = _FakePoster(lambda _: None)
+            bridge = await _drive_forwarder(
+                monkeypatch,
+                tmp_path,
+                store,
+                poster,
+                until=lambda b: fwd._read_state(b).last_rowid == 1,
+            )
+            assert [item.item_type for item in poster.delivered] == ["function_call"]
+            item = poster.delivered[0]
+            assert item.item_data["call_id"] == call_id
+            assert json.loads(item.item_data["arguments"])["arguments"]["block_until_ms"] == 180000
+            assert json.loads(item.item_data["arguments"])["arguments"]["label"] == "等待测试"
+            assert fwd._read_new_items(store, fwd._read_state(bridge).last_rowid, "agent") == []
+            replay = fwd._read_new_items(store, 0, "agent")
+            assert replay[0].source_id == item.source_id
+        finally:
+            writer.close()
+
+    def test_checkpoint_commit_and_result_keep_one_call_identity(self, tmp_path):
+        call = {
+            "type": "tool-call",
+            "toolCallId": "await-shell",
+            "toolName": "CallDynamicTool",
+            "args": {"toolName": "AwaitShell", "arguments": {"block_until_ms": 180000}},
+        }
+        committed = {"role": "assistant", "content": [call]}
+        pending = {**committed, "providerOptions": {"cursor": {"pendingToolCallStartedAtMs": 1}}}
+        raw = b"\xff\x00" + json.dumps(pending).encode() + b"\x00"
+        result = {
+            "role": "tool",
+            "content": [{"type": "tool-result", "toolCallId": "await-shell", "result": "ok"}],
+        }
+        writer = _make_store(
+            tmp_path / "store.db",
+            [("pending", raw), ("committed", committed), ("result", result)],
+            wal=True,
+        )
+        try:
+            items = fwd._read_new_items(tmp_path / "store.db", 0, "agent")
+            assert [item.item_type for item in items] == [
+                "function_call",
+                "function_call",
+                "function_call_output",
+            ]
+            assert items[0].source_id == items[1].source_id
+            assert items[0].source_id != items[2].source_id
+            assert (
+                fwd._read_new_items(tmp_path / "store.db", 1, "agent")[0].source_id
+                == items[0].source_id
+            )
+        finally:
+            writer.close()
+
+    def test_checkpoint_ignores_non_tool_messages_and_unmarked_json(self):
+        message = {"role": "assistant", "content": [{"type": "text", "text": "private"}]}
+        raw = b"\x00\xff" + json.dumps(message).encode() + b"\x00"
+        assert fwd._blob_to_items(1, "opaque", raw, "agent") == []
+
     @pytest.mark.parametrize("reject", [False, True])
     async def test_wal_tools_keep_prefix_progress_across_retries(
         self, tmp_path, monkeypatch, reject

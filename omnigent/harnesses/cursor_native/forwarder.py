@@ -779,12 +779,105 @@ def _read_new_items(store_path: Path, last_rowid: int, agent_name: str) -> list[
     return items
 
 
+def _iter_embedded_json_objects(raw: bytes) -> list[dict[str, object]]:
+    """Extract top-level JSON objects embedded anywhere in a blob's raw bytes.
+
+    A pending tool call lives inside cursor's binary protobuf checkpoint frame
+    with the JSON message embedded (and binary protobuf before/after it), so a
+    whole-row ``json.loads`` fails. Decode JSON text as UTF-8 (replacing
+    surrounding non-UTF-8 framing) and brace-match each ``{`` while tracking
+    string state + escapes so braces inside strings don't miscount. A
+    candidate ``{`` in surrounding binary that fails to balance or parse is
+    skipped without abandoning the rest of the row.
+
+    :param raw: The raw ``blobs.data`` bytes.
+    :returns: Every successfully parsed JSON object (dicts only), in order.
+    """
+    text = raw.decode("utf-8", errors="replace")
+    objects: list[dict[str, object]] = []
+    i, n = 0, len(text)
+    while i < n:
+        # Only attempt at a plausible object opener: ``{`` then (whitespace) ``"``.
+        # Every message/part object we care about is keyed (``{"type"``, ``{"role"``,
+        # ``{"args":{"…``), so this skips the stray ``{`` bytes that pepper the
+        # surrounding binary protobuf — cheaply and without false starts.
+        if text[i] != "{":
+            i += 1
+            continue
+        k = i + 1
+        while k < n and text[k] in " \t\r\n":
+            k += 1
+        if k >= n or text[k] != '"':
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        parsed_ok = False
+        j = i
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(text[i : j + 1])
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        objects.append(obj)
+                        parsed_ok = True
+                    break
+            j += 1
+        # Jump past the object ONLY when it parsed; a balanced-but-invalid span
+        # (a stray opener whose braces happened to balance around real JSON) must
+        # advance by one so the genuine object nested inside still gets scanned —
+        # otherwise a large binary checkpoint frame can swallow a real tool-call.
+        i = (j + 1) if parsed_ok else (i + 1)
+    return objects
+
+
+def _pending_started_ms(obj: dict[str, object]) -> int | None:
+    """Return ``providerOptions.cursor.pendingToolCallStartedAtMs`` or ``None``."""
+    provider = obj.get("providerOptions")
+    if not isinstance(provider, dict):
+        return None
+    cursor = provider.get("cursor")
+    if not isinstance(cursor, dict):
+        return None
+    marker = cursor.get("pendingToolCallStartedAtMs")
+    return marker if isinstance(marker, int) else None
+
+
 def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> list[_MirrorItem]:
     """Preserve every text/tool item in a Cursor blob, with replay-stable identity."""
     try:
         obj = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
     except (ValueError, UnicodeDecodeError):
-        return []
+        # Cursor first records a long-running/gated tool inside a protobuf
+        # checkpoint. Waiting for its plain JSON commit hides the invocation
+        # until the result arrives, so callers time out while AwaitShell waits.
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+        checkpoint_items = []
+        for embedded in _iter_embedded_json_objects(raw):
+            if embedded.get("role") != "assistant" or _pending_started_ms(embedded) is None:
+                continue
+            for item in _blob_to_items(rowid, blob_id, json.dumps(embedded), agent_name):
+                if item.item_type != "function_call":
+                    continue  # checkpoints never mirror user text, reasoning or results
+                checkpoint_items.append(item)
+        return checkpoint_items
     if not isinstance(obj, dict):
         return []
     items = []
@@ -829,7 +922,14 @@ def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> l
                 item_type=item_type,
                 item_data=item_data,
                 response_id=f"cursor:{blob_id}"[:_RESPONSE_ID_MAX_LEN],
-                source_id=f"cursor:{blob_id}:{index}",
+                # A pending checkpoint and its eventual plain JSON commit are
+                # the SAME invocation. Reuse server source_id idempotence across
+                # blobs and reconnects; never create a second tool-call record.
+                source_id=(
+                    f"cursor:tool-call:{hashlib.sha256(call_id.encode()).hexdigest()}"
+                    if item_type == "function_call"
+                    else f"cursor:{blob_id}:{index}"
+                ),
             )
         )
     return items
@@ -1058,7 +1158,7 @@ async def _persist_native_compaction_item(
         if msgs:
             compacted_messages = msgs
     except Exception:
-        _logger.debug("Failed to read cursor store for compaction persist", exc_info=True)
+        _logger.exception("Failed to read cursor store for compaction persist")
 
     compaction_data = {
         "summary": "[Cursor compaction — context was compacted via /summarize]",
@@ -1297,7 +1397,7 @@ async def forward_cursor_store_to_session(
                                         store_path=store_path,
                                     )
                                 except Exception:
-                                    _logger.warning(
+                                    _logger.exception(
                                         "cursor forwarder could not persist "
                                         "compaction item; session=%s",
                                         session_id,
