@@ -1364,3 +1364,20 @@ async def test_executor_completes_only_after_store_acceptance(tmp_path, monkeypa
     if not accepted:
         assert events[0].code == "cursor_delivery_unknown"
     assert sum("paste-buffer" in cmd for cmd in calls) == 1
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_single_line_reveal_requires_current_envelope(tmp_path, monkeypatch, fresh):
+    directory = _prepare_bridge(tmp_path)
+    content = "唯一开头请求匹配全部文字" + "中文填充" * 60 + "TAIL-UNIQUE-END"
+    tail = _IDLE + content[-40:]
+    receipt = f"<omnigent_input_receipt>{1:032x}</omnigent_input_receipt>"
+    head = _IDLE + content[:40] + (receipt if fresh else "stale")
+    captured = _install_fake_tmux(monkeypatch, pane_captures=[tail] * 4 + [head])
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_: None)
+    reason = "cursor_delivery_unknown" if fresh else "cursor_draft_unconfirmed"
+    with pytest.raises(RuntimeError, match=reason):
+        cursor_native_bridge.inject_user_message(directory, content=content, timeout_s=0.01)
+    assert sum("Home" in c for c in captured) == 1
+    assert sum("Enter" in c for c in captured) == int(fresh)

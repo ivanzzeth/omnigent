@@ -1186,16 +1186,30 @@ def inject_user_message(
             )
             deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
             last_pane = ""
+            revealed = False
             while time.monotonic() < deadline:
                 _check_cancelled(cancel_event)
                 last_pane = _capture_pane(socket_path, tmux_target)
-                if _draft_confirmed(last_pane, content) or _folded_paste_confirmed(
-                    last_pane, payload
-                ):
+                if (
+                    _draft_confirmed(last_pane, content)
+                    or _folded_paste_confirmed(last_pane, payload)
+                ) and (not revealed or _needle_visible_in_pane(last_pane, envelope)):
                     confirmed = True
                     break
+                # A long single line scrolls its head out of the composer. Home
+                # reveals it without editing; require this attempt's receipt too.
+                if (
+                    not revealed
+                    and len(content.splitlines()) == 1
+                    and not _active_composer_fold_matches(last_pane)
+                    and _needle_visible_in_pane(last_pane, content[-24:])
+                ):
+                    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Home")
+                    revealed = True
                 time.sleep(_POLL_INTERVAL_S)
             if confirmed:
+                if revealed:
+                    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "End")
                 break
             if paste_attempt + 1 < paste_attempts and _partial_long_paste_visible(
                 last_pane, content, payload
