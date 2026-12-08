@@ -726,6 +726,44 @@ class TestHooksConfig:
         payload = json.loads(path.read_text())
         assert "omnigent" in payload["mcpServers"]
 
+    @pytest.mark.parametrize("previous_epoch", [None, "previous-launch"])
+    def test_management_command_cannot_observe_the_new_launch_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_epoch
+    ) -> None:
+        _, bridge_dir = TestMcpBridgeConfigSecureDir._bridge_dir(tmp_path, monkeypatch)
+        epoch = cursor_native_bridge.begin_managed_mcp_startup(bridge_dir)
+        monkeypatch.setattr(cursor_native_bridge, "write_mcp_bridge_config", lambda _: None)
+        monkeypatch.setattr(cursor_native_bridge, "enable_mcp_for_workspace", lambda _: None)
+        monkeypatch.setattr(cursor_native_bridge, "allow_mcp_tools_in_cli_config", lambda: None)
+        workspace = tmp_path / "ws"
+        prior = None
+        if previous_epoch is not None:
+            prior = {
+                "mcpServers": {"omnigent": {"env": {"OMNIGENT_CURSOR_MCP_EPOCH": previous_epoch}}}
+            }
+            path = workspace / ".cursor" / "mcp.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(prior))
+        observations = []
+
+        def management_cli(cwd):
+            path = cwd / ".cursor" / "mcp.json"
+            observations.append(json.loads(path.read_text()) if path.exists() else None)
+
+        monkeypatch.setattr(
+            cursor_native_bridge, "disable_conflicting_platform_mcp_for_workspace", management_cli
+        )
+        path = cursor_native_bridge.write_mcp_config(
+            workspace, bridge_dir, disable_conflicting_platform_mcp=True
+        )
+        assert observations == [prior]
+        assert (
+            json.loads(path.read_text())["mcpServers"]["omnigent"]["env"][
+                "OMNIGENT_CURSOR_MCP_EPOCH"
+            ]
+            == epoch
+        )
+
 
 class TestMcpBridgeConfigSecureDir:
     """``bridge.json`` holds a relay bearer token, so its tree must be owner-only."""

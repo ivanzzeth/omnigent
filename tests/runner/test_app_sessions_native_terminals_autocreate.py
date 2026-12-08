@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -2720,7 +2721,10 @@ async def _run_auto_create_cursor_terminal(
     from omnigent.runner import _entry as _runner_entry
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(cursor_native_bridge, "approve_mcp_server_for_workspace", lambda _: None)
+    management_approval = Mock()
+    monkeypatch.setattr(
+        cursor_native_bridge, "approve_mcp_server_for_workspace", management_approval
+    )
     monkeypatch.setattr(
         cursor_native_bridge, "disable_conflicting_platform_mcp_for_workspace", lambda _: None
     )
@@ -2807,6 +2811,11 @@ async def _run_auto_create_cursor_terminal(
                     "lingxiao__issue_move",
                 }
                 assert spec.env["OMNIGENT_CURSOR_MCP_EPOCH"]
+                mcp = json.loads((workspace / ".cursor" / "mcp.json").read_text())
+                assert (
+                    mcp["mcpServers"]["omnigent"]["env"]["OMNIGENT_CURSOR_MCP_EPOCH"]
+                    == (spec.env["OMNIGENT_CURSOR_MCP_EPOCH"])
+                )
             return SessionResourceView(
                 id="terminal_cursor_main",
                 type="terminal",
@@ -2838,6 +2847,7 @@ async def _run_auto_create_cursor_terminal(
     finally:
         await fake_client.aclose()
     captured["relay_attempts"] = attempts
+    captured["management_approvals"] = management_approval.call_count
     return captured
 
 
@@ -2859,6 +2869,24 @@ async def test_managed_cursor_first_discovery_waits_for_relay(tmp_path, monkeypa
     captured = await launch
     assert captured["relay_attempts"] == 2
     assert "--force" in captured["spec"].args
+    assert "--trust" in captured["spec"].args
+    assert captured["management_approvals"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [None, ["--yolo=false"], ["--yolo"], ["--yolo", "--trust"]])
+async def test_managed_cursor_trust_requires_requested_full_permissions(
+    tmp_path, monkeypatch, args
+):
+    captured = await _run_auto_create_cursor_terminal(
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        agent_spec=None,
+        terminal_launch_args=args,
+        managed="retry",
+    )
+    assert captured["spec"].args.count("--trust") == int(bool(args and "--yolo" in args))
+    assert captured["management_approvals"] == 0
 
 
 @pytest.mark.asyncio

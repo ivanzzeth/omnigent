@@ -3099,6 +3099,7 @@ async def _auto_create_cursor_terminal(
     trusted issue run, establish the scoped tool relay before starting Cursor.
     """
     from omnigent.harnesses.cursor_native.main import resolve_cursor_executable
+    from omnigent.harnesses.cursor_native.permissions import cursor_launch_args_enable_yolo
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 
     # Stamp the launch time before the TUI starts. cursor creates the chat's
@@ -3259,13 +3260,14 @@ async def _auto_create_cursor_terminal(
     # Register the cursor ``stop`` hook that captures per-turn token usage into
     # the bridge dir for the usage forwarder below (see cursor_native_usage).
     write_hooks_config(Path(workspace), bridge_dir)
-    if epoch:
-        # The management subprocess must not attest for the interactive TUI.
-        await asyncio.to_thread(approve_mcp_server_for_workspace, Path(workspace))
+    # Managed discovery must come from the TUI, not a management CLI preflight.
+    # --approve-mcps below lets that client approve its own server connection.
     cursor_command = resolve_cursor_executable()
     cursor_args = list(launch_config.terminal_launch_args or [])
     if "--approve-mcps" not in cursor_args:
         cursor_args.append("--approve-mcps")
+    if epoch and cursor_launch_args_enable_yolo(cursor_args) and "--trust" not in cursor_args:
+        cursor_args.append("--trust")
     # On cold resume, pass ``--resume <chatId>`` to cursor-agent so the TUI
     # reloads the prior conversation. The id was validated above; ``None`` on a
     # brand-new session, so no ``--resume`` is injected and cursor starts fresh.
@@ -3345,7 +3347,6 @@ async def _auto_create_cursor_terminal(
 
     from omnigent.harnesses.cursor_native.forwarder import supervise_cursor_forwarder
     from omnigent.harnesses.cursor_native.permissions import (
-        cursor_launch_args_enable_yolo,
         supervise_cursor_transcript_elicitations,
     )
     from omnigent.harnesses.cursor_native.usage import supervise_cursor_usage_forwarder

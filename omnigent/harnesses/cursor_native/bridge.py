@@ -33,6 +33,7 @@ import click
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.claude_native.bridge import (
     CURSOR_MCP_DISCOVERY_FILE,
+    CURSOR_MCP_EPOCH_ENV,
     _read_json_file,
     _write_json_file,
     cursor_issue_relay_id,
@@ -368,6 +369,10 @@ def build_mcp_config(
     sees it, while preserving Omnigent's own policy/elicitation gate.
     """
     python = python_executable or sys.executable
+    mcp_env = {"TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    # Cursor filters the TUI environment when starting MCP subprocesses.
+    if epoch := managed_mcp_epoch(bridge_dir):
+        mcp_env[CURSOR_MCP_EPOCH_ENV] = epoch
     return {
         "mcpServers": {
             _MCP_SERVER_NAME: {
@@ -381,9 +386,7 @@ def build_mcp_config(
                     str(bridge_dir),
                 ],
                 "autoApprove": list(_CURSOR_AUTO_APPROVE_TOOLS),
-                "env": {
-                    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-                },
+                "env": mcp_env,
             }
         }
     }
@@ -424,6 +427,9 @@ def write_mcp_config(
     cursor_dir = workspace / ".cursor"
     cursor_dir.mkdir(parents=True, exist_ok=True)
     path = cursor_dir / _MCP_CONFIG_FILE
+    # Management commands must not discover the new launch on behalf of its TUI.
+    if disable_conflicting_platform_mcp:
+        disable_conflicting_platform_mcp_for_workspace(workspace)
 
     # A hand-edited mcp.json can hold any JSON shape; discard non-dicts so a
     # malformed file can't crash the session launch.
@@ -445,8 +451,6 @@ def write_mcp_config(
     os.replace(tmp, path)
     enable_mcp_for_workspace(workspace)
     allow_mcp_tools_in_cli_config()
-    if disable_conflicting_platform_mcp:
-        disable_conflicting_platform_mcp_for_workspace(workspace)
     return path
 
 
@@ -1127,9 +1131,7 @@ def inject_user_message(
             raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
         # Let Escape/restored-draft churn finish before the readiness gate and
         # the large bracketed paste (Root: cold-resume PTY dropped paste head).
-        _wait_for_pane_settle(
-            owned_socket, owned_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S
-        )
+        _wait_for_pane_settle(owned_socket, owned_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S)
     if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
         raise RuntimeError("cursor_input_not_ready: composer did not become ready")
     if epoch:
