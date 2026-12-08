@@ -54,6 +54,8 @@ from omnigent.harnesses.cursor_native.bridge import capture_cursor_pane, send_cu
 # (one chat per workspace) and reads the live ``-wal`` state correctly.
 from omnigent.harnesses.cursor_native.forwarder import (
     _discover_store,
+    _iter_embedded_json_objects,
+    _pending_started_ms,
     _read_blob_rows,
     _read_state,
 )
@@ -403,87 +405,6 @@ def cursor_tool_call_elicitation_id(session_id: str, tool_call_id: str) -> str:
     """
     digest = hashlib.sha256(tool_call_id.encode("utf-8")).hexdigest()[:16]
     return f"elicit_cursor_{session_id}_{digest}"
-
-
-def _iter_embedded_json_objects(raw: bytes) -> list[dict[str, object]]:
-    """Extract top-level JSON objects embedded anywhere in a blob's raw bytes.
-
-    A pending tool call lives inside cursor's binary protobuf checkpoint frame
-    with the JSON message embedded (and binary protobuf before/after it), so a
-    whole-row ``json.loads`` fails. Decode as latin-1 (1 byte → 1 char, keeping
-    indices aligned; JSON is ASCII regardless) and brace-match each ``{`` while
-    tracking string state + escapes so braces inside strings don't miscount. A
-    candidate ``{`` in surrounding binary that fails to balance or parse is
-    skipped without abandoning the rest of the row.
-
-    :param raw: The raw ``blobs.data`` bytes.
-    :returns: Every successfully parsed JSON object (dicts only), in order.
-    """
-    text = raw.decode("latin-1")
-    objects: list[dict[str, object]] = []
-    i, n = 0, len(text)
-    while i < n:
-        # Only attempt at a plausible object opener: ``{`` then (whitespace) ``"``.
-        # Every message/part object we care about is keyed (``{"type"``, ``{"role"``,
-        # ``{"args":{"…``), so this skips the stray ``{`` bytes that pepper the
-        # surrounding binary protobuf — cheaply and without false starts.
-        if text[i] != "{":
-            i += 1
-            continue
-        k = i + 1
-        while k < n and text[k] in " \t\r\n":
-            k += 1
-        if k >= n or text[k] != '"':
-            i += 1
-            continue
-        depth = 0
-        in_str = False
-        esc = False
-        parsed_ok = False
-        j = i
-        while j < n:
-            ch = text[j]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-            elif ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        obj = json.loads(text[i : j + 1])
-                    except ValueError:
-                        obj = None
-                    if isinstance(obj, dict):
-                        objects.append(obj)
-                        parsed_ok = True
-                    break
-            j += 1
-        # Jump past the object ONLY when it parsed; a balanced-but-invalid span
-        # (a stray opener whose braces happened to balance around real JSON) must
-        # advance by one so the genuine object nested inside still gets scanned —
-        # otherwise a large binary checkpoint frame can swallow a real tool-call.
-        i = (j + 1) if parsed_ok else (i + 1)
-    return objects
-
-
-def _pending_started_ms(obj: dict[str, object]) -> int | None:
-    """Return ``providerOptions.cursor.pendingToolCallStartedAtMs`` or ``None``."""
-    provider = obj.get("providerOptions")
-    if not isinstance(provider, dict):
-        return None
-    cursor = provider.get("cursor")
-    if not isinstance(cursor, dict):
-        return None
-    marker = cursor.get("pendingToolCallStartedAtMs")
-    return marker if isinstance(marker, int) else None
 
 
 def read_cursor_pending_tool_calls(store_path: Path) -> list[CursorPendingToolCall]:
