@@ -29,9 +29,10 @@ from omnigent.inner.terminal import create_terminal_instance
 @pytest.mark.skipif(
     os.environ.get("OMNIGENT_E2E_CURSOR_NATIVE") != "1", reason="requires authenticated Cursor CLI"
 )
+@pytest.mark.parametrize("prefix", ["", "单行中文隔离验证，不访问生产，不使用其他工具。" * 24])
 @pytest.mark.asyncio
 async def test_real_tui_discovers_current_bridge_then_calls_fake_tool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
 ) -> None:
     cursor = resolve_cursor_executable()
     workspace = tmp_path / "workspace"
@@ -174,7 +175,7 @@ async def test_real_tui_discovers_current_bridge_then_calls_fake_tool(
                 bridge.inject_user_message,
                 directory,
                 content=(
-                    f"Call omnigent.lingxiao__issue_get once with issue_id {nonce}. "
+                    prefix + f"Call omnigent.lingxiao__issue_get once with issue_id {nonce}. "
                     "This is fake test data. Then reply with the returned nonce. "
                     "Do not use Shell or other tools."
                 ),

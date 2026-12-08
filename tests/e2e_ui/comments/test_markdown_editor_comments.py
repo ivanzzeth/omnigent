@@ -467,6 +467,8 @@ def test_repeated_word_keeps_selected_occurrence_after_reopen(
     assert saved[0]["anchor_content"] == phrase
 
     page.get_by_role("button", name=f"Close {fixture}", exact=True).first.click()
+    # Closing the last open tab hides the rail; reopen it to pick the file again.
+    open_right_rail(page)
     file_button.click()
     expect(editor).to_be_visible()
     check_highlight()
@@ -505,7 +507,8 @@ def test_mixed_structures_accumulated_comments_after_autosave(
     response = httpx.get(file_url, timeout=10)
     response.raise_for_status()
     serialized = response.json()["content"]
-    assert serialized.endswith("saved edit")
+    # The fixture ends with a newline, and saves keep it.
+    assert serialized.endswith("saved edit\n")
     assert serialized != content
     raw_positions = [match.start() for match in re.finditer("word", serialized)]
     pm_positions = editor.evaluate(

@@ -449,8 +449,27 @@ class TestInjectModelGate:
     unavailable id would press Enter against "No matches" and mis-select.
     """
 
+    @pytest.mark.parametrize(
+        ("model", "display_name", "pane"),
+        [
+            ("gpt-5.2", "GPT-5.2", f'{_IDLE}\nModels matching "gpt-5.2"\n →  GPT-5.2   High'),
+            (
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                f"{_IDLE}\n  → /model gemini-4-neon\n"
+                ' Models matching "gemini-4-neon"\n'
+                " →  Gemini 4 Neon            300K High (Tab to modify)",
+            ),
+        ],
+        ids=["picker-only", "composer-arrow-above-picker"],
+    )
     def test_presses_enter_when_picker_matches(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        display_name: str,
+        pane: str,
     ) -> None:
         """A landed filter ("Models matching") commits the selection with Enter."""
         bridge_dir = _prepare_bridge(tmp_path)
@@ -459,19 +478,17 @@ class TestInjectModelGate:
             "_live_cursor_model_options",
             lambda: pytest.fail("cached display name must avoid a second CLI listing"),
         )
-        captured = _install_fake_tmux(
-            monkeypatch, pane_captures=[f'{_IDLE}\nModels matching "gpt-5.2"\n →  GPT-5.2   High']
-        )
+        captured = _install_fake_tmux(monkeypatch, pane_captures=[pane])
         monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_a, **_k: None)
 
         cursor_native_bridge.inject_model_command(
             bridge_dir,
-            model="gpt-5.2",
-            expected_display_name="GPT-5.2",
+            model=model,
+            expected_display_name=display_name,
         )
 
         tails = _send_keys_calls(captured)
-        assert ["-t", _TARGET, "-l", "/model gpt-5.2"] in tails  # the filter command
+        assert ["-t", _TARGET, "-l", f"/model {model}"] in tails  # the filter command
         assert ["-t", _TARGET, "Enter"] in tails  # selection committed
         assert ["-t", _TARGET, "Escape"] not in tails  # no dismiss on a real match
 
@@ -579,6 +596,26 @@ def test_picker_row_matches_complete_display_label(
 ) -> None:
     """Variant suffixes are allowed, but longer-name prefixes are not."""
     assert cursor_native_bridge._picker_row_matches_display(row, display_name) is expected
+
+
+@pytest.mark.parametrize(
+    ("pane", "expected"),
+    [
+        ("→ /model model-a\n →  Model A   High", None),
+        ('→ /model model-a\nModels matching "model-a"\n   Model A', None),
+        ('→ /model model-a\nModels matching "model-a"\n →  Model A   High', "Model A   High"),
+        (
+            'Models matching "model-a"\n →  Model A\nModels matching "model-b"\n →  Model B',
+            "Model B",
+        ),
+    ],
+    ids=["no-header", "no-highlight-below-header", "composer-above-header", "last-header-wins"],
+)
+def test_picker_highlighted_row_reads_below_the_last_header(
+    pane: str, expected: str | None
+) -> None:
+    """Only a highlighted row under the latest picker header counts."""
+    assert cursor_native_bridge._picker_highlighted_row(pane) == expected
 
 
 class TestHooksConfig:
@@ -1364,3 +1401,127 @@ async def test_executor_completes_only_after_store_acceptance(tmp_path, monkeypa
     if not accepted:
         assert events[0].code == "cursor_delivery_unknown"
     assert sum("paste-buffer" in cmd for cmd in calls) == 1
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_single_line_reveal_requires_current_envelope(tmp_path, monkeypatch, fresh):
+    directory = _prepare_bridge(tmp_path)
+    content = "唯一开头请求匹配全部文字" + "中文填充" * 60 + "TAIL-UNIQUE-END"
+    tail = _IDLE + content[-40:]
+    receipt = f"<omnigent_input_receipt>{1:032x}</omnigent_input_receipt>"
+    head = _IDLE + content[:40] + (receipt if fresh else "stale")
+    captured = _install_fake_tmux(monkeypatch, pane_captures=[tail] * 4 + [head])
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_: None)
+    reason = "cursor_delivery_unknown" if fresh else "cursor_draft_unconfirmed"
+    with pytest.raises(RuntimeError, match=reason):
+        cursor_native_bridge.inject_user_message(directory, content=content, timeout_s=0.01)
+    assert sum("Up" in c for c in captured) == 2
+    assert not any("Home" in c for c in captured)
+    assert sum("Enter" in c for c in captured) == int(fresh)
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_small_viewport_reveals_receipt_before_accepting_full_native_input(
+    tmp_path, monkeypatch, fresh
+):
+    """Observed 80x24 TUI: Home is ignored; Up1 shows head, Up2 the receipt.
+
+    The real managed probe's one-line paragraph scrolled past its envelope.
+    Keep that observed viewport transition and the native-store confirmation,
+    with synthetic text instead of the probe's platform identifiers.
+    """
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    directory = _prepare_bridge(tmp_path)
+    content = "@test-operator " + "仅验证临时模拟数据与当前目录。" * 16 + "TAIL-UNIQUE-END"
+    store = tmp_path / "store.db"
+    _make_store(store, []).close()
+    fwd._write_state(directory, fwd._ForwardState(store_path=str(store)))
+
+    def accept():
+        with sqlite3.connect(store) as writer:
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("accepted", json.dumps(_user(_submitted_query(content)))),
+            )
+
+    calls = _install_fake_tmux(monkeypatch, pane_captures=[_IDLE], on_enter=accept)
+    receipt = f"<omnigent_input_receipt>{1:032x}</omnigent_input_receipt>"
+
+    def screen(*_):
+        if not any("paste-buffer" in command for command in calls):
+            return _IDLE
+        ups = sum("Up" in command for command in calls)
+        if ups == 0:
+            return _IDLE + content[-40:]
+        if ups == 1:
+            return _IDLE + content[:40]
+        return _IDLE + (receipt if fresh else "old receipt") + content[:40]
+
+    monkeypatch.setattr(cursor_native_bridge, "_capture_pane", screen)
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(cursor_native_bridge, "_PASTE_COMMIT_TIMEOUT_S", 0.02)
+    if fresh:
+        cursor_native_bridge.inject_user_message(directory, content=content, timeout_s=0.01)
+    else:
+        with pytest.raises(RuntimeError, match="cursor_draft_unconfirmed"):
+            cursor_native_bridge.inject_user_message(directory, content=content, timeout_s=0.01)
+    assert sum("Enter" in command for command in calls) == int(fresh)
+
+
+@pytest.mark.parametrize("case", ["recovers", "unavailable", "budget_spent"])
+def test_directory_refresh_before_submit_uses_original_readiness_budget(
+    tmp_path, monkeypatch, case
+):
+    from omnigent.harnesses.cursor_native import forwarder as fwd
+    from tests.test_cursor_native_forwarder import _make_store, _user
+
+    directory = _prepare_bridge(tmp_path)
+    monkeypatch.setattr(cursor_native_bridge, "_BRIDGE_ROOT", tmp_path)
+    cursor_native_bridge.begin_managed_mcp_startup(directory)
+    write_tmux_target(directory, socket_path=Path(_SOCK), tmux_target=_TARGET)
+    store = tmp_path / "store.db"
+    _make_store(store, []).close()
+    fwd._write_state(directory, fwd._ForwardState(store_path=str(store)))
+
+    def accept():
+        with sqlite3.connect(store) as writer:
+            writer.execute(
+                "INSERT INTO blobs VALUES (?, ?)",
+                ("accepted", json.dumps(_user(_submitted_query("hello marker")))),
+            )
+
+    calls = _install_fake_tmux(
+        monkeypatch, pane_captures=[_IDLE + " hello marker"], on_enter=accept
+    )
+    checks = 0
+    recovers = case == "recovers"
+    clock = [0.0]
+    if case == "budget_spent":
+        monkeypatch.setattr(cursor_native_bridge.time, "monotonic", lambda: clock[0])
+
+    def discovered(*_):
+        nonlocal checks
+        checks += 1
+        if checks == 1 and case == "budget_spent":
+            clock[0] = 1.0
+        return checks == 1 or (recovers and checks >= 3)
+
+    monkeypatch.setattr(cursor_native_bridge, "_managed_mcp_discovered", discovered)
+
+    def tick(_):
+        clock[0] += 0.01
+
+    monkeypatch.setattr(cursor_native_bridge.time, "sleep", tick)
+    if recovers:
+        cursor_native_bridge.inject_user_message(directory, content="hello marker", timeout_s=0.02)
+    else:
+        with pytest.raises(RuntimeError, match="cursor_mcp_discovery_timeout"):
+            cursor_native_bridge.inject_user_message(
+                directory, content="hello marker", timeout_s=0.02
+            )
+    assert checks == 2 if case == "budget_spent" else checks >= 3
+    assert sum("Enter" in command for command in calls) == int(recovers)
+    assert sum("paste-buffer" in command for command in calls) == 1
