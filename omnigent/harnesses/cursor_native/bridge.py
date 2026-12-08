@@ -1137,17 +1137,26 @@ def inject_user_message(
         _wait_for_pane_settle(owned_socket, owned_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S)
     if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
         raise RuntimeError("cursor_input_not_ready: composer did not become ready")
-    if epoch:
-        deadline = time.monotonic() + timeout_s
+    discovery_deadline: float | None = None
+
+    def wait_for_managed_discovery() -> None:
+        nonlocal discovery_deadline
+        if not epoch:
+            return
+        if discovery_deadline is None:
+            discovery_deadline = time.monotonic() + timeout_s
         while not _managed_mcp_discovered(bridge_dir, epoch):
             check_startup_owner()
             if not _session_alive(socket_path, tmux_target):
                 raise RuntimeError("cursor_mcp_stdio_exited: terminal exited during discovery")
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= discovery_deadline:
                 raise RuntimeError(
                     "cursor_mcp_discovery_timeout: no complete tools/list from Cursor"
                 )
             time.sleep(_POLL_INTERVAL_S)
+        check_startup_owner()
+
+    wait_for_managed_discovery()
     check_startup_owner()
     from omnigent.harnesses.cursor_native import forwarder
 
@@ -1199,20 +1208,25 @@ def inject_user_message(
                 ) and (not revealed or _needle_visible_in_pane(last_pane, envelope)):
                     confirmed = True
                     break
-                # A long single line scrolls its head out of the composer. Home
-                # reveals it without editing; require this attempt's receipt too.
+                # The small TUI viewport can hide the receipt and paragraph head.
+                # This widget ignores Home/readline keys. The paste contains the
+                # receipt, one paragraph and a trailing newline: two Up events
+                # reveal its head without editing or submitting it.
                 if (
                     not revealed
                     and len(content.splitlines()) == 1
                     and not _active_composer_fold_matches(last_pane)
                     and _needle_visible_in_pane(last_pane, content[-24:])
                 ):
-                    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Home")
+                    for _ in range(2):
+                        check_startup_owner()
+                        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Up")
+                        time.sleep(_POLL_INTERVAL_S)
                     revealed = True
                 time.sleep(_POLL_INTERVAL_S)
             if confirmed:
                 if revealed:
-                    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "End")
+                    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Down", "Down")
                 break
             if paste_attempt + 1 < paste_attempts and _partial_long_paste_visible(
                 last_pane, content, payload
@@ -1245,8 +1259,10 @@ def inject_user_message(
     except (OSError, RuntimeError) as exc:
         raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
     check_startup_owner()
-    if epoch and not _managed_mcp_discovered(bridge_dir, epoch):
-        raise RuntimeError("cursor_mcp_stdio_exited: discovery bridge no longer available")
+    # The directory can refresh while the draft is being inspected. Reuse the
+    # original absolute discovery deadline; do not reset its budget, submit to
+    # a stale directory, or replay the input when readiness is uncertain.
+    wait_for_managed_discovery()
     try:
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     except RuntimeError as exc:
