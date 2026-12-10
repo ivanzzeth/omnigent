@@ -297,6 +297,7 @@ from omnigent.server.schemas import (
     SessionSandboxStatusEvent,
     SessionStatusEvent,
     SessionSupersededEvent,
+    SessionTerminalActivityEvent,
     SessionTerminalPendingEvent,
     SessionTitleEvent,
     SessionTodosEvent,
@@ -3216,6 +3217,42 @@ def _publish_external_tool_output_delta(session_id: str, body: SessionEventInput
         delta=delta,
     )
     session_stream.publish(session_id, event.model_dump(exclude_none=True))
+
+
+def _publish_external_terminal_activity(session_id: str, body: SessionEventInput) -> None:
+    """Republish a quiet-background / pane progress pulse on the existing SSE edge.
+
+    :param session_id: Session/conversation identifier.
+    :param body: ``data.terminal_id`` required; optional ``data.status`` in
+        ``progress`` / ``completed`` / ``lost`` (default ``progress``).
+    """
+    from omnigent.server.routes._sessions.common import (
+        _EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES,
+    )
+
+    terminal_id = body.data.get("terminal_id")
+    if not isinstance(terminal_id, str) or not terminal_id:
+        raise OmnigentError(
+            "external_terminal_activity requires non-empty string data.terminal_id",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    raw_status = body.data.get("status", "progress")
+    if not isinstance(raw_status, str) or raw_status not in _EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES:
+        raise OmnigentError(
+            "external_terminal_activity data.status must be one of "
+            f"{sorted(_EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES)}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    event = SessionTerminalActivityEvent(
+        type="session.terminal.activity",
+        session_id=session_id,
+        terminal_id=terminal_id,
+    )
+    payload = event.model_dump(exclude_none=True)
+    # Seal status is additive for Core attribution; web badge ignores it.
+    if raw_status != "progress":
+        payload["status"] = raw_status
+    session_stream.publish(session_id, payload)
 
 
 def _publish_external_output_reasoning_delta(session_id: str, body: SessionEventInput) -> None:
@@ -12399,6 +12436,7 @@ __all__ = [
     "_publish_external_output_reasoning_delta",
     "_publish_external_output_text_delta",
     "_publish_external_tool_output_delta",
+    "_publish_external_terminal_activity",
     "_publish_input_consumed",
     "_publish_input_deny_terminal",
     "_publish_interrupted",

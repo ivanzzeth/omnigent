@@ -153,6 +153,7 @@ from omnigent.server.routes._sessions.common import (
     _EXTERNAL_SESSION_TODOS_TYPE,
     _EXTERNAL_SESSION_USAGE_TYPE,
     _EXTERNAL_SUBAGENT_START_TYPE,
+    _EXTERNAL_TERMINAL_ACTIVITY_TYPE,
     _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
     _INTERRUPT_TYPE,
@@ -217,6 +218,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_elicitation_resolved_to_ancestors,
     _publish_external_output_reasoning_delta,
     _publish_external_output_text_delta,
+    _publish_external_terminal_activity,
     _publish_external_tool_output_delta,
     _publish_input_deny_terminal,
     _publish_interrupted,
@@ -349,6 +351,7 @@ _TRANSIENT_AUDIT_EVENT_TYPES = frozenset(
         _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
         _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
         _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
+        _EXTERNAL_TERMINAL_ACTIVITY_TYPE,
         _EXTERNAL_SESSION_USAGE_TYPE,
     }
 )
@@ -1047,6 +1050,9 @@ def register_events_routes(
           steering a task.
         - ``"external_tool_output_delta"`` publishes transient output for
           an in-progress function call without persisting an item.
+        - ``"external_terminal_activity"`` republishes the existing
+          ``session.terminal.activity`` pulse (quiet background Shell
+          progress / seal) without persisting an item.
         - ``"external_output_reasoning_delta"`` publishes a transient
           ``response.reasoning_text.delta`` event (preceded by one
           ``response.reasoning.started`` when ``data.started`` is true)
@@ -1240,6 +1246,7 @@ def register_events_routes(
             _EXTERNAL_CONVERSATION_ITEM_TYPE,
             _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
             _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
+            _EXTERNAL_TERMINAL_ACTIVITY_TYPE,
             _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
             _EXTERNAL_SESSION_INTERRUPTED_TYPE,
             _EXTERNAL_SESSION_SUPERSEDED_TYPE,
@@ -2147,6 +2154,9 @@ def register_events_routes(
             return {"queued": False}
         if body.type == _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE:
             _publish_external_tool_output_delta(session_id, body)
+            return {"queued": False}
+        if body.type == _EXTERNAL_TERMINAL_ACTIVITY_TYPE:
+            _publish_external_terminal_activity(session_id, body)
             return {"queued": False}
         if body.type == _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE:
             _publish_external_output_reasoning_delta(session_id, body)

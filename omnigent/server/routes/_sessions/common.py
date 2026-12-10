@@ -100,6 +100,15 @@ _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE: str = "external_output_text_delta"
 _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE: str = "external_tool_output_delta"
 
 
+# Runner-observed terminal pane / quiet background Shell progress pulse.
+# Republished as the existing ``session.terminal.activity`` SSE edge.
+_EXTERNAL_TERMINAL_ACTIVITY_TYPE: str = "external_terminal_activity"
+
+_EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES: frozenset[str] = frozenset(
+    {"progress", "completed", "lost"}
+)
+
+
 _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE: str = "external_output_reasoning_delta"
 
 
@@ -571,6 +580,7 @@ _ALLOWED_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.keys()) |
     _EXTERNAL_CONVERSATION_ITEM_TYPE,
     _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
     _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
+    _EXTERNAL_TERMINAL_ACTIVITY_TYPE,
     _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
     _EXTERNAL_SESSION_INTERRUPTED_TYPE,
     _EXTERNAL_SESSION_SUPERSEDED_TYPE,
@@ -1168,6 +1178,8 @@ __all__ = [
     "_EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT",
     "_EXTERNAL_SUBAGENT_START_TYPE",
     "_EXTERNAL_TOOL_OUTPUT_DELTA_TYPE",
+    "_EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES",
+    "_EXTERNAL_TERMINAL_ACTIVITY_TYPE",
     "_FENCE_EXEMPT_EVENT_TYPES",
     "_FORK_HISTORY_NATIVE_HARNESSES",
     "_HARNESS_ELICITATION_REPARK_GRACE_S",
