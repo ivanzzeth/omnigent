@@ -952,13 +952,106 @@ def _decode_blob(data: object) -> dict[str, object] | None:
     return obj
 
 
+def _read_protobuf_varint(raw: bytes, index: int) -> tuple[int, int] | None:
+    """Read one protobuf varint. ``None`` when the span is truncated or oversized."""
+    value = 0
+    shift = 0
+    while index < len(raw) and shift < 64:
+        byte = raw[index]
+        index += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, index
+        shift += 7
+    return None
+
+
+def _protobuf_length_delimited_strings(raw: bytes) -> list[str]:
+    """UTF-8 text of top-level length-delimited protobuf fields, in order.
+
+    A resumed Cursor chat records the in-flight user turn as a protobuf
+    checkpoint before the plain JSON commit. Field 1 (key ``0x0a``) is the
+    paste itself: a varint length, the UTF-8 text, then trailing binary.
+    That row has no ``{"role"`` object, so ``json.loads`` never sees it.
+    Only the receipt matcher may treat the string as this attempt's prompt.
+    Mirroring it would duplicate the later JSON commit of the same turn.
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(raw):
+        key_span = _read_protobuf_varint(raw, index)
+        if key_span is None:
+            break
+        key, index = key_span
+        wire = key & 7
+        if wire == 0:
+            value_span = _read_protobuf_varint(raw, index)
+            if value_span is None:
+                break
+            _, index = value_span
+            continue
+        if wire == 1:
+            index += 8
+        elif wire == 5:
+            index += 4
+        elif wire == 2:
+            length_span = _read_protobuf_varint(raw, index)
+            if length_span is None:
+                break
+            length, index = length_span
+            end = index + length
+            if length < 0 or end > len(raw):
+                break
+            chunk = raw[index:end]
+            index = end
+            try:
+                found.append(chunk.decode("utf-8"))
+            except UnicodeDecodeError:
+                continue
+            continue
+        else:
+            break
+        if index > len(raw):
+            break
+    return found
+
+
+def _normalize_receipt_text(text: str) -> str:
+    """Same newline and edge cleanup the bridge applies to the submitted paste."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _protobuf_text_is_receipt(text: str, expected: str) -> bool:
+    """True when a checkpoint string is exactly this attempt's paste.
+
+    The JSON commit wraps the paste in ``<user_query>``. The checkpoint
+    stores the paste raw, sometimes with a trailing CR from the tmux buffer.
+    Either form identifies the attempt; a longer blob that merely contains
+    the receipt does not.
+    """
+    normalized = _normalize_receipt_text(text)
+    wanted = _normalize_receipt_text(expected)
+    if normalized == wanted:
+        return True
+    managed = _managed_user_query(normalized)
+    return managed is not None and managed == wanted
+
+
 def _matches_user_receipt(data: object, expected: str) -> bool:
     """Match a complete native submission independently of chat projection."""
     obj = _decode_blob(data)
-    if obj is None or obj.get("role") != "user":
+    if obj is not None:
+        if obj.get("role") != "user":
+            return False
+        content = obj.get("content")
+        query = _managed_user_query(_content_text(content))
+        return isinstance(content, list) and query == expected
+    if not isinstance(data, (bytes, bytearray)):
         return False
-    content = obj.get("content")
-    return isinstance(content, list) and _managed_user_query(_content_text(content)) == expected
+    return any(
+        _protobuf_text_is_receipt(text, expected)
+        for text in _protobuf_length_delimited_strings(bytes(data))
+    )
 
 
 def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _MirrorItem | None:
