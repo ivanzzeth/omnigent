@@ -148,6 +148,78 @@ class TestContentText:
         assert fwd._content_text({"weird": 1}) == ""
 
 
+def _protobuf_varint(value: int) -> bytes:
+    encoded = bytearray()
+    while True:
+        piece = value & 0x7F
+        value >>= 7
+        if value:
+            encoded.append(piece | 0x80)
+        else:
+            encoded.append(piece)
+            return bytes(encoded)
+
+
+def _protobuf_field_string(field_number: int, text: str, *, trailing: bytes = b"") -> bytes:
+    """Length-delimited protobuf field, plus the trailing bytes a checkpoint keeps."""
+    body = text.encode("utf-8")
+    key = (field_number << 3) | 2
+    return _protobuf_varint(key) + _protobuf_varint(len(body)) + body + trailing
+
+
+class TestProtobufUserReceipt:
+    """Cursor resume writes the paste as protobuf before any JSON user row.
+
+    Production run 01a2614e stored row 642 as field 1 (key 0x0a) plus trailing
+    binary. json.loads missed it, so the receipt wait raised
+    cursor_delivery_unknown even though Cursor had accepted the turn.
+    """
+
+    def test_field1_paste_matches_and_is_not_mirrored(self) -> None:
+        receipt = "<omnigent_input_receipt>" + ("ab" * 16) + "</omnigent_input_receipt>"
+        expected = f"{receipt}\n" + ("继续干活" * 30)
+        assert len(expected.encode()) > 127  # two-byte length, as in the live row
+        # tmux load-buffer stores a trailing CR; the bridge strips that from expected.
+        blob = _protobuf_field_string(1, expected + "\r", trailing=b"\xff\x00trailing")
+        assert fwd._matches_user_receipt(blob, expected) is True
+        assert fwd._blob_to_items(642, "checkpoint", blob, "cursor") == []
+
+    def test_wrapped_checkpoint_matches_same_attempt(self) -> None:
+        receipt = "<omnigent_input_receipt>" + ("cd" * 16) + "</omnigent_input_receipt>"
+        expected = f"{receipt}\ncontinue"
+        wrapped = f"<user_query>{expected}</user_query>"
+        blob = _protobuf_field_string(1, wrapped, trailing=b"\x00")
+        assert fwd._matches_user_receipt(blob, expected) is True
+
+    def test_different_receipt_and_longer_blob_do_not_match(self) -> None:
+        receipt = "<omnigent_input_receipt>" + ("ab" * 16) + "</omnigent_input_receipt>"
+        other = "<omnigent_input_receipt>" + ("ef" * 16) + "</omnigent_input_receipt>"
+        expected = f"{receipt}\ncontinue"
+        other_blob = _protobuf_field_string(1, f"{other}\ncontinue")
+        longer_blob = _protobuf_field_string(1, expected + "\nextra")
+        assert fwd._matches_user_receipt(other_blob, expected) is False
+        assert fwd._matches_user_receipt(longer_blob, expected) is False
+
+    def test_json_user_row_still_matches_only_the_list_form(self) -> None:
+        receipt = "<omnigent_input_receipt>" + ("11" * 16) + "</omnigent_input_receipt>"
+        expected = f"{receipt}\ncontinue"
+        wrapped = f"<user_query>{expected}</user_query>"
+        listed = json.dumps(_user(wrapped))
+        assert fwd._matches_user_receipt(listed, expected) is True
+        assert fwd._matches_user_receipt(listed.encode(), expected) is True
+        assert (
+            fwd._matches_user_receipt(json.dumps({"role": "user", "content": expected}), expected)
+            is False
+        )
+        assert (
+            fwd._matches_user_receipt(
+                json.dumps({"role": "assistant", "content": [{"type": "text", "text": wrapped}]}),
+                expected,
+            )
+            is False
+        )
+
+
 class TestBlobToItem:
     # _blob_to_item receives the raw blob payload (a JSON string, as stored).
     @staticmethod
