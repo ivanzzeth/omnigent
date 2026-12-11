@@ -50,6 +50,12 @@ from typing import cast
 import httpx
 
 from omnigent.harnesses.cursor_native import status as cursor_native_status
+from omnigent.harnesses.cursor_native.background_shells import (
+    BackgroundShellWatch,
+    observe_background_shell,
+    parse_background_shell,
+    terminal_resource_id,
+)
 from omnigent.harnesses.cursor_native.bridge import FORK_HISTORY_CLOSE_TAG, FORK_HISTORY_OPEN_TAG
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 
@@ -1174,6 +1180,29 @@ async def _post_conversation_item(
     resp.raise_for_status()
 
 
+async def _post_terminal_activity(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    shell_id: str,
+    status: str = "progress",
+) -> None:
+    """POST one ``external_terminal_activity`` pulse for a quiet background Shell.
+
+    The server republishes the existing ``session.terminal.activity`` SSE edge
+    so Core's idle gate can count real mtime/size progress without a parallel
+    ledger. ``completed`` / ``lost`` seal the background id for attribution.
+    """
+    data: dict[str, str] = {"terminal_id": terminal_resource_id(shell_id)}
+    if status != "progress":
+        data["status"] = status
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_terminal_activity", "data": data},
+    )
+    resp.raise_for_status()
+
+
 async def _post_external_compaction_status(
     client: httpx.AsyncClient, *, session_id: str, status: str
 ) -> None:
@@ -1329,6 +1358,9 @@ async def forward_cursor_store_to_session(
     fd_exhaustion_last_warn = 0.0
     pending_turn_end: int | None = None
     outcome_parse_failures = 0
+    # Quiet background Shells whose tool result already returned an async
+    # handle: short-window poll of terminals/<id>.txt for real progress.
+    background_shells: dict[str, BackgroundShellWatch] = {}
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
 
     def _persist_progress() -> None:
@@ -1498,6 +1530,13 @@ async def forward_cursor_store_to_session(
                                     )
                                 _advance_past_item(item, items, item_index)
                                 continue
+                            if item.item_type == "function_call_output":
+                                watch = parse_background_shell(
+                                    item.item_data.get("output"),
+                                    call_id=str(item.item_data.get("call_id") or ""),
+                                )
+                                if watch is not None and watch.shell_id not in background_shells:
+                                    background_shells[watch.shell_id] = watch
                             if item.item_type:
                                 try:
                                     await _post_conversation_item(
@@ -1569,6 +1608,37 @@ async def forward_cursor_store_to_session(
                             state=model_state,
                             model=observed_model,
                         )
+                        # Pulse only on real terminal-file progress; silence still
+                        # converges via Core idle (alive alone does not reset).
+                        if background_shells:
+                            sealed: list[str] = []
+                            for shell_id, watch in list(background_shells.items()):
+                                outcome = await asyncio.to_thread(
+                                    observe_background_shell, watch
+                                )
+                                if outcome is None:
+                                    continue
+                                try:
+                                    await _post_terminal_activity(
+                                        client,
+                                        session_id=session_id,
+                                        shell_id=shell_id,
+                                        status=outcome,
+                                    )
+                                except httpx.HTTPError:
+                                    _logger.warning(
+                                        "cursor background terminal activity POST failed; "
+                                        "session=%s shell_id=%s status=%s",
+                                        session_id,
+                                        shell_id,
+                                        outcome,
+                                        exc_info=True,
+                                    )
+                                    continue
+                                if outcome in {"completed", "lost"}:
+                                    sealed.append(shell_id)
+                            for shell_id in sealed:
+                                background_shells.pop(shell_id, None)
                 # Deliver the hook outcome after its transcript, even without a
                 # bound store. Failed posts retain this snapshot for the next poll.
                 if not retrying_items and pending_turn_end is not None:
