@@ -16,6 +16,7 @@ from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+from starlette.websockets import WebSocket
 
 from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
@@ -536,6 +537,46 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(2.0))
+
+
+async def test_host_tunnel_hung_close_still_drops_the_registration(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A close handshake that never finishes must not leave the host registered.
+
+    The production failure was a live socket with a frozen ``updated_at``:
+    the ping loop had entered ``ws.close()``, websockets waited forever for
+    the peer close frame, and teardown (deregister plus offline) never ran.
+    """
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
+    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
+    monkeypatch.setattr(tunnel_mod, "_DISCONNECT_CLEANUP_TIMEOUT_S", 0.05)
+    app, registry, store = host_app
+    original_close = WebSocket.close
+
+    async def hang_close(self: WebSocket, code: int = 1000, reason: str | None = None) -> None:
+        if code == 4003:
+            await asyncio.Event().wait()
+        await original_close(self, code, reason)
+
+    monkeypatch.setattr(WebSocket, "close", hang_close)
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-hung-close")
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            await _wait_deregistered(registry, _HOST_ID)
+            await _wait_offline(store, _HOST_ID)
+            await comm.wait()
+        assert registry.get(_HOST_ID) is None
+        assert not store.is_online(_HOST_ID)
+    finally:
+        with contextlib.suppress(Exception):
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        with contextlib.suppress(asyncio.TimeoutError):
+            await comm.wait(timeout=budget(2.0))
 
 
 async def test_host_close_retains_blocked_send_before_cleanup(
