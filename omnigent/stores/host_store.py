@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, update
+from sqlalchemy import Engine, and_, case, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -767,7 +767,9 @@ class HostStore:
         :param host_id: Host identifier, e.g.
             ``"host_a1b2c3d4..."``.
         :param managed_token: Credential accepted when this tunnel connected.
-            Guards against renewing a revoked or replaced sandbox generation.
+            Guards against renewing a revoked or replaced credential. An
+            execution-connection machine has this token and no sandbox; a
+            managed sandbox still has to match its live sandbox generation.
         :param token_ttl_s: Provider's validity window when renewal is due.
             ``None`` persists only liveness, keeping the existing expiry.
         :param observed_at: Timestamp captured before dispatching the heartbeat.
@@ -790,15 +792,28 @@ class HostStore:
                 .values(updated_at=updated_at)
             )
             if managed_token is not None:
+                # External machines (execution connections) carry a launch
+                # token and null sandbox columns. Connect already accepts
+                # that shape; requiring both sandbox columns here matches
+                # zero rows, so the tunnel stays up while liveness freezes.
+                # A real sandbox still has to be the live generation.
                 statement = statement.where(
                     SqlHost.token_hash == hash_host_launch_token(managed_token),
                     SqlHost.token_expires_at.is_not(None),
                     SqlHost.status == encode_host_status("online"),
-                    SqlHost.sandbox_provider.is_not(None),
-                    SqlHost.sandbox_id.is_not(None),
                     or_(
-                        SqlHost.terminating_sandbox_id.is_(None),
-                        SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,
+                        and_(
+                            SqlHost.sandbox_provider.is_(None),
+                            SqlHost.sandbox_id.is_(None),
+                        ),
+                        and_(
+                            SqlHost.sandbox_provider.is_not(None),
+                            SqlHost.sandbox_id.is_not(None),
+                            or_(
+                                SqlHost.terminating_sandbox_id.is_(None),
+                                SqlHost.terminating_sandbox_id != SqlHost.sandbox_id,
+                            ),
+                        ),
                     ),
                 )
                 if token_ttl_s is not None:

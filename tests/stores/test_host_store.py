@@ -969,6 +969,125 @@ def test_managed_heartbeat_rejects_invalid_renewal(
         )
 
 
+def test_heartbeat_refreshes_token_authenticated_machine_without_sandbox(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claimed execution connection has a launch token and no sandbox.
+
+    Connect already accepts that row. Heartbeat must move ``updated_at`` too;
+    requiring both sandbox columns matches zero rows and the tunnel ages out
+    while the socket stays up.
+    """
+    host_id = uuid.uuid4().hex
+    token = "machine-launch-token"
+    expires_at = now_epoch() + 3600
+    host_store.register_managed_host(
+        host_id=host_id,
+        name="lx-laptop",
+        user_id="alice@example.com",
+        token=token,
+        provider=None,
+        sandbox_id=None,
+        token_expires_at=expires_at,
+    )
+    connected = host_store.upsert_on_connect(
+        host_id, "lx-laptop", "alice@example.com", managed_token=token
+    )
+    seen_at = connected.updated_at + 40
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: seen_at)
+
+    host_store.heartbeat(host_id, managed_token=token)
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlHost, (current_workspace_id(), host_id))
+        assert row is not None
+        assert row.sandbox_id is None
+        assert row.sandbox_provider is None
+        assert row.updated_at == seen_at
+        assert row.token_expires_at == expires_at
+
+
+def test_heartbeat_rejects_wrong_token_on_machine_without_sandbox(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A revoked or replaced launch token must not keep the machine fresh."""
+    host_id = uuid.uuid4().hex
+    token = "machine-launch-token"
+    host_store.register_managed_host(
+        host_id=host_id,
+        name="lx-laptop-revoked",
+        user_id="alice@example.com",
+        token=token,
+        provider=None,
+        sandbox_id=None,
+        token_expires_at=now_epoch() + 3600,
+    )
+    connected = host_store.upsert_on_connect(
+        host_id, "lx-laptop-revoked", "alice@example.com", managed_token=token
+    )
+    monkeypatch.setattr(
+        "omnigent.stores.host_store.now_epoch", lambda: connected.updated_at + 40
+    )
+
+    host_store.heartbeat(host_id, managed_token="other-token")
+    host_store.revoke_launch_token(host_id)
+    revoked_at = host_store.get_host(host_id)
+    assert revoked_at is not None
+    monkeypatch.setattr(
+        "omnigent.stores.host_store.now_epoch", lambda: revoked_at.updated_at + 40
+    )
+    host_store.heartbeat(host_id, managed_token=token)
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlHost, (current_workspace_id(), host_id))
+        assert row is not None
+        assert row.token_hash is None
+        assert row.updated_at == revoked_at.updated_at
+
+
+def test_managed_heartbeat_skips_sandbox_row_missing_its_id(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider-backed row with no sandbox id is detached, not a user machine."""
+    host_id = uuid.uuid4().hex
+    token = "sandbox-launch-token"
+    host_store.register_managed_host(
+        host_id=host_id,
+        name="detached-sandbox",
+        user_id="alice@example.com",
+        token=token,
+        provider="kubernetes",
+        sandbox_id="sandbox",
+        token_expires_at=now_epoch() + 3600,
+    )
+    connected = host_store.upsert_on_connect(
+        host_id, "detached-sandbox", "alice@example.com", managed_token=token
+    )
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlHost, (current_workspace_id(), host_id))
+        assert row is not None
+        row.sandbox_id = None
+        session.commit()
+    monkeypatch.setattr(
+        "omnigent.stores.host_store.now_epoch", lambda: connected.updated_at + 40
+    )
+
+    host_store.heartbeat(host_id, managed_token=token)
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlHost, (current_workspace_id(), host_id))
+        assert row is not None
+        assert row.sandbox_id is None
+        assert row.sandbox_provider == "kubernetes"
+        assert row.updated_at == connected.updated_at
+
+
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
     """
     Verify is_online is True for an online host seen just now.
