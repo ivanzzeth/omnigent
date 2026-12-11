@@ -1558,8 +1558,20 @@ async def _ping_loop(
                     **diagnostics,
                 ),
             )
-            with contextlib.suppress(RuntimeError):
-                await ws.close(code=4003, reason="ping timeout")
+            # websockets' close waits for the peer's close frame. A peer that
+            # never answers used to pin this task inside that wait, so the
+            # handler never deregistered the host or froze its last-seen time
+            # while the replica kept the socket. Bound the wait, then let
+            # teardown drop the registration; the server closes the TCP
+            # connection when this handler returns and the host reconnects.
+            with anyio.move_on_after(_DISCONNECT_CLEANUP_TIMEOUT_S) as close_scope:
+                with contextlib.suppress(RuntimeError):
+                    await ws.close(code=4003, reason="ping timeout")
+            if close_scope.cancel_called:
+                _logger.warning(
+                    "Host %s close handshake did not finish; dropping the tunnel",
+                    host_id,
+                )
             return
         # Keep persistence off this task: a slow/failing store must not delay
         # the application ping or terminate the socket route.
