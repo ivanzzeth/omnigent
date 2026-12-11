@@ -17,6 +17,34 @@ _logger = logging.getLogger(__name__)
 HELLO_TIMEOUT_S = 30.0
 
 
+def abandon_websocket_close(ws: WebSocket, *, code: int, reason: str) -> None:
+    """Send a close frame without waiting for the peer.
+
+    ``websockets``' ``close()`` swallows ``CancelledError`` and then awaits
+    ``asyncio.shield(close_connection_task)``. A timeout around ``ws.close()``
+    therefore never returns: the ping task stays inside that wait, the tunnel
+    handler never deregisters, and the peer's last-seen time freezes while the
+    socket stays up. The close runs on its own task. The caller returns, the
+    handler tears the tunnel down, and the server aborts TCP, which is what
+    unblocks the shielded wait.
+    """
+    task = asyncio.create_task(
+        _close_without_waiting(ws, code=code, reason=reason),
+        name=f"ws-close-{code}",
+    )
+    task.add_done_callback(_consume_abandoned_close)
+
+
+async def _close_without_waiting(ws: WebSocket, *, code: int, reason: str) -> None:
+    with contextlib.suppress(Exception):
+        await ws.close(code=code, reason=reason)
+
+
+def _consume_abandoned_close(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 async def receive_tunnel_hello(
     ws: WebSocket, *, peer_kind: Literal["host", "runner"], peer_id: str
 ) -> str | None:

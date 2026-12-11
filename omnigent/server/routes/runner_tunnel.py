@@ -57,17 +57,13 @@ from omnigent.server import managed_host_keepalive, session_live_state, shutdown
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import require_user
-from omnigent.server.tunnel_handshake import receive_tunnel_hello
+from omnigent.server.tunnel_handshake import abandon_websocket_close, receive_tunnel_hello
 
 _logger = logging.getLogger(__name__)
 
 SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
-# Same bound as the host tunnel: a peer that never answers the close frame
-# must not pin the ping task, or the runner stays registered with a frozen
-# liveness timestamp.
-_CLOSE_HANDSHAKE_TIMEOUT_S = 5.0
 RUNNER_ID_MISMATCH_CLOSE_CODE = 4004
 _RUNNER_RECOVERY_SLOW_SEC = 30.0
 # WebSocket close codes a runner sends on purpose: 1000 normal, 1001 going away.
@@ -1145,18 +1141,9 @@ async def _ping_loop(
                 ),
             )
             registry.record_close(session, code=4003, reason="ping timeout")
-            try:
-                await asyncio.wait_for(
-                    ws.close(code=4003, reason="ping timeout"),
-                    timeout=_CLOSE_HANDSHAKE_TIMEOUT_S,
-                )
-            except RuntimeError:
-                _logger.debug("Runner %s websocket already closed during ping timeout", runner_id)
-            except TimeoutError:
-                _logger.warning(
-                    "Runner %s close handshake did not finish; dropping the tunnel",
-                    runner_id,
-                )
+            # Same constraint as the host tunnel: awaiting ws.close() sticks
+            # on websockets' shielded TCP wait, so the ping task never returns.
+            abandon_websocket_close(ws, code=4003, reason="ping timeout")
             return
         # Still within the liveness window — refresh the row so the
         # freshness gate keeps the runner in the online set cross-replica.

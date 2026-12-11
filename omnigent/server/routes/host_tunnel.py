@@ -30,7 +30,12 @@ import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-from omnigent.db.db_models import InvalidUuidError, uuid_to_bytes
+from omnigent.db.db_models import (
+    InvalidUuidError,
+    current_workspace_id,
+    uuid_to_bytes,
+    workspace_scope,
+)
 from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
@@ -99,7 +104,7 @@ from omnigent.server.host_registry import (
     deliver_workspace_reply,
     update_harness_accounts,
 )
-from omnigent.server.tunnel_handshake import receive_tunnel_hello
+from omnigent.server.tunnel_handshake import abandon_websocket_close, receive_tunnel_hello
 from omnigent.stores.host_store import HostStore
 
 if TYPE_CHECKING:
@@ -531,8 +536,11 @@ def create_host_tunnel_router(
                     name=f"host-sender:{host_id}",
                 )
                 heartbeat_requested = asyncio.Event()
-                if managed_token_ttl_s is not None:
-                    heartbeat_requested.set()
+                # The connect upsert is the only liveness write until the
+                # first ping interval. Write once immediately, into the
+                # workspace this socket was registered under, so a ping loop
+                # that later sticks cannot leave a live socket looking offline.
+                heartbeat_requested.set()
                 heartbeat_task = asyncio.create_task(
                     _heartbeat_loop(
                         heartbeat_requested,
@@ -541,6 +549,7 @@ def create_host_tunnel_router(
                         connection_id=frame.connection_id,
                         managed_token=managed_token,
                         token_ttl_s=managed_token_ttl_s,
+                        workspace_id=conn.workspace_id,
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
@@ -1436,12 +1445,33 @@ async def _heartbeat_loop(
     connection_id: str | None = None,
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
+    workspace_id: int | None = None,
 ) -> None:
-    """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
+    """Persist liveness off the ping loop; renew tokens halfway through their TTL.
+
+    ``workspace_id`` is the partition captured when the socket was registered.
+    The worker thread must not trust the ambient context: a write into the
+    default workspace matches no row and leaves ``updated_at`` frozen.
+    """
+    bound_workspace = current_workspace_id() if workspace_id is None else workspace_id
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
     heartbeat_cancelled = threading.Event()
+
+    def persist() -> None:
+        with workspace_scope(bound_workspace):
+            if managed_token is not None:
+                host_store.heartbeat(
+                    host_id,
+                    managed_token=managed_token,
+                    token_ttl_s=renewal_ttl_s,
+                    observed_at=now_epoch(),
+                    cancelled=heartbeat_cancelled.is_set,
+                )
+            else:
+                host_store.heartbeat(host_id)
+
     while True:
         await requested.wait()
         requested.clear()
@@ -1450,17 +1480,7 @@ async def _heartbeat_loop(
         renewal_ttl_s = token_ttl_s if renewal_started_at >= next_token_renewal_at else None
         try:
             # A late managed heartbeat must still match its live credential.
-            if managed_token is not None:
-                await asyncio.to_thread(
-                    host_store.heartbeat,
-                    host_id,
-                    managed_token=managed_token,
-                    token_ttl_s=renewal_ttl_s,
-                    observed_at=now_epoch(),
-                    cancelled=heartbeat_cancelled.is_set,
-                )
-            else:
-                await asyncio.to_thread(host_store.heartbeat, host_id)
+            await asyncio.to_thread(persist)
         except asyncio.CancelledError:
             heartbeat_cancelled.set()
             raise
@@ -1558,20 +1578,10 @@ async def _ping_loop(
                     **diagnostics,
                 ),
             )
-            # websockets' close waits for the peer's close frame. A peer that
-            # never answers used to pin this task inside that wait, so the
-            # handler never deregistered the host or froze its last-seen time
-            # while the replica kept the socket. Bound the wait, then let
-            # teardown drop the registration; the server closes the TCP
-            # connection when this handler returns and the host reconnects.
-            with anyio.move_on_after(_DISCONNECT_CLEANUP_TIMEOUT_S) as close_scope:
-                with contextlib.suppress(RuntimeError):
-                    await ws.close(code=4003, reason="ping timeout")
-            if close_scope.cancel_called:
-                _logger.warning(
-                    "Host %s close handshake did not finish; dropping the tunnel",
-                    host_id,
-                )
+            # Do not await ws.close(). websockets shields the TCP-close wait
+            # and swallows cancellation, so a timeout around that call never
+            # returns and this task never lets the handler deregister the host.
+            abandon_websocket_close(ws, code=4003, reason="ping timeout")
             return
         # Keep persistence off this task: a slow/failing store must not delay
         # the application ping or terminate the socket route.
