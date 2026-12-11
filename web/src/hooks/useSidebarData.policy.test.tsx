@@ -11,7 +11,11 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import type { SessionFilter } from "@/lib/sessionFilterPreferences";
-import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import {
+  clearRecentlyCreated,
+  markRecentlyCreated,
+  PINNED_LABEL_KEY,
+} from "@/lib/sessionListCache";
 import { sessionRowsPage, type ScopeCacheData } from "@/lib/sidebarData";
 import type { Session } from "@/lib/types";
 import type * as IdentityModule from "@/lib/identity";
@@ -22,7 +26,12 @@ import {
   useConversations,
   type Conversation,
 } from "./useConversations";
-import { SidebarDataProvider, useSidebarData, useSidebarView } from "./useSidebarData";
+import {
+  SidebarDataProvider,
+  useSidebarData,
+  useSidebarView,
+  type SidebarListQuery,
+} from "./useSidebarData";
 import { useArchivedSessions } from "./useScopeCache";
 import { useDirectorySessions } from "./useDirectorySessions";
 
@@ -88,7 +97,9 @@ beforeEach(() => {
   view = "mine";
   mounted = true;
   config = { ...sidebarConfig, inboxIncludesShared: false, pinsIncludeShared: false };
-  client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  client = new QueryClient({
+    defaultOptions: { queries: { retry: false, retryDelay: 0, gcTime: Infinity } },
+  });
   fetchMock.mockReset().mockImplementation(async (url: string) => {
     const p = params(url);
     const shared = p.get("visibility") === "shared";
@@ -112,6 +123,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   localStorage.clear();
+  clearRecentlyCreated();
+  vi.restoreAllMocks();
   cleanup();
   client.clear();
   vi.useRealTimers();
@@ -530,6 +543,269 @@ it("gates Created ordering and separates its pagination from Updated caches", as
   expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).ordering).toBe("updated");
 });
 
+it.each([false, true])(
+  "clears destination sort snapshots while folders, pins and Archived reload (archived folder: %s)",
+  async (archivedFolder) => {
+    groupingUi = true;
+    view = "all";
+    client.setQueryDefaults(["project-sessions"], { staleTime: 30_000 });
+    let updatedAt = 100;
+    let release!: () => void;
+    let pending = Promise.resolve();
+    fetchMock.mockImplementation(async (url: string) => {
+      await pending;
+      const p = params(url);
+      const next: Conversation = {
+        ...row(p.get("visibility") ?? "mine", p.get("visibility") === "shared"),
+        updated_at: updatedAt,
+        archived: p.get("visibility") === "archived" || p.get("include_archived") === "true",
+        labels: p.has("pinned") ? { [PINNED_LABEL_KEY]: "1" } : {},
+      };
+      return response([next]);
+    });
+    const { result } = renderHook(
+      () => {
+        const sidebar = useSidebarData();
+        const folder = useProjectSessions("folder", true, sidebar.sortBy, archivedFolder);
+        const archived = useArchivedSessions(true, sidebar.sortBy);
+        return { ...sidebar, folder, archived };
+      },
+      { wrapper },
+    );
+    const timestamps = () => [
+      ...[
+        result.current.mine,
+        result.current.shared,
+        result.current.folder,
+        result.current.archived,
+      ].map((query) => query.data?.pages[0].data[0]?.updated_at),
+      result.current.pinned.data?.conversations[0]?.updated_at,
+    ];
+    await waitFor(() => expect(timestamps()).toEqual([100, 100, 100, 100, 100]));
+    act(() => result.current.updateView({ ordering: "created" }));
+    await waitFor(() => expect(timestamps()).toEqual([100, 100, 100, 100, 100]));
+    updatedAt = 200;
+    await act(async () => {
+      await result.current.all.refetch?.();
+    });
+    await waitFor(() => expect(result.current.mine.data?.pages[0].data[0].updated_at).toBe(200));
+    expect(
+      client.getQueryData<ScopeCacheData>(["conversations", "", false, null, "mine"])?.pages[0]
+        .data[0].updated_at,
+    ).toBe(100);
+
+    const unrelatedKey = ["conversations", "search", false];
+    const unrelatedData = {
+      pages: [sessionRowsPage([row("search-result")])],
+      pageParams: [undefined],
+    };
+    client.setQueryData(unrelatedKey, unrelatedData);
+    pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fetchMock.mockClear();
+    act(() => result.current.updateView({ ordering: "updated" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(6));
+    expect(timestamps()).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    expect(
+      [
+        result.current.mine,
+        result.current.shared,
+        result.current.folder,
+        result.current.archived,
+        result.current.pinned,
+      ].every((query) => query.isLoading),
+    ).toBe(true);
+    expect(client.getQueryData(unrelatedKey)).toBe(unrelatedData);
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(timestamps()).toEqual([200, 200, 200, 200, 200]));
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock.mock.calls.every(([url]) => params(url).get("sort_by") === "updated_at")).toBe(
+      true,
+    );
+    expect(
+      client.getQueryState(["conversations", "", false, null, "mine", "created_at"])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      client.getQueryState(["project-sessions", "folder", "created_at", archivedFolder])
+        ?.isInvalidated,
+    ).toBe(true);
+
+    updatedAt = 300;
+    pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fetchMock.mockClear();
+    act(() => result.current.updateView({ ordering: "created" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(6));
+    expect(timestamps()).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    await act(async () => {
+      release();
+    });
+    await waitFor(() => expect(timestamps()).toEqual([300, 300, 300, 300, 300]));
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    fetchMock.mockClear();
+    act(() => result.current.updateView({ ordering: "created", grouping: "status" }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps Custom on its base's caches and saves cutoff-second arrivals through storage failures", async () => {
+  groupingUi = true;
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
+  fetchMock.mockClear();
+  const custom = { base: "updated", since: 100, ids: ["mine"] } as const;
+  act(() => result.current.updateView({ ordering: "custom", custom }));
+  expect(result.current.sortBy).toBe("updated_at");
+  expect(result.current.customOrder?.positions.get("mine")).toBe(0);
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  // Same-second history stays below; a session this tab saw created then is new.
+  const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Quota exceeded", "QuotaExceededError");
+  });
+  const arrival = { ...row("arrival"), created_at: 100 };
+  markRecentlyCreated(arrival);
+  act(() =>
+    client.setQueryData<ScopeCacheData>(["conversations", "", false, null, "mine"], (data) => ({
+      ...data!,
+      pages: [sessionRowsPage([arrival, { ...row("history"), created_at: 100 }, row("mine")])],
+    })),
+  );
+  await waitFor(() => expect(result.current.view.custom?.ids).toEqual(["arrival", "mine"]));
+  expect(result.current.loadedRows.map((r) => r.id)).toContain("history");
+  expect(setItem).toHaveBeenCalled();
+  setItem.mockRestore();
+  // Loading more history, including the cutoff second, never writes the preference.
+  const writes = vi.spyOn(Storage.prototype, "setItem");
+  act(() =>
+    client.setQueryData<ScopeCacheData>(["conversations", "", false, null, "mine"], (data) => ({
+      ...data!,
+      pages: [...data!.pages, sessionRowsPage([row("older"), { ...row("tie"), created_at: 100 }])],
+    })),
+  );
+  await waitFor(() => expect(result.current.loadedRows.map((r) => r.id)).toContain("tie"));
+  expect(writes).not.toHaveBeenCalled();
+  expect(result.current.view.custom?.ids).toEqual(["arrival", "mine"]);
+  act(() => result.current.updateView({ ordering: "created" }));
+  expect(result.current.sortBy).toBe("created_at");
+  act(() => result.current.updateView({ ordering: "custom" }));
+  expect(result.current.sortBy).toBe("updated_at");
+  expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).custom.ids).toEqual([
+    "arrival",
+    "mine",
+  ]);
+});
+
+it("keeps authoritative All rows across Shared grouping changes", async () => {
+  view = "all";
+  config = { ...config, inboxIncludesShared: true };
+  // A page of newer own sessions with more to load, and one older shared session.
+  fetchMock.mockImplementation(async (url: string) => {
+    const p = params(url);
+    if (p.has("pinned")) return response([]);
+    if (p.get("visibility") === "all")
+      return response([row("mine"), { ...row("shared-older", true), updated_at: 50 }]);
+    return p.get("visibility") === "shared"
+      ? response([{ ...row("shared-older", true), updated_at: 50 }])
+      : response([row("mine")], true);
+  });
+  const ids = (query: SidebarListQuery) => query.data?.pages[0]?.data.map((r) => r.id);
+  const { result, rerender } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.shared.isSuccess).toBe(true));
+  // The flag-off sidebar mixes both scopes into one list, which stops at Mine's tail.
+  expect(ids(result.current.all)).toEqual(["mine", "shared-older"]);
+  groupingUi = true;
+  rerender();
+  expect(result.current.splitShared).toBe(true);
+  expect(ids(result.current.all)).toEqual(["mine", "shared-older"]);
+  // The Inbox still lists both scopes together.
+  expect(ids(result.current.inbox)).toEqual(["mine"]);
+  // Grouping folds Shared into the groups, so All is one mixed list again.
+  act(() => result.current.updateView({ grouping: "status" }));
+  expect(result.current.splitShared).toBe(false);
+  expect(ids(result.current.all)).toEqual(["mine", "shared-older"]);
+});
+
+it("loads Core-only read sessions through native All, dev folder pagination and search", async () => {
+  identity.viewerId = "alice";
+  const mine = { ...row("personal"), owner: "alice" };
+  const shared = { ...row("shared", true), owner: "bob" };
+  const readOnly = { ...row("issue-310", true), owner: "service", project_id: "dev-id" };
+  const other = { ...readOnly, id: "other-project", project_id: "other-id" };
+  const archived = { ...readOnly, id: "archived", archived: true };
+  fetchMock.mockImplementation(async (url: string) => {
+    const p = params(url);
+    if (p.has("pinned")) return response([]);
+    if (p.get("visibility") === "mine") return response([mine]);
+    if (p.get("visibility") === "shared") return response([shared]);
+    expect(p.get("visibility")).toBe("all");
+    if (p.get("search_query")) return response([readOnly]);
+    if (p.get("project") === "dev")
+      return response(p.has("after") ? [readOnly] : [mine], !p.has("after"));
+    return response(p.has("after") ? [readOnly, archived] : [mine, shared, other], !p.has("after"));
+  });
+  const { result, rerender } = renderHook(
+    () => {
+      const sidebar = useSidebarData();
+      const folder = useProjectSessions("dev", view === "all", sidebar.sortBy, false, "all");
+      const search = useConversations("310", false, { enabled: view === "all" }, "dev", "all");
+      return { sidebar, folder, search };
+    },
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.sidebar.mine.isSuccess).toBe(true));
+  expect(listCalls("all")).toHaveLength(0);
+  view = "all";
+  rerender();
+  await waitFor(() => expect(result.current.sidebar.all.data).toBeDefined());
+  await waitFor(() => expect(result.current.folder.isSuccess).toBe(true));
+  await waitFor(() => expect(result.current.search.isSuccess).toBe(true));
+  await act(async () => {
+    await result.current.sidebar.all.fetchNextPage();
+    await result.current.folder.fetchNextPage();
+  });
+  await waitFor(() =>
+    expect(
+      result.current.sidebar.all.data?.pages.flatMap((page) => page.data).map((r) => r.id),
+    ).toContain("issue-310"),
+  );
+  expect(
+    result.current.sidebar.all.data?.pages.flatMap((page) => page.data).map((r) => r.id),
+  ).not.toContain("archived");
+  expect(result.current.folder.data?.pages.flatMap((page) => page.data).map((r) => r.id)).toEqual([
+    "personal",
+    "issue-310",
+  ]);
+  expect(result.current.search.data?.pages[0].data).toEqual([readOnly]);
+  expect(result.current.sidebar.mine.data?.pages[0].data).toEqual([mine]);
+  expect(result.current.sidebar.shared.data?.pages[0].data).toEqual([shared]);
+  expect(result.current.sidebar.inboxRows.map((r) => r.id)).toEqual(["personal"]);
+  const page = listCalls("all").find(
+    ([url]) => params(url).get("project") === "dev" && params(url).has("after"),
+  );
+  expect(params(page![0]).get("after")).toBe("personal");
+  view = "mine";
+  rerender();
+  expect(result.current.sidebar.watchedIds).not.toContain("issue-310");
+});
+
+it("watches accessible folder rows on Mine without adding them to Inbox", async () => {
+  identity.viewerId = "alice";
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
+  const readOnly = { ...row("managed-read", true), owner: "service", project_id: "dev" };
+  await act(async () => result.current.registerFolder("dev", [readOnly], "all"));
+  expect(result.current.watchedIds).toContain("managed-read");
+  expect(result.current.inboxRows.map((r) => r.id)).not.toContain("managed-read");
+  expect(listCalls("all")).toHaveLength(0);
+  await act(async () => result.current.registerFolder("dev", null));
+  expect(result.current.watchedIds).not.toContain("managed-read");
+});
+
 it("clears destination sort snapshots while folders, pins and Archived reload", async () => {
   groupingUi = true;
   view = "all";
@@ -613,9 +889,9 @@ it("clears destination sort snapshots while folders, pins and Archived reload", 
   expect(
     client.getQueryState(["conversations", "", false, null, "mine", "created_at"])?.isInvalidated,
   ).toBe(true);
-  expect(client.getQueryState(["project-sessions", "folder", "created_at"])?.isInvalidated).toBe(
-    true,
-  );
+  expect(
+    client.getQueryState(["project-sessions", "folder", "created_at", false])?.isInvalidated,
+  ).toBe(true);
 
   updatedAt = 300;
   pending = new Promise<void>((resolve) => {
@@ -633,80 +909,4 @@ it("clears destination sort snapshots while folders, pins and Archived reload", 
   fetchMock.mockClear();
   act(() => result.current.updateView({ ordering: "created", grouping: "status" }));
   expect(fetchMock).not.toHaveBeenCalled();
-});
-
-it("loads Core-only read sessions through native All, dev folder pagination and search", async () => {
-  identity.viewerId = "alice";
-  const mine = { ...row("personal"), owner: "alice" };
-  const shared = { ...row("shared", true), owner: "bob" };
-  const readOnly = { ...row("issue-310", true), owner: "service", project_id: "dev-id" };
-  const other = { ...readOnly, id: "other-project", project_id: "other-id" };
-  const archived = { ...readOnly, id: "archived", archived: true };
-  fetchMock.mockImplementation(async (url: string) => {
-    const p = params(url);
-    if (p.has("pinned")) return response([]);
-    if (p.get("visibility") === "mine") return response([mine]);
-    if (p.get("visibility") === "shared") return response([shared]);
-    expect(p.get("visibility")).toBe("all");
-    if (p.get("search_query")) return response([readOnly]);
-    if (p.get("project") === "dev")
-      return response(p.has("after") ? [readOnly] : [mine], !p.has("after"));
-    return response(p.has("after") ? [readOnly, archived] : [mine, shared, other], !p.has("after"));
-  });
-  const { result, rerender } = renderHook(
-    () => {
-      const sidebar = useSidebarData();
-      const folder = useProjectSessions("dev", view === "all", sidebar.sortBy, "all");
-      const search = useConversations("310", false, { enabled: view === "all" }, "dev", "all");
-      return { sidebar, folder, search };
-    },
-    { wrapper },
-  );
-  await waitFor(() => expect(result.current.sidebar.mine.isSuccess).toBe(true));
-  expect(listCalls("all")).toHaveLength(0);
-  view = "all";
-  rerender();
-  await waitFor(() => expect(result.current.sidebar.all.data).toBeDefined());
-  await waitFor(() => expect(result.current.folder.isSuccess).toBe(true));
-  await waitFor(() => expect(result.current.search.isSuccess).toBe(true));
-  await act(async () => {
-    await result.current.sidebar.all.fetchNextPage();
-    await result.current.folder.fetchNextPage();
-  });
-  await waitFor(() =>
-    expect(
-      result.current.sidebar.all.data?.pages.flatMap((page) => page.data).map((r) => r.id),
-    ).toContain("issue-310"),
-  );
-  expect(
-    result.current.sidebar.all.data?.pages.flatMap((page) => page.data).map((r) => r.id),
-  ).not.toContain("archived");
-  expect(result.current.folder.data?.pages.flatMap((page) => page.data).map((r) => r.id)).toEqual([
-    "personal",
-    "issue-310",
-  ]);
-  expect(result.current.search.data?.pages[0].data).toEqual([readOnly]);
-  expect(result.current.sidebar.mine.data?.pages[0].data).toEqual([mine]);
-  expect(result.current.sidebar.shared.data?.pages[0].data).toEqual([shared]);
-  expect(result.current.sidebar.inboxRows.map((r) => r.id)).toEqual(["personal"]);
-  const page = listCalls("all").find(
-    ([url]) => params(url).get("project") === "dev" && params(url).has("after"),
-  );
-  expect(params(page![0]).get("after")).toBe("personal");
-  view = "mine";
-  rerender();
-  expect(result.current.sidebar.watchedIds).not.toContain("issue-310");
-});
-
-it("watches accessible folder rows on Mine without adding them to Inbox", async () => {
-  identity.viewerId = "alice";
-  const { result } = renderHook(useSidebarData, { wrapper });
-  await waitFor(() => expect(result.current.mine.isSuccess).toBe(true));
-  const readOnly = { ...row("managed-read", true), owner: "service", project_id: "dev" };
-  await act(async () => result.current.registerFolder("dev", [readOnly], "all"));
-  expect(result.current.watchedIds).toContain("managed-read");
-  expect(result.current.inboxRows.map((r) => r.id)).not.toContain("managed-read");
-  expect(listCalls("all")).toHaveLength(0);
-  await act(async () => result.current.registerFolder("dev", null));
-  expect(result.current.watchedIds).not.toContain("managed-read");
 });

@@ -31,6 +31,14 @@ from typing import TYPE_CHECKING
 import click
 
 from omnigent._platform import stable_user_id
+from omnigent.harnesses.claude_native.bridge import (
+    CURSOR_MCP_DISCOVERY_FILE,
+    CURSOR_MCP_EPOCH_ENV,
+    _read_json_file,
+    _write_json_file,
+    cursor_issue_relay_id,
+)
+from omnigent.inner._proc import process_alive
 from omnigent.native.input_diagnostics import current_input_attributes, log_input_event
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -44,6 +52,7 @@ BRIDGE_DIR_ENV_VAR = "HARNESS_CURSOR_NATIVE_BRIDGE_DIR"
 
 _BRIDGE_ROOT = Path(tempfile.gettempdir()) / f"omnigent-{stable_user_id()}" / "cursor-native"
 _TMUX_FILE = "tmux.json"
+_MCP_STARTUP_FILE = "cursor-mcp-startup.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_CONFIG_FILE = "mcp.json"
 _HOOKS_CONFIG_FILE = "hooks.json"
@@ -69,12 +78,15 @@ _CURSOR_AUTO_APPROVE_TOOLS = [
     "sys_os_shell",
     "sys_os_write",
     "sys_policy_registry",
+    "sys_project_list",
+    "sys_project_update",
     "sys_session_close",
     "sys_session_create",
     "sys_session_get_history",
     "sys_session_get_info",
     "sys_session_list",
     "sys_session_send",
+    "sys_session_update",
     "sys_terminal_close",
     "sys_terminal_launch",
     "sys_terminal_list",
@@ -106,6 +118,13 @@ _PASTED_PLACEHOLDER_RE = re.compile(
 # Line/char counts on the fold marker can be off by one vs ``splitlines`` /
 # ``len`` (Root: 151 pasted lines → ``+152 lines``). Keep the window tight.
 _PASTED_COUNT_TOLERANCE = 2
+# Composer captures ~8 rows. More substantial lines than that cannot all stay
+# on-screen without folding; a tail-only needle then collides with a truncated
+# paste (Root sdk45 cold resume: Line063..149 of 151 → delivery_unknown).
+_LONG_DRAFT_NEEDLE_THRESHOLD = 8
+# Before Enter, one clear+re-paste when a long draft looks partial. Still pre-
+# submit — not an unknown replay.
+_PASTE_PARTIAL_RETRIES = 1
 # Pause between the ``/model`` filter landing and Enter. cursor-agent's
 # composer debounces input (~1.5s); an Enter fired too soon selects a stale
 # picker highlight. See the cursor-native e2e_ui TUI-driving notes.
@@ -137,6 +156,28 @@ _INTERRUPT_SETTLE_TIMEOUT_S = 2.0
 #: must Escape/clear any restored unfinished turn or draft before pasting. Set
 #: by the runner after a successful ``preseed_resume_state``; consumed once.
 _PENDING_COLD_RESUME_INTERRUPT_FILE = "pending_cold_resume_interrupt"
+
+
+def begin_managed_mcp_startup(bridge_dir: Path) -> str:
+    """Invalidate a prior launch before any await or native startup."""
+    epoch = uuid.uuid4().hex
+    _write_json_file(bridge_dir / _MCP_STARTUP_FILE, {"epoch": epoch})
+    (bridge_dir / _TMUX_FILE).unlink(missing_ok=True)
+    return epoch
+
+
+def managed_mcp_epoch(bridge_dir: Path) -> str:
+    epoch = _read_json_file(bridge_dir / _MCP_STARTUP_FILE).get("epoch")
+    return epoch if isinstance(epoch, str) else ""
+
+
+def _managed_mcp_discovered(bridge_dir: Path, epoch: str) -> bool:
+    info = _read_json_file(bridge_dir / CURSOR_MCP_DISCOVERY_FILE)
+    pid = info.get("pid")
+    if info.get("epoch") != epoch or not isinstance(pid, int) or not process_alive(pid):
+        return False
+    relay = cursor_issue_relay_id(bridge_dir)
+    return relay is not None and info.get("relay") == relay
 
 
 def mark_pending_cold_resume_interrupt(bridge_dir: Path) -> None:
@@ -331,6 +372,10 @@ def build_mcp_config(
     sees it, while preserving Omnigent's own policy/elicitation gate.
     """
     python = python_executable or sys.executable
+    mcp_env = {"TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    # Cursor filters the TUI environment when starting MCP subprocesses.
+    if epoch := managed_mcp_epoch(bridge_dir):
+        mcp_env[CURSOR_MCP_EPOCH_ENV] = epoch
     return {
         "mcpServers": {
             _MCP_SERVER_NAME: {
@@ -344,9 +389,7 @@ def build_mcp_config(
                     str(bridge_dir),
                 ],
                 "autoApprove": list(_CURSOR_AUTO_APPROVE_TOOLS),
-                "env": {
-                    "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-                },
+                "env": mcp_env,
             }
         }
     }
@@ -387,6 +430,9 @@ def write_mcp_config(
     cursor_dir = workspace / ".cursor"
     cursor_dir.mkdir(parents=True, exist_ok=True)
     path = cursor_dir / _MCP_CONFIG_FILE
+    # Management commands must not discover the new launch on behalf of its TUI.
+    if disable_conflicting_platform_mcp:
+        disable_conflicting_platform_mcp_for_workspace(workspace)
 
     # A hand-edited mcp.json can hold any JSON shape; discard non-dicts so a
     # malformed file can't crash the session launch.
@@ -408,8 +454,6 @@ def write_mcp_config(
     os.replace(tmp, path)
     enable_mcp_for_workspace(workspace)
     allow_mcp_tools_in_cli_config()
-    if disable_conflicting_platform_mcp:
-        disable_conflicting_platform_mcp_for_workspace(workspace)
     return path
 
 
@@ -877,42 +921,75 @@ def _line_looks_like_active_paste(
     return line_index >= max(0, line_count - 8)
 
 
-def _folded_paste_confirmed(pane: str, content: str) -> bool:
-    """True when an attributable Cursor fold placeholder is in the composer."""
+def _active_composer_fold_matches(pane: str) -> list[re.Match[str]]:
+    """Fold placeholders that sit in the live composer, not transcript history."""
     lines = pane.splitlines()
     total = len(lines)
+    matches: list[re.Match[str]] = []
     for index, line in enumerate(lines):
         match = _PASTED_PLACEHOLDER_RE.search(line)
         if match is None:
             continue
         if not _line_looks_like_active_paste(line, pane=pane, line_index=index, line_count=total):
             continue
-        if _placeholder_matches_content(match, content):
-            return True
-    return False
+        matches.append(match)
+    return matches
+
+
+def _folded_paste_confirmed(pane: str, content: str) -> bool:
+    """True when an attributable Cursor fold placeholder is in the composer."""
+    return any(
+        _placeholder_matches_content(match, content)
+        for match in _active_composer_fold_matches(pane)
+    )
+
+
+def _needle_visible_in_pane(pane: str, needle: str) -> bool:
+    """Whether *needle* appears in the pane, allowing hard-wrap gaps."""
+    if needle in pane:
+        return True
+    target = _comparable_draft_text(needle)
+    return bool(target) and target in _comparable_draft_text(pane)
+
+
+def _partial_long_paste_visible(pane: str, content: str, payload: str) -> bool:
+    """True when the composer shows a long paste that is not yet attributable.
+
+    Wrong-size fold (e.g. ``+87 lines`` for a 151-line prompt) or scrolled tail
+    lines without a matching fold mean the head/receipt may be missing — clear
+    and re-paste before Enter rather than submitting a truncated draft.
+    """
+    needles = _draft_needles(content)
+    if len(needles) <= _LONG_DRAFT_NEEDLE_THRESHOLD:
+        return False
+    folds = _active_composer_fold_matches(pane)
+    if folds:
+        return not any(
+            _placeholder_matches_content(match, content)
+            or _placeholder_matches_content(match, payload)
+            for match in folds
+        )
+    return any(_needle_visible_in_pane(pane, needle) for needle in needles)
 
 
 def _draft_confirmed(pane: str, content: str) -> bool:
     """Return whether the composer shows this paste as a draft.
 
-    Small pastes render a line verbatim (or wrapped across rows). Multi-line /
-    long pastes may (a) collapse to ``[Pasted text #1 +N lines]`` /
-    ``[Pasted: N lines]`` or (b) keep a scrolled preview where the *first* line
-    is off-screen but a later line remains — pinned CLI 2026.12.04 showed both.
-    Any substantial line needle, or an *attributable* fold placeholder, is
-    enough to prove the TUI accepted the paste before Enter. Delivery of *which*
-    input still requires the native store receipt.
+    Small pastes render a line verbatim (or wrapped across rows). Long pastes
+    collapse to ``[Pasted text #1 +N lines]`` / ``[Pasted: N lines]`` with an
+    attributable count. A *wrong-size* active fold must not fall through to
+    tail needles — Root sdk45 cold resume kept Line063..149 of 151 and the old
+    any-needle gate unlocked Enter on that truncated draft. Short pastes may
+    still confirm from a scrolled later line. Delivery of *which* input still
+    requires the native store receipt.
     """
-    if _folded_paste_confirmed(pane, content):
-        return True
-    comparable_pane = _comparable_draft_text(pane)
-    for needle in _draft_needles(content):
-        if needle in pane:
-            return True
-        target = _comparable_draft_text(needle)
-        if target and target in comparable_pane:
-            return True
-    return False
+    folds = _active_composer_fold_matches(pane)
+    if folds:
+        return any(_placeholder_matches_content(match, content) for match in folds)
+    needles = _draft_needles(content)
+    if len(needles) > _LONG_DRAFT_NEEDLE_THRESHOLD:
+        return False
+    return any(_needle_visible_in_pane(pane, needle) for needle in needles)
 
 
 def _settle_pane(
@@ -1013,9 +1090,19 @@ def inject_user_message(
     """
     if not content:
         raise RuntimeError("cursor-native injection requires non-empty content")
+    epoch = managed_mcp_epoch(bridge_dir)
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
+
+    def check_startup_owner() -> None:
+        _check_cancelled(cancel_event)
+        if epoch != managed_mcp_epoch(bridge_dir) or (
+            epoch and read_tmux_info(bridge_dir) != info
+        ):
+            raise RuntimeError("cursor_mcp_superseded: terminal launch replaced")
+
+    check_startup_owner()
     # Fast-fail if the TUI already exited: otherwise _settle_pane polls a dead
     # pane for the full timeout and the web message is silently lost. A clear
     # error lets run_turn surface ExecutorError so the UI can say "restart".
@@ -1028,9 +1115,7 @@ def inject_user_message(
     pending_interrupt = bridge_dir / _PENDING_COLD_RESUME_INTERRUPT_FILE
     if pending_interrupt.exists():
         owned_socket, owned_target = socket_path, tmux_target
-        _settle_pane(
-            owned_socket, owned_target, timeout_s=timeout_s, cancel_event=cancel_event
-        )
+        _settle_pane(owned_socket, owned_target, timeout_s=timeout_s, cancel_event=cancel_event)
         inject_interrupt(
             bridge_dir,
             timeout_s=timeout_s,
@@ -1043,16 +1128,36 @@ def inject_user_message(
             or current["socket_path"] != owned_socket
             or current["tmux_target"] != owned_target
         ):
-            raise RuntimeError(
-                "cursor_terminal_exited: the TUI exited; restart the session"
-            )
+            raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
         pending_interrupt.unlink(missing_ok=True)
         if not _session_alive(owned_socket, owned_target):
-            raise RuntimeError(
-                "cursor_terminal_exited: the TUI exited; restart the session"
-            )
+            raise RuntimeError("cursor_terminal_exited: the TUI exited; restart the session")
+        # Let Escape/restored-draft churn finish before the readiness gate and
+        # the large bracketed paste (Root: cold-resume PTY dropped paste head).
+        _wait_for_pane_settle(owned_socket, owned_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S)
     if not _settle_pane(socket_path, tmux_target, timeout_s=timeout_s, cancel_event=cancel_event):
         raise RuntimeError("cursor_input_not_ready: composer did not become ready")
+    discovery_deadline: float | None = None
+
+    def wait_for_managed_discovery() -> None:
+        nonlocal discovery_deadline
+        if not epoch:
+            return
+        if discovery_deadline is None:
+            discovery_deadline = time.monotonic() + timeout_s
+        while not _managed_mcp_discovered(bridge_dir, epoch):
+            check_startup_owner()
+            if not _session_alive(socket_path, tmux_target):
+                raise RuntimeError("cursor_mcp_stdio_exited: terminal exited during discovery")
+            if time.monotonic() >= discovery_deadline:
+                raise RuntimeError(
+                    "cursor_mcp_discovery_timeout: no complete tools/list from Cursor"
+                )
+            time.sleep(_POLL_INTERVAL_S)
+        check_startup_owner()
+
+    wait_for_managed_discovery()
+    check_startup_owner()
     from omnigent.harnesses.cursor_native import forwarder
 
     started_ms = int(time.time() * 1000)
@@ -1060,6 +1165,8 @@ def inject_user_message(
     attempt = current_input_attributes().get("delivery_attempt_id", "")
     envelope = f"<omnigent_input_receipt>{attempt}{uuid.uuid4().hex}</omnigent_input_receipt>"
     payload = f"{envelope}\n{content}"
+    long_draft = len(_draft_needles(content)) > _LONG_DRAFT_NEEDLE_THRESHOLD
+    paste_attempts = 1 + (_PASTE_PARTIAL_RETRIES if long_draft else 0)
     # Clear any leftover draft (e.g. the prompt cursor-agent restores into the
     # composer after a cancelled turn) so it can't prepend the new message.
     _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
@@ -1070,30 +1177,67 @@ def inject_user_message(
         paste_file.write(_paste_payload_bytes(payload + "\n"))
         paste_path = paste_file.name
     try:
-        _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
-        _check_cancelled(cancel_event)
-        _run_tmux(
-            socket_path,
-            "paste-buffer",
-            "-p",  # bracketed-paste markers — the TUI keeps newlines as data
-            "-d",  # drop the buffer after pasting
-            "-b",
-            _PASTE_BUFFER,
-            "-t",
-            tmux_target,
-        )
+        confirmed = False
+        for paste_attempt in range(paste_attempts):
+            if paste_attempt:
+                _clear_composer(socket_path, tmux_target, cancel_event=cancel_event)
+                _wait_for_pane_settle(
+                    socket_path, tmux_target, timeout_s=_INTERRUPT_SETTLE_TIMEOUT_S
+                )
+            _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
+            _check_cancelled(cancel_event)
+            _run_tmux(
+                socket_path,
+                "paste-buffer",
+                "-p",  # bracketed-paste markers — the TUI keeps newlines as data
+                "-d",  # drop the buffer after pasting
+                "-b",
+                _PASTE_BUFFER,
+                "-t",
+                tmux_target,
+            )
+            deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+            last_pane = ""
+            revealed = False
+            while time.monotonic() < deadline:
+                _check_cancelled(cancel_event)
+                last_pane = _capture_pane(socket_path, tmux_target)
+                if (
+                    _draft_confirmed(last_pane, content)
+                    or _folded_paste_confirmed(last_pane, payload)
+                ) and (not revealed or _needle_visible_in_pane(last_pane, envelope)):
+                    confirmed = True
+                    break
+                # The small TUI viewport can hide the receipt and paragraph head.
+                # This widget ignores Home/readline keys. The paste contains the
+                # receipt, one paragraph and a trailing newline: two Up events
+                # reveal its head without editing or submitting it.
+                if (
+                    not revealed
+                    and len(content.splitlines()) == 1
+                    and not _active_composer_fold_matches(last_pane)
+                    and _needle_visible_in_pane(last_pane, content[-24:])
+                ):
+                    for _ in range(2):
+                        check_startup_owner()
+                        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Up")
+                        time.sleep(_POLL_INTERVAL_S)
+                    revealed = True
+                time.sleep(_POLL_INTERVAL_S)
+            if confirmed:
+                if revealed:
+                    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Down", "Down")
+                break
+            if paste_attempt + 1 < paste_attempts and _partial_long_paste_visible(
+                last_pane, content, payload
+            ):
+                continue
+            raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
+        if not confirmed:
+            raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     finally:
         with contextlib.suppress(OSError):
             os.unlink(paste_path)
-    deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
-    while time.monotonic() < deadline:
-        _check_cancelled(cancel_event)
-        pane = _capture_pane(socket_path, tmux_target)
-        if _draft_confirmed(pane, content) or _folded_paste_confirmed(pane, payload):
-            break
-        time.sleep(_POLL_INTERVAL_S)
-    else:
-        raise RuntimeError("cursor_draft_unconfirmed: paste not observed; Enter withheld")
     time.sleep(_PASTE_SETTLE_S)
     _check_cancelled(cancel_event)
     state = forwarder._read_state(bridge_dir)
@@ -1114,7 +1258,11 @@ def inject_user_message(
                         late_baselines[path] = forwarder._get_current_rowid(path, strict=True)
     except (OSError, RuntimeError) as exc:
         raise RuntimeError("cursor_receipt_unavailable: cannot snapshot native store") from exc
-    _check_cancelled(cancel_event)
+    check_startup_owner()
+    # The directory can refresh while the draft is being inspected. Reuse the
+    # original absolute discovery deadline; do not reset its budget, submit to
+    # a stale directory, or replay the input when readiness is uncertain.
+    wait_for_managed_discovery()
     try:
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     except RuntimeError as exc:
@@ -1264,8 +1412,12 @@ def _live_cursor_model_options() -> list[CursorModelOption]:
 
 
 def _picker_highlighted_row(pane: str) -> str | None:
-    """Return the text of Cursor's currently highlighted picker row."""
-    for line in pane.splitlines():
+    """Return Cursor's highlighted picker row, skipping the ``→ /model <id>`` composer line."""
+    lines = pane.splitlines()
+    header_indexes = [index for index, line in enumerate(lines) if _PICKER_MATCH_MARKER in line]
+    if not header_indexes:
+        return None
+    for line in lines[header_indexes[-1] + 1 :]:
         stripped = line.strip()
         if stripped.startswith("→"):
             return stripped.removeprefix("→").strip()
@@ -1337,11 +1489,14 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
-    """Provider ``input_ready_probe``: Cursor's composer placeholder is on screen.
+    """Provider ``input_ready_probe``: Cursor's composer and managed tools are ready.
 
-    :param session_id: Omnigent conversation id (unused; the pane is enough).
+    :param session_id: Omnigent conversation id for managed discovery.
     :param instance: The live terminal; the watcher already captured its pane.
     """
-    del session_id
+    bridge_dir = bridge_dir_for_session_id(session_id)
+    epoch = managed_mcp_epoch(bridge_dir)
+    if epoch and not _managed_mcp_discovered(bridge_dir, epoch):
+        return False
     pane = instance.last_pane_text() or ""
     return any(marker in pane for marker in _IDLE_MARKERS)
