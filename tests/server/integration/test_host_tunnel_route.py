@@ -556,10 +556,16 @@ async def test_host_tunnel_hung_close_still_drops_the_registration(
     monkeypatch.setattr(tunnel_mod, "_DISCONNECT_CLEANUP_TIMEOUT_S", 0.05)
     app, registry, store = host_app
     original_close = WebSocket.close
+    # websockets' close() swallows CancelledError, then waits again on a
+    # shielded TCP close. A timeout around that call never reaches teardown.
+    release_close = asyncio.Event()
 
     async def hang_close(self: WebSocket, code: int = 1000, reason: str | None = None) -> None:
         if code == 4003:
-            await asyncio.Event().wait()
+            with contextlib.suppress(asyncio.CancelledError):
+                await release_close.wait()
+            await release_close.wait()
+            return
         await original_close(self, code, reason)
 
     monkeypatch.setattr(WebSocket, "close", hang_close)
@@ -573,10 +579,61 @@ async def test_host_tunnel_hung_close_still_drops_the_registration(
         assert registry.get(_HOST_ID) is None
         assert not store.is_online(_HOST_ID)
     finally:
+        release_close.set()
         with contextlib.suppress(Exception):
             await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         with contextlib.suppress(asyncio.TimeoutError):
             await comm.wait(timeout=budget(2.0))
+
+
+async def test_heartbeat_persists_into_the_registered_workspace(db_uri: str) -> None:
+    """Liveness is written to the socket's workspace, not the ambient default.
+
+    A heartbeat evaluated in workspace 0 matches no row of a host that
+    registered in another workspace, so ``updated_at`` stays at connect time
+    and the control plane reports the live socket offline.
+    """
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.db.db_models import workspace_scope
+
+    store = HostStore(db_uri)
+    host_id = "ab" * 16
+    with workspace_scope(1003):
+        store.upsert_on_connect(host_id, "laptop", "alice@example.com")
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == host_id)
+            .values(updated_at=now_epoch() - 10_000)
+        )
+        session.commit()
+
+    requested = asyncio.Event()
+    requested.set()
+    task = asyncio.create_task(
+        tunnel_mod._heartbeat_loop(
+            requested,
+            host_id=host_id,
+            host_store=store,
+            workspace_id=1003,
+        )
+    )
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            while True:
+                with workspace_scope(1003):
+                    host = store.get_host(host_id)
+                assert host is not None
+                if host.updated_at >= now_epoch() - 5:
+                    break
+                await asyncio.sleep(0.01)
+        with workspace_scope(0):
+            assert store.get_host(host_id) is None
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def test_host_close_retains_blocked_send_before_cleanup(
