@@ -101,6 +101,34 @@ def _directory(path: Path) -> None:
         raise WorktreeError("managed repository path is not a directory")
 
 
+def prepare_task_workspace(*, root: Path, org_id: str, task_id: str) -> str:
+    """Create or reopen a task's workspace beneath the Host owner's root."""
+    org, task = uuid.UUID(org_id), uuid.UUID(task_id)
+    if not org.int or not task.int:
+        raise ValueError("organization and task must be non-nil UUIDs")
+    if not root.is_absolute():
+        raise WorktreeError("workspace root must be an absolute local path")
+    root = root.resolve()
+
+    def reject_checkout(path: Path) -> None:
+        marker = path / ".git"
+        if marker.exists() or marker.is_symlink():
+            raise WorktreeError("task workspace must be outside a Git checkout")
+
+    for ancestor in (root, *root.parents):
+        reject_checkout(ancestor)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    workspace = root
+    for name in ("organizations", str(org), "tasks", str(task)):
+        workspace /= name
+        _directory(workspace)
+        if workspace.resolve() != workspace:
+            raise WorktreeError("task workspace must stay beneath the Host root")
+        # A resumed task retains its files, but cannot reopen a Git checkout.
+        reject_checkout(workspace)
+    return str(workspace)
+
+
 def _inspect(source: Path, url: str) -> PreparedRepository:
     if source.is_symlink() or (source / ".git").is_symlink() or not (source / ".git").is_dir():
         raise WorktreeError("managed repository is incomplete or is not an owned checkout")

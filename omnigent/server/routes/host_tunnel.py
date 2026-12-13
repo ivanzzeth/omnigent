@@ -70,6 +70,7 @@ from omnigent.host.frames import (
     HostModelOptionsResultFrame,
     HostPluginsResultFrame,
     HostPrepareRepositoryResultFrame,
+    HostPrepareTaskWorkspaceResultFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
     HostRefreshHarnessesResultFrame,
@@ -1078,6 +1079,14 @@ async def _receive_loop(
                         "has_more": frame.has_more,
                         "error": frame.error,
                     }
+                )
+            continue
+
+        if isinstance(frame, HostPrepareTaskWorkspaceResultFrame):
+            future = conn.pending_prepare_task_workspaces.pop(frame.request_id, None)
+            if future is not None and not future.done():
+                future.set_result(
+                    {"status": frame.status, "workspace": frame.workspace, "error": frame.error}
                 )
             continue
 

@@ -14,9 +14,12 @@ from omnigent.host import git_repository
 from omnigent.host.connect import HostProcess
 from omnigent.host.frames import (
     CAP_PREPARE_REPOSITORY,
+    CAP_PREPARE_TASK_WORKSPACE,
     HostHelloFrame,
     HostPrepareRepositoryFrame,
     HostPrepareRepositoryResultFrame,
+    HostPrepareTaskWorkspaceFrame,
+    HostPrepareTaskWorkspaceResultFrame,
     RepositoryDescriptor,
     decode_host_frame,
     encode_host_frame,
@@ -28,6 +31,7 @@ from omnigent.server.routes._host_worktree import (
     WorktreeHostUnavailableError,
     WorktreeProxyError,
     prepare_repository_on_host,
+    prepare_task_workspace_on_host,
 )
 from omnigent.server.routes.host_tunnel import _receive_loop
 from tests.server.test_host_registry import FakeWebSocket
@@ -62,7 +66,9 @@ def registered(capable: bool = True):
 
 
 class Incoming(FakeWebSocket):
-    def __init__(self, reply: HostPrepareRepositoryResultFrame) -> None:
+    def __init__(
+        self, reply: HostPrepareRepositoryResultFrame | HostPrepareTaskWorkspaceResultFrame
+    ) -> None:
         super().__init__()
         self.reply = reply
         self.received = False
@@ -74,7 +80,11 @@ class Incoming(FakeWebSocket):
         return {"type": "websocket.receive", "text": encode_host_frame(self.reply)}
 
 
-async def deliver(registry, connection, reply: HostPrepareRepositoryResultFrame) -> None:
+async def deliver(
+    registry,
+    connection,
+    reply: HostPrepareRepositoryResultFrame | HostPrepareTaskWorkspaceResultFrame,
+) -> None:
     # This result branch never touches the store; no DB/service is bootstrapped.
     with pytest.raises(WebSocketDisconnect):
         await _receive_loop(
@@ -188,7 +198,7 @@ async def test_disconnect_fails_pending_request(replacement: bool) -> None:
         registry.register(connection.host_id, FakeWebSocket(), connection.hello, owner=None)
     else:
         registry.deregister(connection.host_id, conn=connection)
-    with pytest.raises(WorktreeHostUnavailableError, match="disconnected"):
+    with pytest.raises(WorktreeHostUnavailableError, match="connection lost"):
         await pending
     assert connection.pending_prepare_repositories == {}
 
@@ -270,3 +280,89 @@ def test_host_resolves_root_locally_and_hello_remains_backward_compatible(tmp_pa
     )
     assert isinstance(old, HostHelloFrame) and old.repository_root is None
     assert host(None)._repository_root is None
+
+
+@pytest.mark.asyncio
+async def test_source_free_task_workspace_round_trip(tmp_path, monkeypatch):
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("source-free placement invoked Git")
+
+    monkeypatch.setattr(git_repository, "_run_git", unexpected_git)
+    process = host(tmp_path)
+    assert CAP_PREPARE_TASK_WORKSPACE in process._capabilities
+    registry, connection = registered()
+    connection.hello.capabilities.append(CAP_PREPARE_TASK_WORKSPACE)
+
+    async def prepare(org_id, task_id):
+        pending = asyncio.create_task(
+            prepare_task_workspace_on_host(
+                host_registry=registry, host_conn=connection, org_id=org_id, task_id=task_id
+            )
+        )
+        outbound = await asyncio.wait_for(connection.outbound_queue.get(), timeout=2)
+        frame = decode_host_frame(outbound.data)
+        assert isinstance(frame, HostPrepareTaskWorkspaceFrame)
+        await deliver(registry, connection, process._handle_prepare_task_workspace(frame))
+        return await pending
+
+    first = Path(await prepare(REPOSITORY.org_id, REPOSITORY.project_id))
+    assert (
+        first == tmp_path / "organizations" / REPOSITORY.org_id / "tasks" / REPOSITORY.project_id
+    )
+    assert first.is_dir() and list(first.iterdir()) == []
+    (first / "state.txt").write_text("retained")
+    assert Path(await prepare(REPOSITORY.org_id, REPOSITORY.project_id)) == first
+    assert (first / "state.txt").read_text() == "retained"
+    assert Path(await prepare(REPOSITORY.project_id, REPOSITORY.project_id)) != first
+    assert Path(await prepare(REPOSITORY.org_id, REPOSITORY.org_id)) != first
+    assert not connection.pending_prepare_task_workspaces
+
+
+@pytest.mark.asyncio
+async def test_source_free_task_workspace_rejects_old_host_before_send():
+    registry, connection = registered()
+    with pytest.raises(WorktreeHostUnavailableError, match="source-free"):
+        await prepare_task_workspace_on_host(
+            host_registry=registry,
+            host_conn=connection,
+            org_id=REPOSITORY.org_id,
+            task_id=REPOSITORY.project_id,
+        )
+    assert connection.outbound_queue.empty()
+
+
+def test_source_free_task_workspace_rejects_invalid_placement(tmp_path):
+    process = host(tmp_path / "managed")
+    valid = HostPrepareTaskWorkspaceFrame("req", REPOSITORY.org_id, REPOSITORY.project_id)
+    assert host(None)._handle_prepare_task_workspace(valid).status == "failed"
+    invalid = HostPrepareTaskWorkspaceFrame("req", REPOSITORY.org_id, "../outside")
+    assert process._handle_prepare_task_workspace(invalid).status == "failed"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent = tmp_path / "managed" / "organizations" / REPOSITORY.org_id / "tasks"
+    parent.parent.mkdir(parents=True)
+    parent.symlink_to(outside, target_is_directory=True)
+    assert process._handle_prepare_task_workspace(valid).status == "failed"
+    assert list(outside.iterdir()) == []
+    parent.unlink()
+    (tmp_path / "managed" / ".git").mkdir()
+    assert process._handle_prepare_task_workspace(valid).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_source_free_task_workspace_disconnect_releases_waiter():
+    registry, connection = registered()
+    connection.hello.capabilities.append(CAP_PREPARE_TASK_WORKSPACE)
+    pending = asyncio.create_task(
+        prepare_task_workspace_on_host(
+            host_registry=registry,
+            host_conn=connection,
+            org_id=REPOSITORY.org_id,
+            task_id=REPOSITORY.project_id,
+        )
+    )
+    await asyncio.wait_for(connection.outbound_queue.get(), timeout=2)
+    registry.deregister(connection.host_id, conn=connection)
+    with pytest.raises(WorktreeHostUnavailableError, match="connection lost"):
+        await pending
+    assert not connection.pending_prepare_task_workspaces
