@@ -72,6 +72,7 @@ from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
     CAP_MANAGED_WORKTREE,
     CAP_PREPARE_REPOSITORY,
+    CAP_PREPARE_TASK_WORKSPACE,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
@@ -124,6 +125,8 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostPrepareRepositoryFrame,
     HostPrepareRepositoryResultFrame,
+    HostPrepareTaskWorkspaceFrame,
+    HostPrepareTaskWorkspaceResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
@@ -1355,7 +1358,9 @@ class HostProcess:
         if repository_root is not None:
             if not repository_root.expanduser().is_absolute():
                 raise ValueError("repository root must be an absolute local path")
-            self._capabilities.extend([CAP_PREPARE_REPOSITORY, CAP_MANAGED_WORKTREE])
+            self._capabilities.extend(
+                [CAP_PREPARE_REPOSITORY, CAP_MANAGED_WORKTREE, CAP_PREPARE_TASK_WORKSPACE]
+            )
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
@@ -4915,6 +4920,23 @@ class HostProcess:
             )
         raise ValueError(f"unknown fs write op: {op!r}")
 
+    def _handle_prepare_task_workspace(
+        self, frame: HostPrepareTaskWorkspaceFrame
+    ) -> HostPrepareTaskWorkspaceResultFrame:
+        from omnigent.host.git_repository import prepare_task_workspace
+
+        if self._repository_root is None:
+            return HostPrepareTaskWorkspaceResultFrame(
+                frame.request_id, "failed", error="workspace root is not configured on this Host"
+            )
+        try:
+            workspace = prepare_task_workspace(
+                root=self._repository_root, org_id=frame.org_id, task_id=frame.task_id
+            )
+        except (ValueError, OSError, WorktreeError) as exc:
+            return HostPrepareTaskWorkspaceResultFrame(frame.request_id, "failed", error=str(exc))
+        return HostPrepareTaskWorkspaceResultFrame(frame.request_id, "ok", workspace=workspace)
+
     async def _handle_prepare_repository(
         self,
         frame: HostPrepareRepositoryFrame,
@@ -6473,6 +6495,9 @@ class HostProcess:
             # off the event loop.
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, self._encode_frame(credentials_result))
+        elif isinstance(frame, HostPrepareTaskWorkspaceFrame):
+            workspace_result = await asyncio.to_thread(self._handle_prepare_task_workspace, frame)
+            await self._send_text(ws, encode_host_frame(workspace_result))
         elif isinstance(frame, HostPrepareRepositoryFrame):
             await self._send_text(
                 ws, encode_host_frame(await self._handle_prepare_repository(frame))

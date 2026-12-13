@@ -95,6 +95,7 @@ CAP_HARNESS_ACCOUNTS = "harness_accounts"
 CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_NATIVE_TASK_PERMISSIONS = "native_task_permissions_v1"
+CAP_PREPARE_TASK_WORKSPACE = "prepare_task_workspace_v1"
 CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
 CAP_MANAGED_WORKTREE = "managed_worktree_v1"
 CAP_TCP_EGRESS = "tcp_egress"
@@ -260,6 +261,8 @@ class HostFrameKind(str, Enum):
     STAT_RESULT = "host.stat_result"
     LIST_DIR = "host.list_dir"
     LIST_DIR_RESULT = "host.list_dir_result"
+    PREPARE_TASK_WORKSPACE = "host.prepare_task_workspace"
+    PREPARE_TASK_WORKSPACE_RESULT = "host.prepare_task_workspace_result"
     PREPARE_REPOSITORY = "host.prepare_repository"
     PREPARE_REPOSITORY_RESULT = "host.prepare_repository_result"
     CREATE_WORKTREE = "host.create_worktree"
@@ -764,6 +767,21 @@ class RepositoryDescriptor:
     org_id: str
     project_id: str
     url: str
+
+
+@dataclass(frozen=True)
+class HostPrepareTaskWorkspaceFrame:
+    request_id: str
+    org_id: str
+    task_id: str
+
+
+@dataclass(frozen=True)
+class HostPrepareTaskWorkspaceResultFrame:
+    request_id: str
+    status: str
+    workspace: str | None = None
+    error: str | None = None
 
 
 @dataclass
@@ -1757,6 +1775,8 @@ HostFrame = (
     | HostStatResultFrame
     | HostListDirFrame
     | HostListDirResultFrame
+    | HostPrepareTaskWorkspaceFrame
+    | HostPrepareTaskWorkspaceResultFrame
     | HostPrepareRepositoryFrame
     | HostPrepareRepositoryResultFrame
     | HostCreateWorktreeFrame
@@ -2054,6 +2074,25 @@ def encode_host_frame(frame: HostFrame) -> str:
                     for entry in frame.entries
                 ],
                 "has_more": frame.has_more,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostPrepareTaskWorkspaceFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PREPARE_TASK_WORKSPACE.value,
+                "request_id": frame.request_id,
+                "org_id": frame.org_id,
+                "task_id": frame.task_id,
+            }
+        )
+    if isinstance(frame, HostPrepareTaskWorkspaceResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PREPARE_TASK_WORKSPACE_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "workspace": frame.workspace,
                 "error": frame.error,
             }
         )
@@ -2902,6 +2941,19 @@ def _decode_known_host_frame(
             return _decode_list_dir(msg)
         case HostFrameKind.LIST_DIR_RESULT:
             return _decode_list_dir_result(msg)
+        case HostFrameKind.PREPARE_TASK_WORKSPACE:
+            return HostPrepareTaskWorkspaceFrame(
+                request_id=_required_str(msg, "request_id"),
+                org_id=_required_str(msg, "org_id"),
+                task_id=_required_str(msg, "task_id"),
+            )
+        case HostFrameKind.PREPARE_TASK_WORKSPACE_RESULT:
+            return HostPrepareTaskWorkspaceResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                workspace=_optional_nullable_str(msg, "workspace"),
+                error=_optional_nullable_str(msg, "error"),
+            )
         case HostFrameKind.PREPARE_REPOSITORY:
             repository = msg.get("repository")
             if not isinstance(repository, dict):

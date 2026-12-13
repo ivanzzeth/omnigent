@@ -555,6 +555,9 @@ class HostConnection:
     pending_list_dirs: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
+    pending_prepare_task_workspaces: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict
+    )
     pending_prepare_repositories: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -799,6 +802,7 @@ class HostRegistry:
                 )
                 old.retirement_reason = "replaced"
                 old.outbound_queue.put_nowait(None)
+                _fail_pending_inventory(old.pending_prepare_task_workspaces, old.host_id)
                 _fail_pending_inventory(old.pending_prepare_repositories, old.host_id)
                 _fail_pending_imports(old)
                 _fail_pending_harness_startup(old)
@@ -853,6 +857,7 @@ class HostRegistry:
         # keeps the host row online, even though the host is now unreachable.
         removed.retirement_reason = "deregistered"
         removed.outbound_queue.put_nowait(None)
+        _fail_pending_inventory(removed.pending_prepare_task_workspaces, removed.host_id)
         _fail_pending_inventory(removed.pending_prepare_repositories, removed.host_id)
         _fail_pending_imports(removed)
         _fail_pending_harness_startup(removed)

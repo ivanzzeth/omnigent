@@ -19,10 +19,12 @@ from pathlib import PurePosixPath, PureWindowsPath
 from omnigent.host.frames import (
     CAP_MANAGED_WORKTREE,
     CAP_PREPARE_REPOSITORY,
+    CAP_PREPARE_TASK_WORKSPACE,
     CAP_WORKTREE_CREATE_BUDGET,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
     HostPrepareRepositoryFrame,
+    HostPrepareTaskWorkspaceFrame,
     HostRemoveWorktreeFrame,
     RepositoryDescriptor,
     encode_host_frame,
@@ -190,6 +192,39 @@ async def _await_host_worktree_result(
             ) from exc
     finally:
         pending.pop(request_id, None)
+
+
+async def prepare_task_workspace_on_host(
+    *,
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    org_id: str,
+    task_id: str,
+) -> str:
+    """Ask the authorized Host to prepare a source-free task workspace."""
+    if CAP_PREPARE_TASK_WORKSPACE not in host_conn.hello.capabilities:
+        raise WorktreeHostUnavailableError("Host does not support source-free task workspaces")
+    request_id = secrets.token_hex(8)
+    result = await _await_host_worktree_result(
+        host_registry=host_registry,
+        host_conn=host_conn,
+        pending=host_conn.pending_prepare_task_workspaces,
+        request_id=request_id,
+        frame=encode_host_frame(HostPrepareTaskWorkspaceFrame(request_id, org_id, task_id)),
+        op="task workspace preparation",
+        timeout=10.0,
+        older_host_hint=False,
+    )
+    if result.get("status") != "ok":
+        raise WorktreeProxyError(
+            f"task workspace preparation failed: {result.get('error') or 'no detail'}"
+        )
+    workspace = result.get("workspace")
+    if not isinstance(workspace, str) or not (
+        PurePosixPath(workspace).is_absolute() or PureWindowsPath(workspace).is_absolute()
+    ):
+        raise WorktreeProxyError("Host returned an invalid task workspace")
+    return workspace
 
 
 async def prepare_repository_on_host(
