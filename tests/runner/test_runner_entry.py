@@ -101,6 +101,7 @@ from omnigent.util import event_loop_watchdog as watchdog
 from tests._helpers.session import bundle_files
 from tests.budgets import budget
 from tests.runner.helpers import make_test_terminal_instance
+from tests.runner.test_git_credentials import git_owner as git_owner
 
 # Force-load the MCP streamable-http client before any test monkeypatches
 # httpx.AsyncClient: the MCP SDK evaluates `httpx.AsyncClient | None` eagerly at
@@ -3221,6 +3222,7 @@ def test_install_crash_logging_is_idempotent() -> None:
 async def test_runner_shutdown_closes_terminal_registry(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    git_owner,
     host_owns_global_cleanup: bool,
     expected_sweep_orphans: bool,
 ) -> None:
@@ -3347,6 +3349,13 @@ async def test_runner_shutdown_closes_terminal_registry(
     watchdog._logger.addHandler(handler)
     try:
         async with app.router.lifespan_context(app):
+            _, workspace, grant, _, _ = git_owner
+            credentials = await app.state.session_resource_registry.prepare_git_credentials(
+                "test-session", grant, workspace
+            )
+            assert credentials is not None and credentials.directory is not None
+            directory = Path(credentials.directory.name)
+            assert (directory / "credentials").is_file()
             # Block only this test loop until the independent watchdog captures it.
             record = stall_records.get(timeout=budget(2))
             assert watching
@@ -3356,6 +3365,7 @@ async def test_runner_shutdown_closes_terminal_registry(
         watchdog._logger.removeHandler(handler)
         handler.close()
 
+    assert not directory.exists()
     assert watchdog_roles == ["runner"]
     assert not watching
     assert process_managers and process_managers[0].started

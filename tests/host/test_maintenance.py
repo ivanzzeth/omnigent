@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,6 +79,10 @@ async def test_host_janitor_uses_absolute_unresolved_harness_tmp_parent(
         "omnigent.runtime.harnesses.process_manager.sweep_orphaned_harness_processes",
         _sweep,
     )
+    monkeypatch.setattr(
+        "omnigent.native.native_bridge_common.reap_orphaned_native_bridge_dirs", lambda: 0
+    )
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     janitor = HostMaintenanceJanitor.for_host(harness_tmp_parent=configured_root)
 
     janitor.trigger("runner_exited")
@@ -110,6 +116,16 @@ async def test_runner_lifecycle_trigger_reaps_native_bridge_dirs(
         "omnigent.native.native_bridge_common.reap_orphaned_native_bridge_dirs",
         lambda: bridge_sweeps.append(1) or 2,
     )
+    data = tmp_path / "data"
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(data))
+    dead_pid = subprocess.Popen([sys.executable, "-c", "pass"])
+    assert dead_pid.wait(timeout=5) == 0
+    credential_root = data / "session-git-credentials"
+    for name, pid in (("live", os.getpid()), ("dead", dead_pid.pid)):
+        folder = credential_root / name
+        folder.mkdir(parents=True)
+        (folder / "owner.pid").write_text(str(pid))
+        (folder / "credentials").touch()
     janitor = HostMaintenanceJanitor.for_host(harness_tmp_parent=tmp_path / "harness-sockets")
     janitor._lock_path = tmp_path / "maintenance.lock"
 
@@ -120,6 +136,8 @@ async def test_runner_lifecycle_trigger_reaps_native_bridge_dirs(
     await janitor.shutdown()
 
     assert bridge_sweeps == [1]
+    assert not (credential_root / "dead").exists()
+    assert (credential_root / "live" / "credentials").is_file()
 
 
 async def test_triggers_during_cleanup_coalesce_into_one_follow_up(tmp_path: Path) -> None:

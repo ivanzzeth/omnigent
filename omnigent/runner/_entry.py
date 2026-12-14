@@ -2030,6 +2030,7 @@ def create_app(
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.shutdown()
+        await app.state.session_resource_registry.cleanup_all_git_credentials()
         # Host shutdown skips per-session deletion, so close native servers here.
         from omnigent.runner.native import (
             teardown_all_codex_native_app_servers,
