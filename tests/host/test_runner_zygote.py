@@ -593,6 +593,29 @@ def test_signal_uses_captured_process_without_control_exchange(
     assert proc.returncode is None
 
 
+@pytest.mark.parametrize("state", ["live", "gone", "reused", "zombie", "denied", "unknown"])
+def test_physical_exit_preserves_process_identity_and_unknown_state(
+    monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    original_process = Mock()
+    original_process.is_running.return_value = state != "reused"
+    original_process.status.return_value = (
+        psutil.STATUS_ZOMBIE if state == "zombie" else psutil.STATUS_RUNNING
+    )
+    if state in {"gone", "denied", "unknown"}:
+        failure = {"gone": psutil.NoSuchProcess, "denied": psutil.AccessDenied, "unknown": OSError}
+        original_process.is_running.side_effect = failure[state](123)
+    factory = Mock(return_value=original_process)
+    monkeypatch.setattr("psutil.Process", factory)
+    manager = ZygoteManager()
+    proc = ZygoteRunnerProc(123, manager)
+    factory.side_effect = AssertionError("must not recapture a recycled PID")
+    monkeypatch.setattr(manager, "poll", Mock(side_effect=AssertionError("control IPC")))
+
+    assert proc.physical_exit_confirmed() is (state in {"gone", "reused", "zombie"})
+    assert proc.returncode is None
+
+
 def test_stop_forked_runner_does_not_wait_for_control_lock(
     manager: ZygoteManager, tmp_path: Path
 ) -> None:

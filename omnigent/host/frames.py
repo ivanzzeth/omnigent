@@ -27,7 +27,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from os import PathLike
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
@@ -3268,7 +3268,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     if "task_mcp" in msg and not isinstance(task_mcp, dict):
         raise ValueError("task_mcp must be an object")
     return HostLaunchRunnerFrame(
-        task_mcp=task_mcp,
+        task_mcp=cast("dict[str, object] | None", task_mcp),
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),

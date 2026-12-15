@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -362,3 +363,50 @@ async def test_hidden_index_changes_preserved_by_host_handler(managed, flag):
         assert "index flags" in result.error
         assert (path / "tracked").read_text() == "unique uncommitted reviewer data"
         assert _run_git(["ls-files", "-v", "-z"], cwd=str(path)).stdout == before
+
+
+@pytest.mark.parametrize("exited", [False, True])
+def test_zygote_lease_release_uses_physical_exit_not_delayed_exit_code(
+    managed, monkeypatch, exited
+):
+    """A delayed forkserver status must not leave a dead Runner holding the Git lease."""
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    manager = ZygoteManager()
+    proc = ZygoteRunnerProc(child.pid, manager)
+    monkeypatch.setattr(manager, "poll", lambda *args, **kwargs: None)
+    lease = acquire_workspace(managed.root, managed.identity["host_id"], managed.load()["path"])
+    assert lease is not None
+    host = object.__new__(HostProcess)
+    host._worktree_leases = {id(proc): lease}
+    maintenance = []
+    host._trigger_maintenance = maintenance.append
+    try:
+        if exited:
+            asyncio.run(host._stop_runner_and_trigger(proc, "runner_stopped"))
+            child.wait(timeout=5)
+            assert maintenance == ["runner_stopped"]
+        else:
+            host._release_worktree_lease(proc)
+        assert managed.occupancy.exists() is not exited
+        if exited:
+            replacement = acquire_workspace(
+                managed.root, managed.identity["host_id"], managed.load()["path"]
+            )
+            assert replacement is not None
+            replacement.release()
+        else:
+            with pytest.raises(WorktreeError, match=r"busy|occupancy"):
+                acquire_workspace(
+                    managed.root, managed.identity["host_id"], managed.load()["path"]
+                )
+        assert proc.returncode is None, "lease proof must not fabricate the exit code"
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
+        if managed.occupancy.exists():
+            lease.release()
+        manager.stop()

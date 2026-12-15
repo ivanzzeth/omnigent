@@ -1704,7 +1704,12 @@ class HostProcess:
         return await asyncio.shield(task)
 
     def _release_worktree_lease(self, proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
-        if proc.poll() is not None:
+        exited = (
+            proc.physical_exit_confirmed()
+            if isinstance(proc, ZygoteRunnerProc)
+            else proc.poll() is not None
+        )
+        if exited:
             lease = self._worktree_leases.pop(id(proc), None)
             if lease is not None:
                 lease.release()

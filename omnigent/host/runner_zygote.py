@@ -106,6 +106,18 @@ class ZygoteRunnerProc:
                 self.returncode = code
             return self.returncode
 
+    def physical_exit_confirmed(self) -> bool:
+        """Confirm the captured process exited without waiting for exit-status IPC."""
+        process = self._process
+        if self.returncode is not None or process is None:
+            return True
+        try:
+            return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return True
+        except (psutil.AccessDenied, OSError):
+            return False
+
     def wait(self, timeout: float | None = None) -> int:
         """Block until the runner exits or *timeout* elapses.
 
