@@ -41,15 +41,18 @@ from omnigent.entities.session_resources import (
     terminal_resource_id,
     terminal_resource_view,
 )
+from omnigent.host.git_worktree import WorktreeError
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.sandbox import contained_realpath, containment_prefix, resolve_sandbox
 from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
+from omnigent.runner.git_credentials import SessionGitCredentials
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
 if TYPE_CHECKING:
+    from omnigent.entities.conversation import GitMetadataGrant
     from omnigent.harnesses.claude_native.bridge import BackgroundAgentsAfterTurnReader
     from omnigent.harnesses.claude_native.program_status import ClaudeProgramStatusPoller
     from omnigent.harnesses.claude_native.status_file import SessionStatusPoller
@@ -635,6 +638,8 @@ class SessionResourceRegistry:
         self._client_surfaces: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
+        # A retired store keeps the helper reset for this session's next process.
+        self._git_credentials: dict[str, SessionGitCredentials | None] = {}
         self._terminal_roles: dict[tuple[str, str], str] = {}
         self._terminal_lifecycles: dict[tuple[str, str], TerminalLifecycle] = {}
         self._is_alive_cache: TTLCache[str, TerminalInstance] = TTLCache(
@@ -2734,6 +2739,7 @@ class SessionResourceRegistry:
                 continue
             if terminal_resource_id(entry.terminal_name, entry.session_key) != terminal_id:
                 continue
+            await self.cleanup_git_credentials(source_session_id)
             moved = self._terminal_registry.transfer(
                 source_session_id,
                 target_session_id,
@@ -2805,7 +2811,7 @@ class SessionResourceRegistry:
             )
         return None
 
-    async def cleanup_session(self, session_id: str) -> None:
+    async def cleanup_session(self, session_id: str, *, keep_git_reset: bool = False) -> None:
         """Close all resources owned by a session.
 
         Closes the primary OSEnv and delegates terminal cleanup
@@ -2816,6 +2822,7 @@ class SessionResourceRegistry:
         """
         with self._lock:
             status_poller = self._status_pollers.get(session_id)
+        await self.cleanup_git_credentials(session_id, keep_reset=keep_git_reset)
         self._take_session_status_memo(session_id)
         with self._lock:
             self._session_activity_epoch.pop(session_id, None)
@@ -2886,6 +2893,86 @@ class SessionResourceRegistry:
                 )
         if cancelled is not None:
             raise cancelled
+
+    def git_credentials_env(self, session_id: str, *, allow_store: bool = True) -> dict[str, str]:
+        if session_id not in self._git_credentials:
+            return {}
+        resource = self._git_credentials[session_id]
+        if allow_store and resource is not None:
+            return dict(resource.env)
+        return {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "credential.helper",
+            "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_PARAMETERS": "",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+
+    def has_live_git_credentials(self, session_id: str) -> bool:
+        return self._git_credentials.get(session_id) is not None
+
+    async def git_credentials_are_current(
+        self, session_id: str, grant: GitMetadataGrant, workspace: Path
+    ) -> bool:
+        resource = self._git_credentials.get(session_id)
+        if resource is None:
+            return False
+        try:
+            current = await asyncio.to_thread(resource.is_current, grant, workspace)
+        except (ValueError, WorktreeError, OSError):
+            return False
+        return current and self._git_credentials.get(session_id) is resource
+
+    async def cleanup_git_credentials(
+        self,
+        session_id: str,
+        *,
+        expected: SessionGitCredentials | None = None,
+        keep_reset: bool = False,
+    ) -> bool:
+        if session_id not in self._git_credentials:
+            return False
+        resource = self._git_credentials[session_id]
+        if expected is not None and resource is not expected:
+            return False
+        if keep_reset:
+            self._git_credentials[session_id] = None
+        else:
+            del self._git_credentials[session_id]
+        if resource is None:
+            return False
+        await run_sync_cleanup(
+            resource.close, component="session_git_credentials", session_id=session_id
+        )
+        return True
+
+    async def prepare_git_credentials(
+        self, session_id: str, grant: GitMetadataGrant, workspace: Path
+    ) -> SessionGitCredentials | None:
+        if self.has_live_git_credentials(session_id):
+            raise RuntimeError("Git credentials already registered for session")
+        keep_reset = session_id in self._git_credentials
+        resource = SessionGitCredentials()
+        self._git_credentials[session_id] = resource
+        try:
+            await asyncio.to_thread(resource.prepare, grant, workspace)
+        except BaseException:
+            await self.cleanup_git_credentials(
+                session_id, expected=resource, keep_reset=keep_reset
+            )
+            raise
+        if self._git_credentials.get(session_id) is not resource:
+            return None
+        if not resource.env:
+            await self.cleanup_git_credentials(
+                session_id, expected=resource, keep_reset=keep_reset
+            )
+            return None
+        return resource
+
+    async def cleanup_all_git_credentials(self) -> None:
+        for session_id in list(self._git_credentials):
+            await self.cleanup_git_credentials(session_id)
 
     def has_primary_env(self, session_id: str) -> bool:
         """Check if a primary env has been materialized.

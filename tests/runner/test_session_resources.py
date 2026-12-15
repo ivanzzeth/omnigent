@@ -46,6 +46,8 @@ from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient, make_test_terminal_instance
+from tests.runner.test_git_credentials import fill
+from tests.runner.test_git_credentials import git_owner as git_owner
 
 
 @dataclass
@@ -1117,7 +1119,9 @@ async def test_repeated_terminal_shell_requests_share_one_liveness_check_and_rea
 
 @pytest.mark.asyncio
 async def test_transfer_terminal_moves_resource_without_closing(
+    app: FastAPI,
     client: httpx.AsyncClient,
+    git_owner,
     registry: TerminalRegistry,
 ) -> None:
     """
@@ -1130,6 +1134,14 @@ async def test_transfer_terminal_moves_resource_without_closing(
     """
     source = registry.get("conv_abc", "bash", "s1")
     assert source is not None
+
+    _, cwd, grant, _, marker = git_owner
+    resources = app.state.session_resource_registry
+    credential = await resources.prepare_git_credentials("conv_abc", grant, cwd)
+    assert credential is not None
+    retained_env = resources.git_credentials_env("conv_abc")
+    assert fill(cwd, retained_env).returncode == 0
+    marker.unlink()
 
     resp = await client.post(
         "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/transfer",
@@ -1145,6 +1157,11 @@ async def test_transfer_terminal_moves_resource_without_closing(
     assert registry.get("conv_new", "bash", "s1") is source
     assert source.conversation_link == "http://127.0.0.1:8000/c/conv_new"
     assert source.running is True
+    assert resources.git_credentials_env("conv_new") == {}
+    assert resources.git_credentials_env("conv_abc") == {}
+    assert credential.directory is None
+    assert fill(cwd, retained_env).returncode != 0
+    assert not marker.exists()
 
 
 @pytest.mark.asyncio

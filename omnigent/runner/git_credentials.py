@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from omnigent.config import load_global_config
 from omnigent.entities.conversation import GitMetadataGrant
-from omnigent.host.git_worktree import authorized_git_metadata_paths
+from omnigent.host.git_worktree import _run_git, authorized_git_metadata_paths
 from omnigent.inner._proc import kill_tree, remember_process_group, spawn_kwargs
 from omnigent.native.native_bridge_common import (
     bridge_dir_preparation_lock,
@@ -54,6 +54,23 @@ def owner_repositories() -> list[str]:
     return repos
 
 
+def _binding(
+    grant: GitMetadataGrant, workspace: Path, env: dict[str, str]
+) -> tuple[tuple[Path, Path, Path, Path], str]:
+    paths = authorized_git_metadata_paths(workspace, grant, env=env)
+    remote = _run_git(["remote", "get-url", "origin"], cwd=grant.source_workspace, env=env)
+    if remote.returncode:
+        raise ValueError("Cannot resolve the authorized Git repository")
+    return paths, remote.stdout.strip()
+
+
+def _prepare_env() -> dict[str, str]:
+    return {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+
 class SessionGitCredentials:
     """Internal resource; its caller owns registration and must close it."""
 
@@ -62,12 +79,27 @@ class SessionGitCredentials:
         self._lock = threading.Lock()
         self._closed = False
         self.env: dict[str, str] = {}
+        self._binding: tuple[GitMetadataGrant, tuple[Path, Path, Path, Path], str] | None = None
 
     def _discard(self) -> None:
         if self.directory is not None:
             self.directory.cleanup()
             self.directory = None
         self.env = {}
+        self._binding = None
+
+    def is_current(self, grant: GitMetadataGrant, workspace: Path) -> bool:
+        """Revalidate an existing store without re-running credential fill."""
+        with self._lock:
+            if self._binding is None or self._binding[0] != grant:
+                return False
+            if self.directory is None or not (Path(self.directory.name) / "credentials").is_file():
+                return False
+            repositories = owner_repositories()
+            if self._binding[2] not in repositories:
+                return False
+            paths, repository = _binding(grant, workspace, _prepare_env())
+            return self._binding == (grant, paths, repository)
 
     def prepare(self, grant: GitMetadataGrant | None, workspace: Path) -> None:
         """Read owner authorization anew; never accept caller-supplied repository selections."""
@@ -80,9 +112,10 @@ class SessionGitCredentials:
             repositories = owner_repositories()
             if not repositories:
                 return
-            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-            env["GIT_TERMINAL_PROMPT"] = "0"
-            bound_paths = authorized_git_metadata_paths(workspace, grant, env=env)
+            env = _prepare_env()
+            bound_paths, repository = _binding(grant, workspace, env)
+            if repository not in repositories:
+                return
 
             def git(args: list[str], cwd: Path, data: bytes | None = None) -> bytes:
                 with subprocess.Popen(
@@ -108,11 +141,6 @@ class SessionGitCredentials:
                         kill_tree(process)
                         process.communicate()
 
-            repository = (
-                git(["remote", "get-url", "origin"], Path(grant.source_workspace)).decode().strip()
-            )
-            if repository not in repositories:
-                return
             root = credential_root()
             native_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
             for boundary in (*bound_paths, native_home):
@@ -149,6 +177,7 @@ class SessionGitCredentials:
                 for index, (key, value) in enumerate(values):
                     self.env[f"GIT_CONFIG_KEY_{index}"] = key
                     self.env[f"GIT_CONFIG_VALUE_{index}"] = value
+                self._binding = (grant.model_copy(deep=True), bound_paths, repository)
             except BaseException:
                 self._discard()
                 raise

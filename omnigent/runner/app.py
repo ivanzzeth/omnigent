@@ -1550,7 +1550,7 @@ def create_runner_app(
     _session_snapshot_locks: dict[str, asyncio.Lock] = {}  # session_id → snapshot fetch lock
     _session_spec_locks: dict[str, asyncio.Lock] = {}  # session_id → spec resolution lock
     _session_init_tasks: dict[
-        tuple[str, str, str | None, str | None], asyncio.Task[JSONResponse]
+        tuple[str, str, str | None, str | None, str | None], asyncio.Task[JSONResponse]
     ] = {}
     _recovery_turn_ids: dict[str, set[str]] = {}
     _recovery_blocked_sessions: set[str] = set()
@@ -3159,7 +3159,9 @@ def create_runner_app(
             title=" ".join(title.split()),
         )
 
-    async def _initialize_session(body: _JsonObject) -> JSONResponse:
+    async def _initialize_session_body(
+        body: _JsonObject, rollback: contextlib.AsyncExitStack
+    ) -> JSONResponse:
         from omnigent.runner.session_init_protocol import RunnerInferenceConfigMismatch
 
         raw_id = body.get("session_id")
@@ -3391,6 +3393,77 @@ def create_runner_app(
                 server_client=server_client,
                 routing_class=_routing_class,
             )
+            snapshot = init_context.envelope.snapshot if init_context.envelope else None
+            grant = (
+                snapshot.git_metadata_grant
+                if snapshot and harness_name == "codex-native"
+                else None
+            )
+            had_credentials = resource_registry.has_live_git_credentials(session_id)
+            from omnigent.runner.git_credentials import owner_repositories
+
+            async def teardown_git_consumers() -> None:
+                await _native_runtime.teardown_codex_native_app_server(session_id)
+                await _teardown_session_terminals(session_id)
+                await process_manager.release(session_id)
+
+            binding_matches = (
+                grant is not None
+                and snapshot is not None
+                and grant.host_id == snapshot.host_id
+                and grant.worktree_workspace == snapshot.workspace
+                and grant.branch == snapshot.git_branch
+            )
+            reusable = (
+                grant is not None
+                and binding_matches
+                and await resource_registry.git_credentials_are_current(
+                    session_id, grant, Path(grant.worktree_workspace)
+                )
+            )
+            if not reusable and (had_credentials or (grant is not None and owner_repositories())):
+                if (
+                    initially_active
+                    or session_id in _active_turns
+                    or resource_registry.session_turn_is_active(session_id)
+                ):
+                    if had_credentials:
+                        await resource_registry.cleanup_git_credentials(
+                            session_id, keep_reset=True
+                        )
+                    return JSONResponse(
+                        status_code=409, content={"error": "git_credentials_session_active"}
+                    )
+                if not _session_cache_generation_is_current(session_id, spec_cache_generation):
+                    return JSONResponse(
+                        status_code=409, content={"error": "git_credentials_init_superseded"}
+                    )
+                if had_credentials:
+                    await resource_registry.cleanup_git_credentials(session_id, keep_reset=True)
+                    await teardown_git_consumers()
+                if grant is not None:
+                    if not binding_matches:
+                        return JSONResponse(
+                            status_code=409, content={"error": "git_credentials_binding_mismatch"}
+                        )
+                    credentials = await resource_registry.prepare_git_credentials(
+                        session_id, grant, Path(grant.worktree_workspace)
+                    )
+                    if credentials is not None:
+
+                        async def rollback_git_credentials() -> None:
+                            if await resource_registry.cleanup_git_credentials(
+                                session_id, expected=credentials, keep_reset=had_credentials
+                            ):
+                                await teardown_git_consumers()
+
+                        rollback.push_async_callback(rollback_git_credentials)
+                        if not had_credentials:
+                            await teardown_git_consumers()
+                if not _session_cache_generation_is_current(session_id, spec_cache_generation):
+                    return JSONResponse(
+                        status_code=409, content={"error": "git_credentials_init_superseded"}
+                    )
             # Seed the initial spawn with the persisted /model override so a
             # model-pinned session's first turn doesn't force a wasteful
             # model-switch respawn. Current servers ship the override in the
@@ -3792,6 +3865,11 @@ def create_runner_app(
                 build_context=_launch_build,
                 resolve_agent_spec=_launch_resolve_spec,
             )
+            if harness_name == "codex-native" and (
+                not _launch_result
+                or not _session_cache_generation_is_current(session_id, spec_cache_generation)
+            ):
+                await rollback.aclose()
             # Only claude reported terminal_ready in the create-session response.
             if harness_name == "claude-native":
                 terminal_ready = _launch_result
@@ -4085,6 +4163,13 @@ def create_runner_app(
             },
         )
 
+    async def _initialize_session(body: _JsonObject) -> JSONResponse:
+        async with contextlib.AsyncExitStack() as rollback:
+            response = await _initialize_session_body(body, rollback)
+            if response.status_code < 400:
+                rollback.pop_all()
+            return response
+
     @app.post("/v1/sessions")
     async def create_session(request: Request) -> JSONResponse:
         body = await request.json()
@@ -4126,12 +4211,24 @@ def create_runner_app(
                     envelope.snapshot.terminal_launch_args,
                 ]
             )
+        grant = envelope.snapshot.git_metadata_grant if envelope is not None else None
         key = (
             session_id,
             agent_id,
             sub_agent_name if isinstance(sub_agent_name, str) else None,
             preparation_key,
+            grant.model_dump_json() if grant is not None else None,
         )
+        if any(
+            old_key[0] == session_id
+            and old_key != key
+            and (grant is not None or old_key[4] is not None)
+            and not task.done()
+            for old_key, task in _session_init_tasks.items()
+        ):
+            return JSONResponse(
+                status_code=409, content={"error": "git_credentials_init_in_progress"}
+            )
         if envelope is not None and envelope.snapshot.preparation is not None:
             previous = [
                 task
@@ -9675,6 +9772,8 @@ def create_runner_app(
     async def cleanup_session_resources(
         session_id: str,
     ) -> JSONResponse:
+        if await resource_registry.cleanup_git_credentials(session_id, keep_reset=True):
+            await _native_runtime.teardown_codex_native_app_server(session_id)
         _required_terminal_exit_errors.pop(session_id, None)
         _clean_terminal_exit_responses.pop(session_id, None)
         _codex_terminal_ensure_locks.pop(session_id, None)
@@ -9690,7 +9789,7 @@ def create_runner_app(
         _repl_terminal_ensure_locks.pop(session_id, None)
         if process_manager is not None:
             await process_manager.release(session_id)
-        await resource_registry.cleanup_session(session_id)
+        await resource_registry.cleanup_session(session_id, keep_git_reset=True)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,
@@ -9706,6 +9805,9 @@ def create_runner_app(
 
     @app.post("/v1/sessions/{session_id}/reset-state")
     async def reset_session_state(session_id: str) -> JSONResponse:
+        _clear_session_agent_caches(session_id)
+        if await resource_registry.cleanup_git_credentials(session_id, keep_reset=True):
+            await _native_runtime.teardown_codex_native_app_server(session_id)
         _required_terminal_exit_errors.pop(session_id, None)
         _clean_terminal_exit_responses.pop(session_id, None)
         _codex_terminal_ensure_locks.pop(session_id, None)
@@ -9722,8 +9824,7 @@ def create_runner_app(
         await _teardown_session_terminals(session_id)
         if process_manager is not None:
             await process_manager.release(session_id)
-        await resource_registry.cleanup_session(session_id)
-        _clear_session_agent_caches(session_id)
+        await resource_registry.cleanup_session(session_id, keep_git_reset=True)
         return JSONResponse(
             status_code=200,
             content={
