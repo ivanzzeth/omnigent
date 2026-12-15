@@ -1006,6 +1006,7 @@ def _build_runner_env(
     harness_tmp_parent: Path | None = None,
     inference_config: dict[str, object] | None = None,
     session_env: Mapping[str, str] | None = None,
+    task_mcp: dict[str, object] | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -1082,6 +1083,11 @@ def _build_runner_env(
     if session_env:
         env.update(session_env)
         env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    env.pop(RUNNER_MCP_INHERITANCE_ENV, None)
+    if task_mcp is not None:
+        env[RUNNER_MCP_INHERITANCE_ENV] = json.dumps(task_mcp)
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -2155,6 +2161,19 @@ class HostProcess:
         # Off the loop: the check runs ``<cli> --version``, up to 10s on a hung
         # CLI, which inline would stall the keepalive pong and every other frame.
         from omnigent.inference_config import binding_for_harness
+        from omnigent.mcp_inheritance import check_task_mcp_harness, parse_task_mcp_inheritance
+
+        if frame.task_mcp is not None:
+            try:
+                parse_task_mcp_inheritance(frame.task_mcp)
+                check_task_mcp_harness(frame.harness)
+            except ValueError as exc:
+                return self._launch_failed(
+                    frame,
+                    str(exc),
+                    error_code=str(exc).partition(":")[0],
+                    error_category=ErrorCategory.CONFIG,
+                )
 
         has_binding = (
             frame.harness is not None
@@ -2281,6 +2300,7 @@ class HostProcess:
             harness_tmp_parent=self._harness_tmp_parent,
             inference_config=frame.inference_config,
             session_env=session_env,
+            task_mcp=frame.task_mcp,
         )
         # The connected Host owns identity; caller passthrough cannot replace it.
         env[HOST_ID_ENV_VAR] = self._identity.host_id

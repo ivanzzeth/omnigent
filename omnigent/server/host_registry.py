@@ -43,6 +43,7 @@ from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
+    CAP_TASK_MCP_INHERITANCE,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
@@ -688,6 +689,31 @@ class HostRegistry:
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
+
+        self.task_mcp_policy: Callable[[str], dict[str, object] | None] | None = None
+
+    async def launch_task_mcp(
+        self, conn: HostConnection, session_id: str, harness: str | None
+    ) -> dict[str, object] | None:
+        """Load the bound policy from the server's task authority on every launch."""
+        if self.task_mcp_policy is None:
+            return None
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.mcp_inheritance import check_task_mcp_harness, parse_task_mcp_inheritance
+
+        try:
+            policy = await asyncio.to_thread(self.task_mcp_policy, session_id)
+            if policy is None:
+                return None
+            parse_task_mcp_inheritance(policy)
+            check_task_mcp_harness(harness)
+            if CAP_TASK_MCP_INHERITANCE not in conn.hello.capabilities:
+                raise ValueError(
+                    "task_mcp_inheritance_unsupported: upgrade the connected Host SDK"
+                )
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+        return policy
 
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""

@@ -578,9 +578,15 @@ def test_harness_override_keeps_codex_native_inheriting(launch):
 
 
 @pytest.mark.skipif(shutil.which("codex") is None, reason="Codex CLI not installed")
-def test_real_codex_enables_only_allowlisted_servers_in_strict_mode(launch):
+@pytest.mark.parametrize("managed", [False, True])
+def test_real_codex_enables_only_allowlisted_servers_in_strict_mode(launch, managed, monkeypatch):
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
     home, repo = launch
-    write_mcp_inheritance({"inherit": False, "allow": ["kept"]})
+    if managed:
+        monkeypatch.setenv(RUNNER_MCP_INHERITANCE_ENV, '{"inherit": false, "allow": ["kept"]}')
+    else:
+        write_mcp_inheritance({"inherit": False, "allow": ["kept"]})
     _write(
         home / "config.toml",
         _TOML_1_1_CONFIG

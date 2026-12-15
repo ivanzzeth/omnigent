@@ -32,6 +32,7 @@ from fastapi import FastAPI
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_PLAN_AT_LAUNCH,
+    CAP_TASK_MCP_INHERITANCE,
     HostHelloFrame,
     HostLaunchRunnerFrame,
     HostStatFrame,
@@ -380,6 +381,33 @@ async def test_codex_plan_create_checks_host_before_persisting(
         )
         assert {conv.id for conv in conv_store.list_conversations().data} == existing_ids
         assert not cap.launch
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "claude-native"])
+async def test_multipart_launch_carries_bound_task_mcp_to_host(
+    register_host: RegisterHost, client: httpx.AsyncClient, app: FastAPI, harness: str
+) -> None:
+    cap = register_host()
+    registry = app.state.host_registry
+    registry.get(_HOST_ID).hello.capabilities.append(CAP_TASK_MCP_INHERITANCE)
+    policy = {"inherit": False, "allow": ["docs"]}
+    resolved_sessions = []
+
+    def bound_policy(session_id):
+        resolved_sessions.append(session_id)
+        return policy
+
+    registry.task_mcp_policy = bound_policy
+    response = await _multipart_create(
+        client,
+        {"host_id": _HOST_ID, "workspace": _WORKSPACE},
+        executor={"type": "omnigent", "config": {"harness": harness}},
+    )
+    assert response.status_code == 201, response.text
+    assert resolved_sessions == [response.json()["session_id"]]
+    assert len(cap.launch) == 1
+    assert cap.launch[0].harness == harness
+    assert cap.launch[0].task_mcp == policy
 
 
 async def test_multipart_create_rejects_workspace_missing_on_host(

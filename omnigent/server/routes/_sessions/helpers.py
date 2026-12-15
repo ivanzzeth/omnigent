@@ -6996,6 +6996,8 @@ async def _launch_runner_on_host_locked(
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
     await host_registry.admit_launch(host_conn, conv.id)
+    harness = _resolve_harness(conv)
+    task_mcp = await host_registry.launch_task_mcp(host_conn, conv.id, harness)
     if recovery is not None and (
         recovery_allowed is None
         or not await asyncio.to_thread(recovery_allowed)
@@ -7105,7 +7107,8 @@ async def _launch_runner_on_host_locked(
                 # Canonical harness (see _resolve_harness) so the host runs the
                 # same configuration check it does at create-time launch. None
                 # (agent not resolvable) skips the host-side check — fail open.
-                harness=_resolve_harness(conv),
+                harness=harness,
+                task_mcp=task_mcp,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None

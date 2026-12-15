@@ -2105,6 +2105,7 @@ async def prepare_codex_provider_config(
     client_surface: str | None = None,
     app_server_command: tuple[str, ...] = (),
     allow_discovery: bool = True,
+    mcp_launch_context: tuple[Sequence[str], Path] | None = None,
 ) -> list[str]:
     """Materialize provider config, attributing gateway providers Codex inherits.
 
@@ -2125,7 +2126,23 @@ async def prepare_codex_provider_config(
     if not allow_discovery:
         _logger.info("Codex provider attribution skipped: discovery requires loopback access")
         return overrides
+    from omnigent.mcp_disabled_servers import plan_codex_launch
+    from omnigent.mcp_inheritance import task_mcp_inheritance
+
     executable, *launch_args = app_server_command or (codex_path,)
+    probe_overrides: Sequence[str] = overrides
+    if task_mcp_inheritance("codex-native") is not None:
+        # The provider probe also initializes an app-server. Apply the original
+        # plan before it can discover any task-external MCP servers.
+        mcp_args, mcp_cwd = mcp_launch_context or (launch_args, cwd)
+        probe_overrides = plan_codex_launch(
+            overrides,
+            executor="codex-native",
+            active_harnesses=None,
+            codex_home=codex_home,
+            cwd=mcp_cwd,
+            launch_args=mcp_args,
+        ).config_overrides
     try:
         async with (
             asyncio.timeout(_PROVIDER_CONFIG_PROBE_TIMEOUT_SECONDS),
@@ -2134,7 +2151,7 @@ async def prepare_codex_provider_config(
                 env={**env, "CODEX_HOME": str(codex_home)},
                 cwd=cwd,
                 client_name="omnigent-codex-config-probe",
-                config_overrides=overrides,
+                config_overrides=probe_overrides,
                 launch_args=launch_args,
             ) as client,
         ):
@@ -2870,6 +2887,7 @@ class CodexNativeAppServer:
             self.developer_instructions,
             use_current_base=compose_profile_instructions,
         )
+        mcp_launch_args, mcp_launch_cwd = self._mcp_launch_context()
         self.config_overrides = await prepare_codex_provider_config(
             self.codex_home,
             self.config_overrides,
@@ -2879,6 +2897,7 @@ class CodexNativeAppServer:
             env=self.env,
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
+            mcp_launch_context=(mcp_launch_args, mcp_launch_cwd),
         )
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
@@ -2930,7 +2949,6 @@ class CodexNativeAppServer:
             plan_codex_launch,
         )
 
-        mcp_launch_args, mcp_launch_cwd = self._mcp_launch_context()
         mcp_plan = plan_codex_launch(
             self.config_overrides,
             executor="codex-native",

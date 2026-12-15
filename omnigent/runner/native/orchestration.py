@@ -11167,6 +11167,9 @@ async def _resolve_native_spawn_env(
         native harness with a registered spawn-env builder (caller keeps its
         existing ``spawn_env``).
     """
+    from omnigent.mcp_inheritance import task_mcp_inheritance
+
+    task_mcp_inheritance(harness_name)
     agent = native_coding_agent_for_harness(harness_name)
     if agent is None:
         return None

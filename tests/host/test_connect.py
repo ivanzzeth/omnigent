@@ -5837,6 +5837,28 @@ def test_build_runner_env_session_env_bypasses_allowlist_and_overrides_daemon_va
     assert env["OMNIGENT_RUNNER_SESSION_ENV_NAMES"] == "ARCATERM_CAPABILITY,SSH_AUTH_SOCK"
 
 
+@pytest.mark.parametrize("policy", [None, {"inherit": False, "allow": ["docs"]}])
+def test_runner_mcp_policy_comes_from_the_host_frame(policy):
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    env = _build_runner_env(
+        {"OPENAI_API_KEY": "fixture", "HOME": "/example/home"},
+        server_url="http://server",
+        runner_id="runner_abc",
+        binding_token="fixture",
+        workspace="/ws",
+        parent_pid=42,
+        session_env={RUNNER_MCP_INHERITANCE_ENV: '{"inherit": true}'},
+        task_mcp=policy,
+    )
+    assert env["OPENAI_API_KEY"] == "fixture"
+    assert env["HOME"] == "/example/home"
+    if policy is None:
+        assert RUNNER_MCP_INHERITANCE_ENV not in env
+    else:
+        assert json.loads(env[RUNNER_MCP_INHERITANCE_ENV]) == policy
+
+
 def test_dispatch_trace_context_reaches_runner_but_not_daemon(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

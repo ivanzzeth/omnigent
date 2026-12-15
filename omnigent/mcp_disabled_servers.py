@@ -30,7 +30,7 @@ from tomlkit.exceptions import TOMLKitError
 
 from omnigent.config import global_config_path
 from omnigent.harnesses.codex_native.launch_args import _merge_tables, codex_config_overrides
-from omnigent.mcp_inheritance import McpInheritance, resolve_mcp_inheritance
+from omnigent.mcp_inheritance import McpInheritance, resolve_mcp_inheritance, task_mcp_inheritance
 
 HarnessKey = Literal["claude", "codex"]
 ExecutorId = Literal["claude-native", "claude-sdk", "codex-native", "codex"]
@@ -553,6 +553,8 @@ def apply_claude_settings(
         if additions:
             merged["deniedMcpServers"] = [*denied, *additions]
     if not inheritance.inherit:
+        if task_mcp_inheritance(executor) is not None:
+            merged["disableClaudeAiConnectors"] = True
         merged["allowedMcpServers"] = [
             {"serverName": name} for name in inheritance.allowed_names()
         ]
@@ -804,6 +806,9 @@ def plan_codex_launch(
         outside the allowlist, since it outranks the ``-c`` disables.
     """
     original = tuple(config_overrides)
+    if task_mcp_inheritance(executor) is not None:
+        # Plugin and connector MCPs are not entries in the native mcp_servers table.
+        original += ("features.plugins=false", "features.apps=false")
     entries = _active_entries("codex", active_harnesses)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
