@@ -800,3 +800,44 @@ def test_concurrent_missing_reads_log_once(caplog):
         results = list(pool.map(lambda _: is_disabled(ServerKey("claude", "fixture")), range(40)))
     assert not any(results)
     assert len(caplog.records) == 1
+
+
+def test_runner_policy_uses_native_codex_and_claude_launch_plans(tmp_path, monkeypatch):
+    from omnigent.mcp_disabled_servers import plan_codex_launch
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    monkeypatch.setenv(RUNNER_MCP_INHERITANCE_ENV, '{"inherit": false, "allow": ["docs"]}')
+    config = tmp_path / "config.toml"
+    contents = (
+        b'model_provider="example"\n[features]\nplugins=true\napps=true\n'
+        b'[mcp_servers.random_personal_alias]\ncommand="fixture"\n'
+        b'[mcp_servers.docs]\ncommand="fixture"\n'
+        b'[mcp_servers.omnigent]\ncommand="fixture"\n'
+    )
+    config.write_bytes(contents)
+    plan = plan_codex_launch(
+        ('model_provider="example"',),
+        executor="codex-native",
+        active_harnesses=None,
+        codex_home=tmp_path,
+        cwd=tmp_path,
+        launch_args=("-c", 'mcp_servers.from_profile.command="fixture"'),
+    )
+    assert plan.config_overrides == plan.fallback_config_overrides
+    assert set(plan.config_overrides) == {
+        'model_provider="example"',
+        "features.plugins=false",
+        "features.apps=false",
+        "mcp_servers.random_personal_alias.enabled=false",
+        "mcp_servers.from_profile.enabled=false",
+    }
+    assert config.read_bytes() == contents
+    assert apply_claude_settings(
+        {}, executor="claude-native", active_harnesses=None, discover_inherited=False
+    ) == {
+        "allowedMcpServers": [{"serverName": "omnigent"}, {"serverName": "docs"}],
+        "disableClaudeAiConnectors": True,
+    }
+    assert claude_loaded_anyway(
+        ["omnigent", "docs", "plugin:fixture:personal"], active_harnesses=None
+    ) == ("plugin:fixture:personal",)

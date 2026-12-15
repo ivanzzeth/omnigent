@@ -151,3 +151,37 @@ def test_unreadable_user_config_warns_once_and_inherits(config_home, caplog, mon
         record for record in caplog.records if "cannot read MCP inheritance" in record.getMessage()
     ]
     assert len(warnings) == 1
+
+
+def test_runner_policy_overrides_global_and_harness_preferences(config_home, monkeypatch):
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    source = config_home / "config.yaml"
+    content = (
+        b"mcp: {inherit: true, allow: [ambient]}\n"
+        b"harness:\n  codex-native:\n    mcp: {inherit: true}\n"
+    )
+    source.write_bytes(content)
+    with monkeypatch.context() as task:
+        task.setenv(RUNNER_MCP_INHERITANCE_ENV, '{"inherit": false, "allow": ["docs"]}')
+        for executor in ("codex", "codex-native", "claude-sdk", "claude-native"):
+            assert resolve_mcp_inheritance(executor).allowed_names() == ("omnigent", "docs")
+            assert not resolve_mcp_inheritance(executor).allows("ambient")
+        with pytest.raises(ValueError, match="task_mcp_inheritance_unsupported"):
+            resolve_mcp_inheritance("cursor-native")
+    with monkeypatch.context() as task:
+        task.setenv(RUNNER_MCP_INHERITANCE_ENV, '{"inherit": false}')
+        assert resolve_mcp_inheritance("codex-native").allowed_names() == ("omnigent",)
+    assert resolve_mcp_inheritance("codex-native").inherit
+    assert source.read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    "policy", ["null", "{}", "broken", '{"inherit": true}', '{"inherit": false, "allow": "all"}']
+)
+def test_malformed_runner_policy_does_not_inherit(monkeypatch, policy):
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    monkeypatch.setenv(RUNNER_MCP_INHERITANCE_ENV, policy)
+    with pytest.raises(ValueError, match="invalid_task_mcp_inheritance"):
+        resolve_mcp_inheritance("codex-native")

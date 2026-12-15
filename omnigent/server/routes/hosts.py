@@ -1327,6 +1327,7 @@ def create_hosts_router(
             harness = await _resolve_agent_harness(target.conv, agent_store, agent_cache)
 
         git_branch: str | None = None
+        task_mcp = await host_registry.launch_task_mcp(conn, body.session_id, harness)
         worktree = None
 
         async def _rollback_worktree() -> None:
@@ -1635,6 +1636,7 @@ def create_hosts_router(
                 workspace=workspace,
                 session_id=body.session_id,
                 harness=harness,
+                task_mcp=task_mcp,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]

@@ -941,7 +941,8 @@ def test_hello_frame_empty_runners() -> None:
 
 
 @pytest.mark.parametrize("recovery", [False, True])
-def test_launch_runner_frame_round_trip(recovery: bool) -> None:
+@pytest.mark.parametrize("task_mcp", [None, {"inherit": False, "allow": ["docs"]}])
+def test_launch_runner_frame_round_trip(recovery: bool, task_mcp: dict | None) -> None:
     """
     Verify HostLaunchRunnerFrame survives encode → decode.
 
@@ -954,6 +955,7 @@ def test_launch_runner_frame_round_trip(recovery: bool) -> None:
         workspace="/Users/corey/projects/frontend",
         session_id="conv_abc123",
         recovery=recovery,
+        task_mcp=task_mcp,
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert isinstance(decoded, HostLaunchRunnerFrame)
@@ -962,6 +964,7 @@ def test_launch_runner_frame_round_trip(recovery: bool) -> None:
     assert decoded.workspace == "/Users/corey/projects/frontend"
     assert decoded.session_id == "conv_abc123"
     assert decoded.recovery is recovery
+    assert decoded.task_mcp == task_mcp
 
 
 def test_launch_runner_superseded_runner_ids_round_trip() -> None:

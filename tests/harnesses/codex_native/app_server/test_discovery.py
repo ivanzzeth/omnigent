@@ -984,6 +984,7 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
         if allow or probed
     ],
 )
+@pytest.mark.parametrize("managed", [False, True])
 async def test_provider_attribution_probes_only_when_codex_may_pick_the_provider(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -991,8 +992,13 @@ async def test_provider_attribution_probes_only_when_codex_may_pick_the_provider
     app_server_command: tuple[str, ...],
     probed: bool,
     allow_discovery: bool,
+    managed: bool,
 ) -> None:
     from omnigent.harnesses.codex_native import app_server
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    if managed:
+        monkeypatch.setenv(RUNNER_MCP_INHERITANCE_ENV, '{"inherit": false}')
 
     codex_home = tmp_path / "home"
     codex_home.mkdir()
@@ -1004,6 +1010,7 @@ async def test_provider_attribution_probes_only_when_codex_may_pick_the_provider
         '[model_providers.inactive_gateway]\nname = ""\n'
         'base_url = "https://gateway.example.test/ai-gateway/codex/v1"\n'
         'auth = {command = "provider-secret-helper"}\n'
+        '[mcp_servers.arbitrary_personal]\ncommand = "fixture"\n'
     )
     started = AsyncMock(side_effect=OSError("probe started"))
     monkeypatch.setattr(app_server, "_start_codex_model_discovery_process", started)
@@ -1018,6 +1025,10 @@ async def test_provider_attribution_probes_only_when_codex_may_pick_the_provider
     )
     assert result == overrides
     assert started.await_count == int(probed and allow_discovery)
+    if probed and allow_discovery:
+        probe_args = started.await_args.kwargs["config_overrides"]
+        assert ("mcp_servers.arbitrary_personal.enabled=false" in probe_args) is managed
+        assert ("features.plugins=false" in probe_args) is managed
     provider = tomllib.loads(config_path.read_text())["model_providers"]["inactive_gateway"]
     assert provider["name"] == "inactive_gateway"
     assert provider["base_url"] == "https://gateway.example.test/ai-gateway/codex/v1"

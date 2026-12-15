@@ -94,6 +94,7 @@ CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
 CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
+CAP_TASK_MCP_INHERITANCE = "task_mcp_inheritance_v1"
 CAP_NATIVE_TASK_PERMISSIONS = "native_task_permissions_v1"
 CAP_PREPARE_TASK_WORKSPACE = "prepare_task_workspace_v1"
 CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
@@ -115,6 +116,7 @@ CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
     CAP_NATIVE_TASK_PERMISSIONS,
+    CAP_TASK_MCP_INHERITANCE,
     CAP_CODEX_SIDE_CHAT,
     CAP_CODEX_SIDE_CHAT_RESUME,
     CAP_CODEX_PLAN_AT_LAUNCH,
@@ -470,6 +472,7 @@ class HostLaunchRunnerFrame:
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
     recovery: bool = False
+    task_mcp: dict[str, object] | None = None
 
 
 @dataclass
@@ -1965,6 +1968,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             payload["mcp_disabled_servers_active_harnesses"] = (
                 frame.mcp_disabled_servers_active_harnesses
             )
+        if frame.task_mcp is not None:
+            payload["task_mcp"] = frame.task_mcp
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
         if frame.recovery:
@@ -3259,7 +3264,11 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     inference_config = msg.get("inference_config")
     if inference_config is not None and not isinstance(inference_config, dict):
         raise ValueError("inference_config must be an object or null")
+    task_mcp = msg.get("task_mcp")
+    if "task_mcp" in msg and not isinstance(task_mcp, dict):
+        raise ValueError("task_mcp must be an object")
     return HostLaunchRunnerFrame(
+        task_mcp=task_mcp,
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),

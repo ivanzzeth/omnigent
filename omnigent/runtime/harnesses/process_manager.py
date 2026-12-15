@@ -577,6 +577,12 @@ def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     merged = strip_desktop_session_env(os.environ)
     if env:
         merged.update(env)
+    from omnigent.mcp_inheritance import RUNNER_MCP_INHERITANCE_ENV
+
+    # Only the trusted launch can set the Runner policy.
+    merged.pop(RUNNER_MCP_INHERITANCE_ENV, None)
+    if RUNNER_MCP_INHERITANCE_ENV in os.environ:
+        merged[RUNNER_MCP_INHERITANCE_ENV] = os.environ[RUNNER_MCP_INHERITANCE_ENV]
     return strip_runner_auth_secrets(merged)
 
 
@@ -1350,6 +1356,9 @@ class HarnessProcessManager:
             spawn or fails to bind its socket within
             ``_SPAWN_READY_TIMEOUT_S``.
         """
+        from omnigent.mcp_inheritance import task_mcp_inheritance
+
+        task_mcp_inheritance(harness)
         module_path = _resolve_module_path(harness)
         preparation = asyncio.create_task(asyncio.to_thread(self._ensure_instance_dir))
         try:

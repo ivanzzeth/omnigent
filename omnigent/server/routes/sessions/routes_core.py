@@ -1385,6 +1385,7 @@ def register_core_routes(
             )
         conn = target.conn
         await host_registry.admit_launch(conn, session_id)
+        task_mcp = await host_registry.launch_task_mcp(conn, session_id, harness)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
         # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
@@ -1441,6 +1442,7 @@ def register_core_routes(
                 # spawning. None (agent not resolvable) skips the
                 # host-side check.
                 harness=harness,
+                task_mcp=task_mcp,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
