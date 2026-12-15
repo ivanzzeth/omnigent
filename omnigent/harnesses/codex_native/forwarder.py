@@ -522,15 +522,21 @@ class _CodexToolCall:
     :param call_id: Codex item id reused as the Omnigent call id, e.g.
         ``"call_abc"``.
     :param name: Omnigent function-call name, e.g. ``"shell"``.
-    :param arguments: Tool arguments dict, e.g. ``{"command": "pwd"}``.
+    :param arguments: Structured tool arguments dict, e.g.
+        ``{"command": "pwd"}``, or a freeform string for Responses-API
+        ``custom_tool_call.input`` / string-valued ``dynamicToolCall``
+        arguments. Freeform text is preserved as-is and never parsed as
+        JSON or executed.
     :param output: Tool result text rendered as the
         ``function_call_output``, e.g. ``"/repo\n"``.
+    :param namespace: Optional tool namespace from a dynamic/custom call.
     """
 
     call_id: str
     name: str
-    arguments: _JsonObject
+    arguments: str | _JsonObject
     output: str
+    namespace: str | None = None
 
 
 @dataclass
@@ -4145,6 +4151,15 @@ async def _handle_event(
     params = event.get("params")
     if not isinstance(method, str) or not isinstance(params, dict):
         return
+    if method == "rawResponseItem/completed":
+        # Raw notifications also carry private items. Only project the custom tool pair.
+        raw_item = params.get("item")
+        if not isinstance(raw_item, dict) or raw_item.get("type") not in (
+            "custom_tool_call",
+            "custom_tool_call_output",
+        ):
+            return
+        method = "item/completed"
     if forwarder_state is not None and _thread_started_is_subagent(event):
         child_thread_id = _thread_id_from_started_event(event)
         if child_thread_id is not None:
@@ -4286,7 +4301,7 @@ async def _handle_event(
             if await _post_user_shell_input(client, route_session_id, params, item):
                 if event_state is not None and isinstance(item_id := item.get("id"), str):
                     event_state.started_user_shell_items.add(item_id)
-        elif isinstance(item, dict) and item.get("type") == "commandExecution":
+        elif isinstance(item, dict) and item.get("type") in _LIVE_TOOL_START_ITEM_TYPES:
             call_id = await _post_tool_call_item(client, route_session_id, params, item)
             if call_id is not None and event_state is not None:
                 event_state.note_tool_call_posted(call_id)
@@ -7663,6 +7678,34 @@ async def _handle_completed_item_inner(
     if item_type in _REVIEW_MODE_ITEM_TYPES:
         await _post_review_mode_marker(client, session_id, params, item, source_id=source_id)
         return
+    if item_type == "custom_tool_call":
+        # Responses-shaped freeform call: project the invocation only.
+        # The matching ``custom_tool_call_output`` carries the result.
+        # Skip re-posting when item/started already opened the Running card.
+        tool_call = _codex_tool_call_from_item(item)
+        if tool_call is None:
+            return
+        if forwarder_state is not None and forwarder_state.take_posted_tool_call(
+            tool_call.call_id
+        ):
+            return
+        await _post_tool_call_item(
+            client,
+            session_id,
+            params,
+            item,
+            source_id=source_id,
+        )
+        return
+    if item_type == "custom_tool_call_output":
+        await _post_custom_tool_call_output(
+            client,
+            session_id,
+            params,
+            item,
+            source_id=source_id,
+        )
+        return
     if item_type in _TOOL_ITEM_TYPES:
         if item_type == "fileChange":
             await _observe_file_change(
@@ -8967,7 +9010,7 @@ async def _post_tool_call_item(
     tool_call = _codex_tool_call_from_item(item)
     if tool_call is None:
         return None
-    arguments_text = _json_string(tool_call.arguments)
+    arguments_text = _tool_arguments_text(tool_call.arguments)
     if arguments_text is None:
         _logger.warning(
             "Codex tool call arguments are not JSON serializable: call_id=%s tool=%s",
@@ -8976,20 +9019,59 @@ async def _post_tool_call_item(
         )
         return None
     source_id = source_id or _source_id(params, item)
+    item_data: _JsonObject = {
+        "agent": _AGENT_NAME,
+        "name": tool_call.name,
+        "arguments": arguments_text,
+        "call_id": tool_call.call_id,
+    }
+    if tool_call.namespace:
+        item_data["namespace"] = tool_call.namespace
     posted = await _post_external_item(
         client,
         session_id,
         item_type="function_call",
-        item_data={
-            "agent": _AGENT_NAME,
-            "name": tool_call.name,
-            "arguments": arguments_text,
-            "call_id": tool_call.call_id,
-        },
+        item_data=item_data,
         response_id=_response_id(params),
         source_id=f"{source_id}:call",
     )
     return tool_call.call_id if posted else None
+
+
+async def _post_custom_tool_call_output(
+    client: httpx.AsyncClient,
+    session_id: str,
+    params: _JsonObject,
+    item: _JsonObject,
+    *,
+    source_id: str,
+) -> None:
+    """
+    Mirror a Responses-API ``custom_tool_call_output`` as ``function_call_output``.
+
+    Live Codex app-server usually folds freeform tool results into
+    ``dynamicToolCall.contentItems``. Some surfaces still emit the
+    Responses-shaped output item alone; keep ``call_id`` association and
+    flatten typed text blocks without inventing JSON or executing content.
+    """
+    call_id = _responses_custom_call_id(item)
+    if call_id is None:
+        _logger.warning("Codex custom_tool_call_output missing call_id")
+        return
+    output = _flatten_codex_tool_output(item.get("output"))
+    if output is None:
+        output = _flatten_codex_tool_output(item.get("contentItems") or item.get("content_items"))
+    if output is None:
+        _logger.warning("Codex custom_tool_call_output missing output: call_id=%s", call_id)
+        return
+    await _post_external_item(
+        client,
+        session_id,
+        item_type="function_call_output",
+        item_data={"call_id": call_id, "output": output},
+        response_id=_response_id(params),
+        source_id=f"{source_id}:output",
+    )
 
 
 def _user_shell_command(item: _JsonObject) -> str | None:
@@ -9244,8 +9326,10 @@ def _codex_tool_call_from_item(item: _JsonObject) -> _CodexToolCall | None:
     :returns: Normalized tool call, or ``None`` for a malformed item that
         should be dropped rather than mirrored with invented fields.
     """
-    call_id = item.get("id")
     item_type = item.get("type")
+    call_id = (
+        _responses_custom_call_id(item) if item_type == "custom_tool_call" else item.get("id")
+    )
     if not isinstance(call_id, str) or not call_id:
         _logger.warning("Codex tool item missing string id: type=%s", item_type)
         return None
@@ -9476,6 +9560,116 @@ def _image_view_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | N
     )
 
 
+def _dynamic_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
+    """
+    Build a tool call from a Codex ``dynamicToolCall`` item.
+
+    App-server projects Responses freeform/custom tools onto this item.
+    ``arguments`` may be a JSON object or a freeform string; strings stay
+    literal wire text so Core can see live activity without inventing a
+    schema or executing the payload.
+    """
+    tool = item.get("tool")
+    if not isinstance(tool, str) or not tool:
+        _logger.warning("Codex dynamicToolCall missing tool: call_id=%s", call_id)
+        return None
+    arguments = _normalize_forwarded_tool_arguments(item.get("arguments"))
+    if arguments is None:
+        _logger.warning("Codex dynamicToolCall missing arguments: call_id=%s", call_id)
+        return None
+    namespace = item.get("namespace")
+    return _CodexToolCall(
+        call_id=call_id,
+        name=tool,
+        arguments=arguments,
+        output=_dynamic_tool_call_output(item),
+        namespace=namespace if isinstance(namespace, str) and namespace else None,
+    )
+
+
+def _custom_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
+    """
+    Build a tool call from a Responses-API ``custom_tool_call`` item shape.
+
+    The caller supplies the model call id from the payload.
+    """
+    name = item.get("name")
+    if not isinstance(name, str) or not name:
+        _logger.warning("Codex custom_tool_call missing name: call_id=%s", call_id)
+        return None
+    arguments = item.get("input")
+    if not isinstance(arguments, str):
+        _logger.warning("Codex custom_tool_call missing input: call_id=%s", call_id)
+        return None
+    namespace = item.get("namespace")
+    return _CodexToolCall(
+        call_id=call_id,
+        name=name,
+        arguments=arguments,
+        output="",
+        namespace=namespace if isinstance(namespace, str) and namespace else None,
+    )
+
+
+def _normalize_forwarded_tool_arguments(value: object) -> str | _JsonObject | None:
+    """
+    Normalize Codex tool arguments for Omnigent ``function_call.arguments``.
+
+    Freeform strings are returned unchanged. Objects stay objects for JSON
+    encoding at post time. Other JSON scalars/arrays become a JSON string so
+    the value is preserved without pretending to be a parsed object schema.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return value
+    if value is None:
+        return None
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tool_arguments_text(arguments: str | _JsonObject) -> str | None:
+    """Serialize tool arguments for the Omnigent function_call wire field."""
+    if isinstance(arguments, str):
+        return arguments
+    return _json_string(arguments)
+
+
+def _flatten_codex_tool_output(value: object) -> str | None:
+    """Flatten Codex string or typed text-block tool output."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return None
+    text_blocks = [
+        block["text"]
+        for block in value
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    ]
+    return "".join(text_blocks) if text_blocks else None
+
+
+def _dynamic_tool_call_output(item: _JsonObject) -> str:
+    """Extract output text from a ``dynamicToolCall`` item."""
+    content_items = item.get("contentItems")
+    if content_items is None:
+        content_items = item.get("content_items")
+    flattened = _flatten_codex_tool_output(content_items)
+    if flattened is not None:
+        return flattened
+    error = item.get("error")
+    if isinstance(error, str):
+        return error
+    if isinstance(error, dict):
+        message = error.get("message")
+        if isinstance(message, str):
+            return message
+    return ""
+
+
 def _image_generation_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
     """
     Build a tool call from a Codex ``imageGeneration`` item.
@@ -9518,14 +9712,28 @@ def _image_generation_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCa
 # ``mcpToolCall`` is intentionally absent: its event shape has not been
 # verified, so it is logged-but-skipped rather than mirrored with guessed
 # fields. Add it here once its real shape is captured.
+# ``custom_tool_call`` / ``custom_tool_call_output`` are handled as a
+# call/output pair outside this map so an empty output is not invented
+# before the matching result arrives.
 _TOOL_ITEM_BUILDERS: dict[str, _ToolItemBuilder] = {
     "commandExecution": _command_execution_tool_call,
     "fileChange": _file_change_tool_call,
     "webSearch": _web_search_tool_call,
     "imageView": _image_view_tool_call,
     "imageGeneration": _image_generation_tool_call,
+    "dynamicToolCall": _dynamic_tool_call,
+    # Responses-shaped freeform call: builder used for item/started and the
+    # call-only completed path; output arrives as custom_tool_call_output.
+    "custom_tool_call": _custom_tool_call,
 }
-_TOOL_ITEM_TYPES = frozenset(_TOOL_ITEM_BUILDERS)
+_TOOL_ITEM_TYPES = frozenset(
+    type_name for type_name in _TOOL_ITEM_BUILDERS if type_name != "custom_tool_call"
+)
+# Item types that should open a Running tool card before completion so Core's
+# idle detector sees real work (INV: activity authority via ToolCall).
+_LIVE_TOOL_START_ITEM_TYPES = frozenset(
+    {"commandExecution", "dynamicToolCall", "custom_tool_call"}
+)
 
 # Codex ``/review`` enter/exit thread items. The web UI has no dedicated
 # review-mode affordance, so these are mirrored as a visible assistant-message
@@ -11434,6 +11642,25 @@ def _response_id(params: _JsonObject) -> str:
     return "codex_native"
 
 
+def _responses_custom_call_id(item: _JsonObject) -> str | None:
+    """Read the linkage id shared by a Responses call and its output."""
+    for key in ("call_id", "callId"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _native_item_source_key(item: _JsonObject) -> str | None:
+    """Key each Responses half by call id and other items by native id."""
+    item_type = item.get("type")
+    if item_type in ("custom_tool_call", "custom_tool_call_output"):
+        if call_id := _responses_custom_call_id(item):
+            return f"{item_type}:{call_id}"
+    item_id = item.get("id")
+    return item_id if isinstance(item_id, str) and item_id else None
+
+
 def _source_id(params: _JsonObject, item: _JsonObject) -> str:
     """
     Build a stable per-record label for one Codex item.
@@ -11447,10 +11674,9 @@ def _source_id(params: _JsonObject, item: _JsonObject) -> str:
     """
     thread_id = _thread_id_from_params(params)
     turn_id = params.get("turnId")
-    item_id = item.get("id")
     thread = thread_id if isinstance(thread_id, str) and thread_id else "thread"
     turn = turn_id if isinstance(turn_id, str) and turn_id else "turn"
-    native_item = item_id if isinstance(item_id, str) and item_id else "item"
+    native_item = _native_item_source_key(item) or "item"
     return f"{thread}:{turn}:{native_item}"
 
 
@@ -11472,7 +11698,7 @@ def _completed_item_key(
     Build a total dedup key for one durable Codex transcript item.
 
     The key is always non-empty so dedup is never silently disabled.
-    Items with Codex-assigned ``id`` fields use ``threadId:turnId:item.id``.
+    Items with stable keys use ``threadId:turnId:item_key``.
     Completed turns reuse live ids on replay; an in-progress turn's resumed
     user input instead has a positional id that
     :meth:`_CodexForwarderState.pair_user_message_copy` matches by content.
@@ -11500,7 +11726,6 @@ def _completed_item_key(
     thread_id = _thread_id_from_params(params) or "thread"
     turn_id = params.get("turnId")
     turn_id = turn_id if isinstance(turn_id, str) and turn_id else "turn"
-    item_id = item.get("id")
-    if isinstance(item_id, str) and item_id:
-        return f"{thread_id}:{turn_id}:{item_id}", False
+    if source_key := _native_item_source_key(item):
+        return f"{thread_id}:{turn_id}:{source_key}", False
     return forwarder_state.peek_anon_item_key(thread_id, turn_id), True
