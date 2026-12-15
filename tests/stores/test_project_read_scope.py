@@ -5,6 +5,7 @@ from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation, workspace_scope
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import StaleCursorError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -58,6 +59,19 @@ def test_project_scope_preserves_acl_exact_membership_and_pagination(tmp_path, s
         shared.id,
         personal.id,
     }
+    # Hidden/revoked cursors disclose no position, even with a stale ACL.
+    for cursor in (hidden.id, hidden_child.id, private.id):
+        with pytest.raises(StaleCursorError):
+            store.list_conversations(after=cursor, **scope)
+    with pytest.raises(StaleCursorError):
+        store.list_conversations(
+            after=visible.id,
+            accessible_by="viewer",
+            excluded_project_ids=(visible_id,),
+        )
+    for narrower in ({"owned_by": "viewer"}, {"shared_only": True}):
+        with pytest.raises(StaleCursorError):
+            store.list_conversations(after=visible.id, **scope, **narrower)
     folder = store.list_conversations(project="dev", project_ids=(visible_id,), **scope)
     assert [c.id for c in folder.data] == [visible.id]
     assert [c.id for c in store.list_conversations(search_query="310", **scope).data] == [

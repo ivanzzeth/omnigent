@@ -27,7 +27,6 @@ def _migrate(engine: sa.Engine, revision: str, *, downgrade: bool = False) -> No
 
 def test_grant_binary_migration_preserves_authority_and_bytes(db_uri: str) -> None:
     engine = get_or_create_engine(db_uri)
-    _migrate(engine, _PREVIOUS, downgrade=True)
     store = SqlAlchemyConversationStore(db_uri, db_uri)
     # The cached engine allows original d221 writes before explicitly migrating.
     legacy = store.create_conversation(title="legacy")
@@ -43,9 +42,19 @@ def test_grant_binary_migration_preserves_authority_and_bytes(db_uri: str) -> No
         host_id=grant.host_id,
         workspace="/tree",
         git_branch="topic",
-        git_metadata_grant=grant,
     )
+    _migrate(engine, _PREVIOUS, downgrade=True)
     framed = encode(grant.model_dump_json())
+    # Seed the published legacy schema directly: current ORM mappings also
+    # include later preparation/upstream columns that do not exist at d221.
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(f"UPDATE {_TABLE} SET git_metadata_grant = :grant WHERE id = :id"),
+            {
+                "grant": "\\x" + framed.hex() if engine.dialect.name == "postgresql" else framed,
+                "id": bytes.fromhex(created.id.replace("-", "")),
+            },
+        )
     raw_grant = sa.text(
         f"SELECT git_metadata_grant FROM {_TABLE} WHERE git_metadata_grant IS NOT NULL"
     )
@@ -53,10 +62,9 @@ def test_grant_binary_migration_preserves_authority_and_bytes(db_uri: str) -> No
         before = connection.execute(raw_grant).scalar_one()
     if engine.dialect.name == "postgresql":
         assert before == "\\x" + framed.hex()
-        assert store.get_conversation(created.id).git_metadata_grant is None
     else:
         assert before == framed
-    _migrate(engine, _REVISION)
+    _migrate(engine, "head")
     column = next(
         c for c in sa.inspect(engine).get_columns(_TABLE) if c["name"] == "git_metadata_grant"
     )
@@ -80,6 +88,6 @@ def test_grant_binary_migration_preserves_authority_and_bytes(db_uri: str) -> No
         )
     expected = "\\x" + framed.hex() if engine.dialect.name == "postgresql" else framed
     assert values.count(None) == 1 and values.count(expected) == 2
-    _migrate(engine, _REVISION)
+    _migrate(engine, "head")
     assert store.get_conversation(created.id).git_metadata_grant == grant
     assert store.get_conversation(new.id).git_metadata_grant == grant

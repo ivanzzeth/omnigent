@@ -98,11 +98,12 @@ async def test_auto_create_cursor_terminal_marks_cold_resume_interrupt(
 ) -> None:
     """Successful preseed stamps the one-shot Escape marker for the next inject."""
     import hashlib
+
     import httpx
 
+    from omnigent.entities.session_resources import SessionResourceView
     from omnigent.harnesses.cursor_native import bridge as cursor_native_bridge
     from omnigent.runner.native.orchestration import _auto_create_cursor_terminal
-    from omnigent.entities.session_resources import SessionResourceView
 
     chat_id = _CHAT
     workspace = tmp_path / "ws"
@@ -113,6 +114,7 @@ async def test_auto_create_cursor_terminal_marks_cold_resume_interrupt(
         "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
         lambda: "cursor-agent",
     )
+
     async def _noop(**kwargs):
         del kwargs
 
@@ -180,6 +182,4 @@ async def test_auto_create_cursor_terminal_marks_cold_resume_interrupt(
         await fake_client.aclose()
 
     bridge_dir = cursor_native_bridge.bridge_dir_for_session_id("sess-cold-resume")
-    assert (
-        bridge_dir / cursor_native_bridge._PENDING_COLD_RESUME_INTERRUPT_FILE
-    ).exists()
+    assert (bridge_dir / cursor_native_bridge._PENDING_COLD_RESUME_INTERRUPT_FILE).exists()

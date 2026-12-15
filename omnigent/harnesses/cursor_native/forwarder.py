@@ -50,6 +50,12 @@ from typing import cast
 import httpx
 
 from omnigent.harnesses.cursor_native import status as cursor_native_status
+from omnigent.harnesses.cursor_native.background_shells import (
+    BackgroundShellWatch,
+    observe_background_shell,
+    parse_background_shell,
+    terminal_resource_id,
+)
 from omnigent.harnesses.cursor_native.bridge import FORK_HISTORY_CLOSE_TAG, FORK_HISTORY_OPEN_TAG
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 
@@ -779,12 +785,105 @@ def _read_new_items(store_path: Path, last_rowid: int, agent_name: str) -> list[
     return items
 
 
+def _iter_embedded_json_objects(raw: bytes) -> list[dict[str, object]]:
+    """Extract top-level JSON objects embedded anywhere in a blob's raw bytes.
+
+    A pending tool call lives inside cursor's binary protobuf checkpoint frame
+    with the JSON message embedded (and binary protobuf before/after it), so a
+    whole-row ``json.loads`` fails. Decode JSON text as UTF-8 (replacing
+    surrounding non-UTF-8 framing) and brace-match each ``{`` while tracking
+    string state + escapes so braces inside strings don't miscount. A
+    candidate ``{`` in surrounding binary that fails to balance or parse is
+    skipped without abandoning the rest of the row.
+
+    :param raw: The raw ``blobs.data`` bytes.
+    :returns: Every successfully parsed JSON object (dicts only), in order.
+    """
+    text = raw.decode("utf-8", errors="replace")
+    objects: list[dict[str, object]] = []
+    i, n = 0, len(text)
+    while i < n:
+        # Only attempt at a plausible object opener: ``{`` then (whitespace) ``"``.
+        # Every message/part object we care about is keyed (``{"type"``, ``{"role"``,
+        # ``{"args":{"…``), so this skips the stray ``{`` bytes that pepper the
+        # surrounding binary protobuf — cheaply and without false starts.
+        if text[i] != "{":
+            i += 1
+            continue
+        k = i + 1
+        while k < n and text[k] in " \t\r\n":
+            k += 1
+        if k >= n or text[k] != '"':
+            i += 1
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        parsed_ok = False
+        j = i
+        while j < n:
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(text[i : j + 1])
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        objects.append(obj)
+                        parsed_ok = True
+                    break
+            j += 1
+        # Jump past the object ONLY when it parsed; a balanced-but-invalid span
+        # (a stray opener whose braces happened to balance around real JSON) must
+        # advance by one so the genuine object nested inside still gets scanned —
+        # otherwise a large binary checkpoint frame can swallow a real tool-call.
+        i = (j + 1) if parsed_ok else (i + 1)
+    return objects
+
+
+def _pending_started_ms(obj: dict[str, object]) -> int | None:
+    """Return ``providerOptions.cursor.pendingToolCallStartedAtMs`` or ``None``."""
+    provider = obj.get("providerOptions")
+    if not isinstance(provider, dict):
+        return None
+    cursor = provider.get("cursor")
+    if not isinstance(cursor, dict):
+        return None
+    marker = cursor.get("pendingToolCallStartedAtMs")
+    return marker if isinstance(marker, int) else None
+
+
 def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> list[_MirrorItem]:
     """Preserve every text/tool item in a Cursor blob, with replay-stable identity."""
     try:
         obj = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
     except (ValueError, UnicodeDecodeError):
-        return []
+        # Cursor first records a long-running/gated tool inside a protobuf
+        # checkpoint. Waiting for its plain JSON commit hides the invocation
+        # until the result arrives, so callers time out while AwaitShell waits.
+        raw = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+        checkpoint_items = []
+        for embedded in _iter_embedded_json_objects(raw):
+            if embedded.get("role") != "assistant" or _pending_started_ms(embedded) is None:
+                continue
+            for item in _blob_to_items(rowid, blob_id, json.dumps(embedded), agent_name):
+                if item.item_type != "function_call":
+                    continue  # checkpoints never mirror user text, reasoning or results
+                checkpoint_items.append(item)
+        return checkpoint_items
     if not isinstance(obj, dict):
         return []
     items = []
@@ -829,7 +928,14 @@ def _blob_to_items(rowid: int, blob_id: str, data: object, agent_name: str) -> l
                 item_type=item_type,
                 item_data=item_data,
                 response_id=f"cursor:{blob_id}"[:_RESPONSE_ID_MAX_LEN],
-                source_id=f"cursor:{blob_id}:{index}",
+                # A pending checkpoint and its eventual plain JSON commit are
+                # the SAME invocation. Reuse server source_id idempotence across
+                # blobs and reconnects; never create a second tool-call record.
+                source_id=(
+                    f"cursor:tool-call:{hashlib.sha256(call_id.encode()).hexdigest()}"
+                    if item_type == "function_call"
+                    else f"cursor:{blob_id}:{index}"
+                ),
             )
         )
     return items
@@ -852,13 +958,106 @@ def _decode_blob(data: object) -> dict[str, object] | None:
     return obj
 
 
+def _read_protobuf_varint(raw: bytes, index: int) -> tuple[int, int] | None:
+    """Read one protobuf varint. ``None`` when the span is truncated or oversized."""
+    value = 0
+    shift = 0
+    while index < len(raw) and shift < 64:
+        byte = raw[index]
+        index += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, index
+        shift += 7
+    return None
+
+
+def _protobuf_length_delimited_strings(raw: bytes) -> list[str]:
+    """UTF-8 text of top-level length-delimited protobuf fields, in order.
+
+    A resumed Cursor chat records the in-flight user turn as a protobuf
+    checkpoint before the plain JSON commit. Field 1 (key ``0x0a``) is the
+    paste itself: a varint length, the UTF-8 text, then trailing binary.
+    That row has no ``{"role"`` object, so ``json.loads`` never sees it.
+    Only the receipt matcher may treat the string as this attempt's prompt.
+    Mirroring it would duplicate the later JSON commit of the same turn.
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(raw):
+        key_span = _read_protobuf_varint(raw, index)
+        if key_span is None:
+            break
+        key, index = key_span
+        wire = key & 7
+        if wire == 0:
+            value_span = _read_protobuf_varint(raw, index)
+            if value_span is None:
+                break
+            _, index = value_span
+            continue
+        if wire == 1:
+            index += 8
+        elif wire == 5:
+            index += 4
+        elif wire == 2:
+            length_span = _read_protobuf_varint(raw, index)
+            if length_span is None:
+                break
+            length, index = length_span
+            end = index + length
+            if length < 0 or end > len(raw):
+                break
+            chunk = raw[index:end]
+            index = end
+            try:
+                found.append(chunk.decode("utf-8"))
+            except UnicodeDecodeError:
+                continue
+            continue
+        else:
+            break
+        if index > len(raw):
+            break
+    return found
+
+
+def _normalize_receipt_text(text: str) -> str:
+    """Same newline and edge cleanup the bridge applies to the submitted paste."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _protobuf_text_is_receipt(text: str, expected: str) -> bool:
+    """True when a checkpoint string is exactly this attempt's paste.
+
+    The JSON commit wraps the paste in ``<user_query>``. The checkpoint
+    stores the paste raw, sometimes with a trailing CR from the tmux buffer.
+    Either form identifies the attempt; a longer blob that merely contains
+    the receipt does not.
+    """
+    normalized = _normalize_receipt_text(text)
+    wanted = _normalize_receipt_text(expected)
+    if normalized == wanted:
+        return True
+    managed = _managed_user_query(normalized)
+    return managed is not None and managed == wanted
+
+
 def _matches_user_receipt(data: object, expected: str) -> bool:
     """Match a complete native submission independently of chat projection."""
     obj = _decode_blob(data)
-    if obj is None or obj.get("role") != "user":
+    if obj is not None:
+        if obj.get("role") != "user":
+            return False
+        content = obj.get("content")
+        query = _managed_user_query(_content_text(content))
+        return isinstance(content, list) and query == expected
+    if not isinstance(data, (bytes, bytearray)):
         return False
-    content = obj.get("content")
-    return isinstance(content, list) and _managed_user_query(_content_text(content)) == expected
+    return any(
+        _protobuf_text_is_receipt(text, expected)
+        for text in _protobuf_length_delimited_strings(bytes(data))
+    )
 
 
 def _blob_to_item(rowid: int, blob_id: str, data: object, agent_name: str) -> _MirrorItem | None:
@@ -981,6 +1180,29 @@ async def _post_conversation_item(
     resp.raise_for_status()
 
 
+async def _post_terminal_activity(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    shell_id: str,
+    status: str = "progress",
+) -> None:
+    """POST one ``external_terminal_activity`` pulse for a quiet background Shell.
+
+    The server republishes the existing ``session.terminal.activity`` SSE edge
+    so Core's idle gate can count real mtime/size progress without a parallel
+    ledger. ``completed`` / ``lost`` seal the background id for attribution.
+    """
+    data: dict[str, str] = {"terminal_id": terminal_resource_id(shell_id)}
+    if status != "progress":
+        data["status"] = status
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_terminal_activity", "data": data},
+    )
+    resp.raise_for_status()
+
+
 async def _post_external_compaction_status(
     client: httpx.AsyncClient, *, session_id: str, status: str
 ) -> None:
@@ -1058,7 +1280,7 @@ async def _persist_native_compaction_item(
         if msgs:
             compacted_messages = msgs
     except Exception:
-        _logger.debug("Failed to read cursor store for compaction persist", exc_info=True)
+        _logger.exception("Failed to read cursor store for compaction persist")
 
     compaction_data = {
         "summary": "[Cursor compaction — context was compacted via /summarize]",
@@ -1136,6 +1358,9 @@ async def forward_cursor_store_to_session(
     fd_exhaustion_last_warn = 0.0
     pending_turn_end: int | None = None
     outcome_parse_failures = 0
+    # Quiet background Shells whose tool result already returned an async
+    # handle: short-window poll of terminals/<id>.txt for real progress.
+    background_shells: dict[str, BackgroundShellWatch] = {}
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
 
     def _persist_progress() -> None:
@@ -1297,7 +1522,7 @@ async def forward_cursor_store_to_session(
                                         store_path=store_path,
                                     )
                                 except Exception:
-                                    _logger.warning(
+                                    _logger.exception(
                                         "cursor forwarder could not persist "
                                         "compaction item; session=%s",
                                         session_id,
@@ -1305,6 +1530,13 @@ async def forward_cursor_store_to_session(
                                     )
                                 _advance_past_item(item, items, item_index)
                                 continue
+                            if item.item_type == "function_call_output":
+                                watch = parse_background_shell(
+                                    item.item_data.get("output"),
+                                    call_id=str(item.item_data.get("call_id") or ""),
+                                )
+                                if watch is not None and watch.shell_id not in background_shells:
+                                    background_shells[watch.shell_id] = watch
                             if item.item_type:
                                 try:
                                     await _post_conversation_item(
@@ -1376,6 +1608,37 @@ async def forward_cursor_store_to_session(
                             state=model_state,
                             model=observed_model,
                         )
+                        # Pulse only on real terminal-file progress; silence still
+                        # converges via Core idle (alive alone does not reset).
+                        if background_shells:
+                            sealed: list[str] = []
+                            for shell_id, watch in list(background_shells.items()):
+                                outcome = await asyncio.to_thread(
+                                    observe_background_shell, watch
+                                )
+                                if outcome is None:
+                                    continue
+                                try:
+                                    await _post_terminal_activity(
+                                        client,
+                                        session_id=session_id,
+                                        shell_id=shell_id,
+                                        status=outcome,
+                                    )
+                                except httpx.HTTPError:
+                                    _logger.warning(
+                                        "cursor background terminal activity POST failed; "
+                                        "session=%s shell_id=%s status=%s",
+                                        session_id,
+                                        shell_id,
+                                        outcome,
+                                        exc_info=True,
+                                    )
+                                    continue
+                                if outcome in {"completed", "lost"}:
+                                    sealed.append(shell_id)
+                            for shell_id in sealed:
+                                background_shells.pop(shell_id, None)
                 # Deliver the hook outcome after its transcript, even without a
                 # bound store. Failed posts retain this snapshot for the next poll.
                 if not retrying_items and pending_turn_end is not None:

@@ -413,8 +413,9 @@ def test_forwarder_posts_codex_file_change_tool_call() -> None:
     assert posted[1]["data"]["item_data"]["output"] == "add /repo/greeting.py"
 
 
+@pytest.mark.parametrize("original", ["old", "x" * 1_048_576], ids=["small", "oversized"])
 def test_forwarder_sends_file_change_to_observer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: str
 ) -> None:
     """A completed fileChange reaches the non-git workspace registry relay."""
     (tmp_path / "tool_relay.json").write_text(
@@ -453,7 +454,7 @@ def test_forwarder_sends_file_change_to_observer(
                 "id": "call_patch",
                 "changes": [
                     {"path": "/repo/new.py", "kind": {"type": "add"}, "diff": "new"},
-                    {"path": "/repo/old.py", "kind": {"type": "delete"}, "diff": "old"},
+                    {"path": "/repo/old.py", "kind": {"type": "delete"}, "diff": original},
                 ],
                 "status": "completed",
             },
@@ -462,22 +463,24 @@ def test_forwarder_sends_file_change_to_observer(
         )
     )
 
+    expected_changes = [
+        {"path": "/repo/new.py", "kind": {"type": "add"}},
+        {"path": "/repo/old.py", "kind": {"type": "delete"}},
+    ]
+    if original == "old":
+        expected_changes[0]["diff"] = "new"
+        expected_changes[1]["diff"] = original
     assert observed == [
         {
             "hook_event_name": "PostToolUse",
             "tool_name": "apply_patch",
-            "tool_input": {
-                "changes": [
-                    {"path": "/repo/new.py", "kind": {"type": "add"}},
-                    {"path": "/repo/old.py", "kind": {"type": "delete"}},
-                ]
-            },
+            "tool_input": {"changes": expected_changes},
             "tool_response": {"type": "success"},
         }
     ]
 
 
-@pytest.mark.parametrize("status", ["failed", "declined"])
+@pytest.mark.parametrize("status", ["failed", "declined", "inProgress", "cancelled"])
 def test_forwarder_does_not_observe_unsuccessful_file_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
@@ -782,9 +785,9 @@ def test_command_execution_appends_sandbox_bypass_guidance_on_namespace_error() 
     # The raw bwrap output and the exit code are preserved verbatim...
     assert "No permissions to create new namespace" in tool_call.output
     assert "[exit code: 1]" in tool_call.output
-    # ...with actionable recovery guidance appended (the "Full access" preset
+    # ...with actionable recovery guidance appended (the "Full Access" preset
     # and the config sandbox_mode workaround).
-    assert "Full access" in tool_call.output
+    assert "Full Access" in tool_call.output
     assert "danger-full-access" in tool_call.output
 
 
@@ -795,7 +798,7 @@ def test_command_execution_leaves_normal_output_untouched() -> None:
     tool_call = codex_native_forwarder._command_execution_tool_call("call_1", item)
     assert tool_call is not None
     assert tool_call.output == "/repo\n"
-    assert "Full access" not in tool_call.output
+    assert "Full Access" not in tool_call.output
     assert "danger-full-access" not in tool_call.output
 
 
@@ -806,7 +809,7 @@ def test_forwarder_posts_dynamic_tool_call_pair_with_freeform_arguments() -> Non
     and not executed — while typed contentItems flatten into the output.
     """
     posted: list[dict[str, Any]] = []
-    freeform = "const a = await tools.exec_command({cmd:\"pwd\"});\ntext(a);\n"
+    freeform = 'const a = await tools.exec_command({cmd:"pwd"});\ntext(a);\n'
     asyncio.run(
         _replay_completed_item(
             {
@@ -855,97 +858,72 @@ def test_forwarder_posts_dynamic_tool_call_pair_with_freeform_arguments() -> Non
     ]
 
 
-def test_forwarder_posts_custom_tool_call_and_output_with_matching_call_id(
-    tmp_path: Path,
+@pytest.mark.parametrize("with_item_ids", [True, False], ids=["row-id", "call-id-only"])
+@pytest.mark.parametrize("reject_start", [False, True], ids=["live-ack", "completion-fallback"])
+async def test_forwarder_posts_custom_tool_call_and_output_with_matching_call_id(
+    tmp_path: Path, with_item_ids: bool, reject_start: bool
 ) -> None:
-    """Responses-shaped custom_tool_call / output keep call_id association (#393)."""
+    """Replay both halves with stable linkage across partial failure and duplicates."""
     _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
-    posted: list[dict[str, Any]] = []
-    freeform = "*** Begin Patch\n*** Add File: a.py\n+print(1)\n*** End Patch"
-    state = codex_native_forwarder._CodexForwarderState()
+    acknowledged: list[dict[str, Any]] = []
+    attempted: list[dict[str, Any]] = []
+    freeform = "  { literal freeform }\n"
+    call = {"type": "custom_tool_call", "call_id": "call_1", "name": "edit", "input": freeform}
+    output = {
+        "type": "custom_tool_call_output",
+        "call_id": "call_1",
+        "output": [{"type": "input_text", "text": "completed\n"}],
+    }
+    if with_item_ids:
+        call["id"] = "ctc_1"
+        output["id"] = "ctco_1"
 
-    async def run() -> None:
-        """Replay freeform call start, call, and typed output."""
-        async with _recording_forwarder_client(posted) as client:
+    def record(request: httpx.Request) -> httpx.Response:
+        data = json.loads(request.content)["data"]
+        attempted.append(data)
+        if reject_start and len(attempted) == 1:
+            return httpx.Response(422, json={"error": "fixture rejection"})
+        acknowledged.append(data)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(record), base_url="http://ap.test"
+    ) as client:
+        state = codex_native_forwarder._CodexForwarderState()
+        for method, item in (
+            ("item/started", call),
+            ("item/completed", call),
+            ("item/completed", output),
+            ("item/completed", output),
+        ):
             await codex_native_forwarder._handle_event(
                 client,
                 **_forwarder_context(client, tmp_path),
                 event={
-                    "method": "item/started",
-                    "params": {
-                        "threadId": "thread_123",
-                        "turnId": "turn_123",
-                        "item": {
-                            "type": "custom_tool_call",
-                            "id": "ctc_1",
-                            "call_id": "call_patch_1",
-                            "name": "apply_patch",
-                            "input": freeform,
-                            "status": "inProgress",
-                        },
-                    },
-                },
-                forwarder_state=state,
-            )
-            await codex_native_forwarder._handle_event(
-                client,
-                **_forwarder_context(client, tmp_path),
-                event={
-                    "method": "item/completed",
-                    "params": {
-                        "threadId": "thread_123",
-                        "turnId": "turn_123",
-                        "item": {
-                            "type": "custom_tool_call",
-                            "id": "ctc_1",
-                            "call_id": "call_patch_1",
-                            "name": "apply_patch",
-                            "input": freeform,
-                            "status": "completed",
-                        },
-                    },
-                },
-                forwarder_state=state,
-            )
-            await codex_native_forwarder._handle_event(
-                client,
-                **_forwarder_context(client, tmp_path),
-                event={
-                    "method": "item/completed",
-                    "params": {
-                        "threadId": "thread_123",
-                        "turnId": "turn_123",
-                        "item": {
-                            "type": "custom_tool_call_output",
-                            "id": "ctco_1",
-                            "call_id": "call_patch_1",
-                            "output": [
-                                {"type": "input_text", "text": "Success. Updated a.py\n"},
-                            ],
-                        },
-                    },
+                    "method": method,
+                    "params": {"threadId": "thread_123", "turnId": "turn_123", "item": item},
                 },
                 forwarder_state=state,
             )
 
-    asyncio.run(run())
+            if method == "item/started":
+                assert len(attempted) == 1
+                assert len(acknowledged) == (0 if reject_start else 1)
 
-    # Started posts the Running call; completed custom_tool_call is deduped by
-    # source_id so it does not invent an empty output before the real result.
-    assert [event["data"]["item_type"] for event in posted] == [
+    assert [data["item_type"] for data in acknowledged] == [
         "function_call",
         "function_call_output",
     ]
-    assert posted[0]["data"]["item_data"] == {
+    assert len(attempted) == (3 if reject_start else 2)
+    if reject_start:
+        assert attempted[0]["source_id"] == attempted[1]["source_id"]
+    assert acknowledged[0]["item_data"] == {
         "agent": "codex-native-ui",
-        "name": "apply_patch",
+        "name": "edit",
         "arguments": freeform,
-        "call_id": "call_patch_1",
+        "call_id": "call_1",
     }
-    assert posted[1]["data"]["item_data"] == {
-        "call_id": "call_patch_1",
-        "output": "Success. Updated a.py\n",
-    }
+    assert acknowledged[1]["item_data"] == {"call_id": "call_1", "output": "completed\n"}
 
 
 def test_forwarder_keeps_command_execution_compatible_after_custom_tool_support() -> None:

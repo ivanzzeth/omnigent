@@ -138,9 +138,16 @@ class HostMaintenanceJanitor:
             return await _run_sync_stage(reap_orphaned_terminals)
 
         async def _reap_native_bridge_dirs() -> object:
-            from omnigent.native.native_bridge_common import reap_orphaned_native_bridge_dirs
+            from omnigent.native.native_bridge_common import (
+                prune_orphaned_dirs,
+                reap_orphaned_native_bridge_dirs,
+            )
+            from omnigent.runner.git_credentials import credential_root
 
-            return await _run_sync_stage(reap_orphaned_native_bridge_dirs)
+            def reap_native_resources() -> int:
+                return prune_orphaned_dirs(credential_root()) + reap_orphaned_native_bridge_dirs()
+
+            return await _run_sync_stage(reap_native_resources)
 
         return cls(
             stages=(

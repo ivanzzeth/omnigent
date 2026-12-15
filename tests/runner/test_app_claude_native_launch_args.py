@@ -16,10 +16,13 @@ import asyncio
 import json
 import logging
 import os
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 from omnigent.harnesses.claude_native.main import (
     ClaudeNativeUcodeConfig,
     build_native_claude_terminal_env,
@@ -29,7 +32,6 @@ from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 from omnigent.runner.native.orchestration import (
     _ROUTED_SPAWN_ALLOWED_TOOLS,
     _claude_launch_metadata_from_envelope,
-    _claude_launch_permission_mode,
     _load_claude_launch_metadata,
     _load_legacy_claude_launch_metadata,
     _routed_spawn_launch_args,
@@ -209,6 +211,38 @@ def test_build_claude_native_base_args(
                 "b.json",
             ),
         ),
+        (
+            None,
+            None,
+            ["--session-id", "11111111-2222-3333-4444-555555555555", "--verbose"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ["--session-id=11111111-2222-3333-4444-555555555555", "--verbose"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ["--fork-session", "--session-id", "new-id"],
+            "sid-123",
+            False,
+            ("--resume", "sid-123", "--fork-session", "--session-id", "new-id"),
+        ),
+        (
+            None,
+            None,
+            ["--session-id", "11111111-2222-3333-4444-555555555555"],
+            None,
+            False,
+            ("--session-id", "11111111-2222-3333-4444-555555555555"),
+        ),
     ],
     ids=[
         "resume-only",
@@ -219,6 +253,10 @@ def test_build_claude_native_base_args(
         "unconsumed-legacy-prompt-kept-on-resume",
         "legacy-prompt-omitted-without-transcript",
         "flag-values-preserved",
+        "resume-drops-session-id",
+        "resume-drops-joined-session-id",
+        "fork-session-keeps-session-id",
+        "fresh-launch-keeps-session-id",
     ],
 )
 def test_build_claude_native_base_args_resume_prefix(
@@ -499,6 +537,70 @@ def test_build_native_claude_terminal_env_rejects_credentials_on_helper_path(
         build_native_claude_terminal_env(leaking)
 
 
+@pytest.mark.parametrize(
+    ("configured", "managed", "ambient", "disabled"),
+    [
+        ("https://gateway.example/anthropic", None, None, True),
+        ("https://api.anthropic.com", None, None, False),
+        (None, "https://gateway.example/anthropic", None, True),
+        ("https://api.anthropic.com", "https://gateway.example/anthropic", None, True),
+        ("https://gateway.example/anthropic", "https://api.anthropic.com", None, False),
+        ("", None, "https://gateway.example/anthropic", True),
+        (None, None, "https://gateway.example/anthropic", True),
+        ("https://api.anthropic.com", None, "https://gateway.example/anthropic", False),
+        ("https://gateway.example/anthropic", None, "https://api.anthropic.com", True),
+        (None, None, None, False),
+    ],
+)
+def test_claude_terminal_env_disables_refusal_fallback_for_effective_gateway(
+    configured: str | None,
+    managed: str | None,
+    ambient: str | None,
+    disabled: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The effective Anthropic endpoint decides whether canonical fallback is safe."""
+    from omnigent.harnesses.claude_native import main as claude_native
+
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": managed} if managed else {}})
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_settings,))
+    if ambient is None:
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", ambient)
+    config = (
+        ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": configured} if configured else {})
+        if configured is not None
+        else None
+    )
+
+    terminal_env = build_native_claude_terminal_env(config)
+
+    assert (terminal_env.get("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK") == "1") is disabled
+
+
+@pytest.mark.parametrize(
+    ("base_url", "configured_flag", "expected_flag"),
+    [
+        ("https://gateway.example/anthropic", "0", "1"),
+        ("https://api.anthropic.com", "0", "0"),
+        ("https://api.anthropic.com", "1", "1"),
+    ],
+)
+def test_claude_terminal_env_refusal_fallback_provider_override(
+    base_url: str, configured_flag: str, expected_flag: str
+) -> None:
+    """Gateway launches force the guard; direct Anthropic keeps explicit preferences."""
+    flag = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"
+    config = ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": base_url, flag: configured_flag})
+
+    assert build_native_claude_terminal_env(config)[flag] == expected_flag
+
+
 def test_claude_terminal_env_databricks_gateway_helper_path() -> None:
     """The Databricks ucode/profile gateway session, end to end through the env seams.
 
@@ -642,12 +744,19 @@ def test_routed_spawn_launch_args_gate_is_off_without_auto_harness() -> None:
         (["--model", "opus"], None),
         (["--permission-mode", "auto", "--permission-mode="], "auto"),
         (["--dangerously-skip-permissions"], "bypassPermissions"),
+        # Claude applies the last mode it reads, in either spelling...
+        (["--permission-mode", "auto", "--permission-mode=plan"], "plan"),
+        # ...but the bypass flag wins over any mode.
+        (["--permission-mode", "auto", "--dangerously-skip-permissions"], "bypassPermissions"),
+        # Text after the ``--`` terminator is the prompt, not options.
+        (["--permission-mode", "plan", "--", "--permission-mode=auto"], "plan"),
+        (["--permission-mode", "plan", "--", "--dangerously-skip-permissions"], "plan"),
     ],
 )
 def test_claude_launch_permission_mode_logs_only_known_values(
     args: list[str], expected: str | None
 ) -> None:
-    assert _claude_launch_permission_mode(args) == expected
+    assert claude_launch_permission_mode(args) == expected
 
 
 async def test_claude_launch_metadata_log_includes_permission_mode(
@@ -865,6 +974,7 @@ async def test_runner_launch_error_is_logged_before_cancellable_diagnostic_drain
     session_id = "conv_launch_cancelled_during_drain"
     original_error = httpx.ConnectError("original launch transport failure")
     registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
     registry.launch_required_terminal.side_effect = original_error
     session_init = _claude_auto_create_session_init(session_id, bridge_dir)
     loop = asyncio.get_running_loop()
@@ -1187,6 +1297,14 @@ def test_claude_terminal_launch_env_keeps_pre_wrapper_env_for_unparsed_env_forms
     ]
     assert values and all(value not in caplog.text for value in values)
 
+    from omnigent.mcp_disabled_servers import McpStrictModeError
+
+    with pytest.raises(McpStrictModeError, match="configured env wrapper") as refused:
+        orchestration._claude_terminal_launch_env(
+            TerminalEnvSpec(command="env", args=args), require_resolved=True
+        )
+    assert all(value not in str(refused.value) for value in values)
+
 
 def test_unparsed_env_wrapper_seeds_the_runner_config_not_a_literal_path(
     tmp_path: Path,
@@ -1247,6 +1365,7 @@ async def _auto_create_claude_terminal_for_test(
     registry: object,
     skills_filter: str | list[str] = "all",
     claude_config: ClaudeNativeUcodeConfig | None = None,
+    publish_event: object | None = None,
 ) -> None:
     """
     Run ``_auto_create_claude_terminal`` with host config and diagnostics stubbed.
@@ -1257,6 +1376,7 @@ async def _auto_create_claude_terminal_for_test(
     :param skills_filter: Ambient skill selection for the launch.
     :param claude_config: Explicit provider override, if present.
     :param registry: Session resource registry double.
+    :param publish_event: Event publisher double; a plain ``Mock`` by default.
     :returns: None. Raises whatever the auto-create path raises.
     """
     from unittest.mock import AsyncMock, Mock
@@ -1273,7 +1393,7 @@ async def _auto_create_claude_terminal_for_test(
     await orchestration._auto_create_claude_terminal(
         session_id,
         registry,
-        Mock(),
+        publish_event if publish_event is not None else Mock(),
         server_client=AsyncMock(spec=httpx.AsyncClient),
         session_init=_claude_auto_create_session_init(session_id, workspace),
         auth_token_factory=lambda: None,
@@ -1282,28 +1402,44 @@ async def _auto_create_claude_terminal_for_test(
     )
 
 
+@pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])
 async def test_auto_create_claude_terminal_seeds_trust_with_launch_env(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    portable_skill: bool,
 ) -> None:
     """
     Terminal auto-create hands the pane's launch env to trust seeding.
 
     A launch-only ``CLAUDE_CONFIG_DIR`` (here from an ``env`` wrapper) must
     reach the seeder, and seeding must happen before the terminal launches.
+    The portable-skill ``--add-dir`` overlay is trusted only when it is passed.
+
+    :param portable_skill: Whether the workspace has a portable skill to stage.
     """
     from unittest.mock import Mock
 
     from omnigent.runner.resource_registry import SessionResourceRegistry
 
-    seeded: list[tuple[Path, dict[str, str] | None]] = []
+    seeded: list[tuple[Path, dict[str, str] | None, tuple[Path, ...]]] = []
     registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
     registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
 
-    def record_seed(workspace: Path, env: dict[str, str] | None = None) -> None:
+    def record_seed(
+        workspace: Path,
+        env: dict[str, str] | None = None,
+        *,
+        added_dirs: tuple[Path, ...] = (),
+    ) -> None:
         registry.launch_required_terminal.assert_not_called()
-        seeded.append((workspace, env))
+        seeded.append((workspace, env, added_dirs))
 
+    if portable_skill:
+        skill = bridge_dir / ".agents" / "skills" / "portable" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: portable\ndescription: Portable skill\n---\nBody.\n")
+    monkeypatch.setenv("HOME", str(bridge_dir / "home"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/runner/claude")
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted", record_seed
@@ -1326,11 +1462,80 @@ async def test_auto_create_claude_terminal_seeds_trust_with_launch_env(
         )
 
     assert len(seeded) == 1
-    workspace, env = seeded[0]
+    workspace, env, added_dirs = seeded[0]
     assert workspace == Path(bridge_dir).resolve()
     assert env is not None
     assert env["CLAUDE_CONFIG_DIR"] == "/launch/claude"
     registry.launch_required_terminal.assert_awaited_once()
+    launch_args = registry.launch_required_terminal.await_args.kwargs["spec"].args
+    if portable_skill:
+        overlay = launch_args[launch_args.index("--add-dir") + 1]
+        assert added_dirs == (Path(overlay),)
+    else:
+        assert "--add-dir" not in launch_args
+        assert added_dirs == ()
+
+
+async def test_auto_create_claude_terminal_logs_stage_timings(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A launched Claude pane logs how long each launch stage took."""
+    import logging
+    from unittest.mock import Mock
+
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.launch_required_terminal.return_value = SessionResourceView(
+        id="terminal_claude_main",
+        type="terminal",
+        session_id="conv_timed_launch",
+        name="claude:main",
+        metadata={"running": True},
+    )
+    # Stop right after the launch row: the steps past it need a live pane.
+    publish_event = Mock(side_effect=RuntimeError("stop after launch"))
+    # Keep the real trust seeder away from the developer's ~/.claude.json.
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted",
+        lambda *_args, **_kwargs: None,
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="omnigent.runner.app"),
+        pytest.raises(RuntimeError, match="stop after launch"),
+    ):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_timed_launch",
+            workspace=bridge_dir,
+            registry=registry,
+            publish_event=publish_event,
+        )
+
+    (record,) = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "claude_terminal_launched"
+    ]
+    assert record.attributes["terminal_id"] == "terminal_claude_main"
+    stages = (
+        "bridge",
+        "launch_metadata",
+        "resume_transcript",
+        "launch_config",
+        "catalog",
+        "prepare_terminal",
+        "tmux_launch",
+    )
+    for stage in stages:
+        assert record.attributes[f"{stage}_ms"] >= 0
+    assert record.attributes["total_ms"] >= sum(
+        record.attributes[f"{stage}_ms"] for stage in stages
+    ) - len(stages)
 
 
 @pytest.mark.parametrize(
@@ -1370,7 +1575,7 @@ async def test_auto_create_claude_terminal_cleans_routers_when_trust_seeding_fai
     async def record_turn_shutdown(_session_id: str, router: object) -> None:
         shutdowns.append(("turn", router))
 
-    def failing_seed(_workspace: Path, env: dict[str, str] | None = None) -> None:
+    def failing_seed(*_args: object, **_kwargs: object) -> None:
         raise ValueError("config is not a JSON object")
 
     monkeypatch.setattr(
@@ -1387,6 +1592,7 @@ async def test_auto_create_claude_terminal_cleans_routers_when_trust_seeding_fai
         "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted", failing_seed
     )
     registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
 
     with pytest.raises(ValueError, match="config is not a JSON object"):
         await _auto_create_claude_terminal_for_test(
@@ -1444,7 +1650,7 @@ async def test_auto_create_claude_terminal_seed_cleanup_attempts_both_shutdowns(
     async def record_turn_shutdown(_session_id: str, _router: object) -> None:
         shutdowns.append("turn")
 
-    def failing_seed(_workspace: Path, env: dict[str, str] | None = None) -> None:
+    def failing_seed(*_args: object, **_kwargs: object) -> None:
         raise ValueError("config is not a JSON object")
 
     monkeypatch.setattr(
@@ -1461,6 +1667,7 @@ async def test_auto_create_claude_terminal_seed_cleanup_attempts_both_shutdowns(
         "omnigent.harnesses.claude_native.bridge.ensure_claude_workspace_trusted", failing_seed
     )
     registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
 
     with pytest.raises(propagated):
         await _auto_create_claude_terminal_for_test(
@@ -1472,8 +1679,14 @@ async def test_auto_create_claude_terminal_seed_cleanup_attempts_both_shutdowns(
 
 
 @pytest.mark.parametrize(
-    "config_dir,legacy_in_cwd,expected",
-    [("relcfg", False, "sub/relcfg/.claude.json"), ("", True, "sub/.config.json")],
+    "config_dir,legacy_in_cwd,expected,wrapped,user_only",
+    [
+        ("relcfg", False, "sub/relcfg/.claude.json", True, False),
+        ("", True, "sub/.config.json", True, False),
+        ("relcfg", False, "sub/relcfg/.claude.json", True, True),
+        ("relcfg", False, "relcfg/.claude.json", False, True),
+    ],
+    ids=["relative-config", "empty-config", "wrapped-user-scopes", "direct-user-scopes"],
 )
 async def test_auto_create_claude_terminal_seeds_env_chdir_with_relative_config_dir(
     bridge_dir: Path,
@@ -1482,12 +1695,15 @@ async def test_auto_create_claude_terminal_seeds_env_chdir_with_relative_config_
     config_dir: str,
     legacy_in_cwd: bool,
     expected: str,
+    wrapped: bool,
+    user_only: bool,
 ) -> None:
     """
     ``env -C`` and a relative or empty ``CLAUDE_CONFIG_DIR`` compose in auto-create.
 
     The wrapper moves Claude's cwd first; the config dir then resolves against
-    that cwd, and the trust key names it. The real seeder writes the file.
+    that cwd, and the trust key names it. The real seeder writes the file, and
+    strict MCP mode reads the settings that cwd and config dir select.
 
     :param config_dir: ``CLAUDE_CONFIG_DIR`` assigned by the wrapper.
     :param legacy_in_cwd: Whether a legacy ``.config.json`` exists in the cwd.
@@ -1497,28 +1713,62 @@ async def test_auto_create_claude_terminal_seeds_env_chdir_with_relative_config_
     from unittest.mock import Mock
 
     from omnigent.runner.resource_registry import SessionResourceRegistry
+    from tests._helpers.mcp_disabled_servers import (
+        isolate_claude_settings,
+        write_mcp_inheritance,
+    )
 
-    workspace = tmp_path / "workspace"
+    workspace = isolate_claude_settings(monkeypatch, tmp_path / "workspace")
     (workspace / "sub").mkdir(parents=True)
     if legacy_in_cwd:
         (workspace / "sub" / ".config.json").write_text("{}")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    if wrapped:
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", config_dir)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    write_mcp_inheritance({"inherit": False})
+    inherited = {
+        workspace / "sub/.claude/settings.json": "launch_project",
+        (workspace / "sub" if wrapped else workspace)
+        / config_dir
+        / "settings.json": "launch_user",
+        workspace / ".claude/settings.json": "workspace_project",
+    }
+    for path, name in inherited.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "{invalid project JSON"
+            if user_only and name != "launch_user"
+            else json.dumps({"allowedMcpServers": [{"serverName": name}]})
+        )
     monkeypatch.delenv("CLAUDE_CODE_CUSTOM_OAUTH_URL", raising=False)
     monkeypatch.setattr(
-        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+        "omnigent.harness_startup_config.resolve_harness_command",
+        lambda *_a, **_k: "env" if wrapped else "claude",
     )
-    monkeypatch.setattr(
-        "omnigent.harness_startup_config.resolve_harness_args",
-        lambda _harness, cli_args, cfg=None: [
+
+    def launch_args(_harness, cli_args, cfg=None):
+        scopes = ["--setting-sources", "project", "--setting-sources=user"] if user_only else []
+        if not wrapped:
+            return [*scopes, *cli_args]
+        return [
             "-C",
             "sub",
+            *(["--"] if user_only else []),
             f"CLAUDE_CONFIG_DIR={config_dir}",
             "claude",
+            *scopes,
             *cli_args,
-        ],
+        ]
+
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        launch_args,
     )
     registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
     registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
 
     with pytest.raises(RuntimeError, match="stop after seeding"):
@@ -1527,8 +1777,49 @@ async def test_auto_create_claude_terminal_seeds_env_chdir_with_relative_config_
         )
 
     data = json.loads((workspace / expected).read_text())
-    assert data["projects"][str((workspace / "sub").resolve())]["hasTrustDialogAccepted"] is True
+    launch_cwd = workspace / "sub" if wrapped else workspace
+    assert data["projects"][str(launch_cwd.resolve())]["hasTrustDialogAccepted"] is True
     assert not (tmp_path / "home" / ".claude.json").exists()
+    launch_args = registry.launch_required_terminal.call_args.kwargs["spec"].args
+    settings = json.loads(Path(launch_args[launch_args.index("--settings") + 1]).read_text())
+    # ``workspace`` is the launch cwd's Git root, which Claude also reads.
+    denied = (
+        ["launch_user"] if user_only else ["launch_user", "launch_project", "workspace_project"]
+    )
+    assert settings["deniedMcpServers"] == [{"serverName": name} for name in denied]
+
+
+async def test_auto_create_claude_terminal_refuses_unresolved_strict_mcp_wrapper(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict discovery refuses an unresolved wrapper before seeding or launching."""
+    from unittest.mock import Mock
+
+    from omnigent.mcp_disabled_servers import McpStrictModeError
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    write_mcp_inheritance({"inherit": False})
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, cli_args, cfg=None: ["-v", "claude", *cli_args],
+    )
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {}
+
+    with pytest.raises(McpStrictModeError, match="configured env wrapper"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="strict_unresolved_wrapper",
+            workspace=bridge_dir,
+            registry=registry,
+        )
+
+    registry.launch_required_terminal.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1575,6 +1866,7 @@ async def test_auto_create_claude_terminal_rejects_missing_env_chdir_target(
         ],
     )
     registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
 
     with pytest.raises(OmnigentError) as excinfo:
         await _auto_create_claude_terminal_for_test(
@@ -1698,3 +1990,64 @@ def test_isolated_computer_provider_keeps_explicit_environment(
     )
     env = build_native_claude_terminal_env(None, skills_filter="none", cwd=str(tmp_path))
     assert "ANTHROPIC_AUTH_TOKEN" not in env
+
+
+def test_claude_terminal_env_unsets_tmux_for_bash_tool_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude's Bash commands must not reach the private tmux server running Claude."""
+    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
+    env_file = build_native_claude_terminal_env(None)["CLAUDE_ENV_FILE"]
+
+    # Claude Code sources the env file before each Bash command it runs.
+    result = subprocess.run(
+        ["bash", "-c", f'. {shlex.quote(env_file)}; echo "${{TMUX-unset}} ${{TMUX_PANE-unset}}"'],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TMUX": "/tmp/omnigent-terminal-ab12/tmux.sock,4242,0",
+            "TMUX_PANE": "%0",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout.strip() == "unset unset"
+
+
+@pytest.mark.parametrize("source", ["ambient", "provider"])
+def test_claude_terminal_env_keeps_a_user_claude_env_file(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A user's own CLAUDE_ENV_FILE is left in place instead of the tmux scrub."""
+    user_file = "/home/user/claude-env.sh"
+    config = None
+    if source == "ambient":
+        monkeypatch.setenv("CLAUDE_ENV_FILE", user_file)
+    else:
+        monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
+        config = ClaudeNativeUcodeConfig(env={"CLAUDE_ENV_FILE": user_file})
+
+    terminal_env = build_native_claude_terminal_env(config)
+
+    assert terminal_env.get("CLAUDE_ENV_FILE", user_file) == user_file
+
+
+@pytest.mark.parametrize("source", ["ambient", "provider"])
+def test_claude_terminal_env_keeps_a_user_api_timeout(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """A user's own API_TIMEOUT_MS wins over the default request timeout."""
+    config = None
+    if source == "ambient":
+        monkeypatch.setenv("API_TIMEOUT_MS", "600000")
+    else:
+        monkeypatch.delenv("API_TIMEOUT_MS", raising=False)
+        config = ClaudeNativeUcodeConfig(env={"API_TIMEOUT_MS": "600000"})
+
+    terminal_env = build_native_claude_terminal_env(config)
+
+    if source == "provider":
+        assert terminal_env["API_TIMEOUT_MS"] == "600000"
+    else:
+        assert "API_TIMEOUT_MS" not in terminal_env

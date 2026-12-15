@@ -274,6 +274,9 @@ class TestBridge:
         ]
         assert "sys_session_send" in server["autoApprove"]
         assert "sys_os_shell" in server["autoApprove"]
+        assert "sys_project_list" in server["autoApprove"]
+        assert "sys_session_update" in server["autoApprove"]
+        assert "sys_project_update" in server["autoApprove"]
         assert server["autoApprove"] == sorted(server["autoApprove"])
         assert server["env"]["TMPDIR"]
 
@@ -460,7 +463,9 @@ class TestBridge:
             "omnigent.harnesses.cursor_native.main.resolve_cursor_executable",
             lambda: "/bin/cursor-agent-test",
         )
-        monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0))
+        monkeypatch.setattr(
+            subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0)
+        )
 
         write_mcp_config(workspace, bridge_dir, python_executable="python-test")
         assert not mcp_disabled_path(workspace).exists()
@@ -477,9 +482,7 @@ class TestBridge:
         payload = json.loads((workspace / ".cursor" / "mcp.json").read_text(encoding="utf-8"))
         assert "omnigent" in payload["mcpServers"]
 
-    def test_enable_mcp_keeps_lingxiao_disabled_entry(
-        self, tmp_path: Path, monkeypatch
-    ) -> None:
+    def test_enable_mcp_keeps_lingxiao_disabled_entry(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         workspace = Path("/Users/corey.zumar")
         disabled_path = mcp_disabled_path(workspace)

@@ -141,7 +141,7 @@ for (const [filename, missing] of [
     );
     assert.deepEqual(analyzeSource(filename, source), []);
     const visibilityLines = [...source.matchAll(
-      /^\s*visibility(?:: (?:visibility \?\? )?"(?:all|mine|shared|archived)")?,\n/gm,
+      /^\s*visibility(?:: (?:(?:visibility \?\? )?"(?:all|mine|shared|archived)"|archived \? "all" : visibility))?,\n/gm,
     )].filter((match) => {
       const prefix = source.slice(0, match.index);
       return prefix.lastIndexOf("new URLSearchParams({") > prefix.lastIndexOf("});");
@@ -153,7 +153,7 @@ for (const [filename, missing] of [
     }
     const mutated = source
       .replace(
-        /^\s*visibility: (?:visibility \?\? )?"(?:all|mine|shared|archived)",\n/gm,
+        /^\s*visibility: (?:(?:visibility \?\? )?"(?:all|mine|shared|archived)"|archived \? "all" : (?:"mine"|visibility)),\n/gm,
         "",
       )
       .replace(/^    visibility,\n(?=    (?:pinned: "true"|project),?)/gm, "")
