@@ -892,8 +892,9 @@ async def test_forwarder_posts_custom_tool_call_and_output_with_matching_call_id
         state = codex_native_forwarder._CodexForwarderState()
         for method, item in (
             ("item/started", call),
-            ("item/completed", call),
-            ("item/completed", output),
+            ("rawResponseItem/completed", {"type": "reasoning", "summary": []}),
+            ("rawResponseItem/completed", call),
+            ("rawResponseItem/completed", output),
             ("item/completed", output),
         ):
             await codex_native_forwarder._handle_event(

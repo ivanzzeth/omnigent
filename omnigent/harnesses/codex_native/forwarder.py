@@ -4151,6 +4151,15 @@ async def _handle_event(
     params = event.get("params")
     if not isinstance(method, str) or not isinstance(params, dict):
         return
+    if method == "rawResponseItem/completed":
+        # Raw notifications also carry private items. Only project the custom tool pair.
+        raw_item = params.get("item")
+        if not isinstance(raw_item, dict) or raw_item.get("type") not in (
+            "custom_tool_call",
+            "custom_tool_call_output",
+        ):
+            return
+        method = "item/completed"
     if forwarder_state is not None and _thread_started_is_subagent(event):
         child_thread_id = _thread_id_from_started_event(event)
         if child_thread_id is not None:
@@ -9588,8 +9597,8 @@ def _custom_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
     if not isinstance(name, str) or not name:
         _logger.warning("Codex custom_tool_call missing name: call_id=%s", call_id)
         return None
-    arguments = _normalize_forwarded_tool_arguments(item.get("input"))
-    if arguments is None:
+    arguments = item.get("input")
+    if not isinstance(arguments, str):
         _logger.warning("Codex custom_tool_call missing input: call_id=%s", call_id)
         return None
     namespace = item.get("namespace")
