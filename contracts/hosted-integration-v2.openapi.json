@@ -359,6 +359,247 @@
         "title": "ExchangeResponse",
         "type": "object"
       },
+      "ExecutionBindingReceipt": {
+        "properties": {
+          "binding_digest": {
+            "title": "Binding Digest",
+            "type": "string"
+          },
+          "execution_id": {
+            "format": "uuid",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "execution_id",
+          "generation",
+          "binding_digest",
+          "host_id"
+        ],
+        "title": "ExecutionBindingReceipt",
+        "type": "object"
+      },
+      "ExecutionContext": {
+        "additionalProperties": false,
+        "properties": {
+          "config_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Config Digest",
+            "type": "string"
+          },
+          "key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "config_digest"
+        ],
+        "title": "ExecutionContext",
+        "type": "object"
+      },
+      "ExecutionPlan": {
+        "additionalProperties": false,
+        "properties": {
+          "actor_ref": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Actor Ref",
+            "type": "string"
+          },
+          "bundle_digest": {
+            "description": "SHA256 of the exact native Agent bundle archive; includes MCP declarations and skills.",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Bundle Digest",
+            "type": "string"
+          },
+          "connection_id": {
+            "format": "uuid",
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "context": {
+            "$ref": "#/components/schemas/ExecutionContext"
+          },
+          "executor": {
+            "additionalProperties": true,
+            "title": "Executor",
+            "type": "object"
+          },
+          "expected_connection_revision": {
+            "minimum": 1.0,
+            "title": "Expected Connection Revision",
+            "type": "integer"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 32,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "preparation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preparation"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source": {
+            "discriminator": {
+              "mapping": {
+                "existing_workspace": "#/components/schemas/ExistingWorkspace",
+                "managed_repository": "#/components/schemas/ManagedRepository",
+                "no_source": "#/components/schemas/NoSource"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoSource"
+              },
+              {
+                "$ref": "#/components/schemas/ExistingWorkspace"
+              },
+              {
+                "$ref": "#/components/schemas/ManagedRepository"
+              }
+            ],
+            "title": "Source"
+          },
+          "terminal_launch_args": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Terminal Launch Args",
+            "type": "array"
+          },
+          "tools": {
+            "$ref": "#/components/schemas/ExecutionTools"
+          }
+        },
+        "required": [
+          "schema_version",
+          "actor_ref",
+          "connection_id",
+          "expected_connection_revision",
+          "context",
+          "source",
+          "executor",
+          "tools",
+          "bundle_digest"
+        ],
+        "title": "ExecutionPlan",
+        "type": "object"
+      },
+      "ExecutionTools": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Allow",
+            "type": "array"
+          },
+          "disable_conflicting_local_servers": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Disable Conflicting Local Servers",
+            "type": "array"
+          },
+          "inherit": {
+            "title": "Inherit",
+            "type": "boolean"
+          },
+          "required": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Required",
+            "type": "array"
+          }
+        },
+        "required": [
+          "inherit"
+        ],
+        "title": "ExecutionTools",
+        "type": "object"
+      },
+      "ExistingWorkspace": {
+        "additionalProperties": false,
+        "properties": {
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "const": "existing_workspace",
+            "title": "Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "workspace": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "pattern": "^/[^\\x00]*$",
+            "title": "Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "workspace"
+        ],
+        "title": "ExistingWorkspace",
+        "type": "object"
+      },
       "ListedConnection": {
         "properties": {
           "claimed_at": {
@@ -418,6 +659,80 @@
           "online"
         ],
         "title": "ListedConnection",
+        "type": "object"
+      },
+      "ManagedRepository": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_commit": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Expected Commit",
+            "type": "string"
+          },
+          "git": {
+            "$ref": "#/components/schemas/SessionGitOptions"
+          },
+          "kind": {
+            "const": "managed_repository",
+            "title": "Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "repository_id": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "url": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          },
+          "worktree_id": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worktree Id"
+          }
+        },
+        "required": [
+          "kind",
+          "project_id",
+          "repository_id",
+          "url",
+          "expected_commit",
+          "git"
+        ],
+        "title": "ManagedRepository",
+        "type": "object"
+      },
+      "NoSource": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "const": "no_source",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "NoSource",
         "type": "object"
       },
       "OAuthErrorDetail": {
@@ -605,6 +920,47 @@
           "code_expires_in"
         ],
         "title": "RegisteredConnection",
+        "type": "object"
+      },
+      "SessionGitOptions": {
+        "description": "Git worktree options for ``POST /v1/sessions``.\n\nRequires ``host_id`` to be set (and therefore ``workspace``, which\nis interpreted as the source repository directory). Two modes,\nselected by ``existing_worktree``:\n\n- **create** (default): the server creates a git worktree on the\n  host for a new branch and starts the runner in that worktree\n  instead of the picked directory.\n- **bind** (``existing_worktree=True``): ``workspace`` already IS a\n  pre-existing worktree; no worktree is created. ``branch_name`` is\n  recorded as the session's ``git_branch`` for display and opt-in\n  cleanup, and ``base_branch`` must not be set.\n\nSee designs/SESSION_GIT_WORKTREE.md.\n\n:param branch_name: In create mode, the new branch to create and\n    check out, e.g. ``\"feature/login\"``. In bind mode, the branch\n    already checked out in the existing worktree. Validated against\n    git ref-format rules; invalid names fail with ``invalid_input``.\n:param base_branch: Optional base ref to branch from, e.g.\n    ``\"main\"`` or ``\"origin/main\"``. ``None`` branches from the\n    source repository's current ``HEAD``. Create mode only —\n    invalid with ``existing_worktree``.\n:param existing_worktree: When ``True``, bind to the pre-existing\n    worktree at ``workspace`` instead of creating one (see above).\n:param existing_branch: When ``True``, ``branch_name`` already\n    exists and the host checks it out into a fresh worktree (the\n    deleted-worktree recreate path) instead of creating a new\n    branch. Create mode only; invalid with ``existing_worktree``\n    and with ``base_branch`` (an existing branch has no base to\n    fork).",
+        "properties": {
+          "allow_metadata_write": {
+            "default": false,
+            "description": "Explicit top-level JSON or multipart creation permission for Git metadata; requires an external host, workspace and an explicit native permissions profile. Bundle contents and session state cannot grant this permission; rebind cannot add it.",
+            "title": "Allow Metadata Write",
+            "type": "boolean"
+          },
+          "base_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Branch"
+          },
+          "branch_name": {
+            "title": "Branch Name",
+            "type": "string"
+          },
+          "existing_branch": {
+            "default": false,
+            "title": "Existing Branch",
+            "type": "boolean"
+          },
+          "existing_worktree": {
+            "default": false,
+            "title": "Existing Worktree",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "branch_name"
+        ],
+        "title": "SessionGitOptions",
         "type": "object"
       },
       "SnapshotGrant": {
@@ -2346,6 +2702,135 @@
         "summary": "Presence",
         "tags": [
           "Execution connections"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/executions/{execution_id}/attempts/{generation}": {
+      "put": {
+        "description": "Freeze the plan without starting a Host operation or issuing authority.\n\nThe returned digest must be bound by a live execution source before any\nexecution grant or preparation. This reservation itself is not a grant.",
+        "operationId": "reserveExecutionBinding",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Generation",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionPlan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionBindingReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Reserve Binding",
+        "tags": [
+          "Execution attempts"
         ]
       }
     },
