@@ -81,6 +81,10 @@ def test_claim_attempt_is_durable_before_network_and_recovers_lost_reply(tmp_pat
     reconnect = CliRunner().invoke(cli.main, [*args, "--connection", receipt["id"]])
     assert reconnect.exit_code == 0 and len(requests) == 2 and len(runs) == 2
     assert path.read_bytes() == before
+    completed = ConnectionState(tmp_path).read("attempts", attempt)
+    assert completed == {"server": "https://service.example.test", "connection": receipt["id"]}
+    recovered = CliRunner().invoke(cli.main, [*args, "--claim-attempt", attempt])
+    assert recovered.exit_code == 0 and len(requests) == 2 and len(runs) == 3
 
 
 def test_receipt_write_conflict_preserves_original(tmp_path):
@@ -90,3 +94,35 @@ def test_receipt_write_conflict_preserves_original(tmp_path):
     with pytest.raises(ConnectionError):
         state.write("connections", key, {"token": "different"})
     assert state.read("connections", key) == {"token": "original"}
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o755])
+def test_unsafe_existing_state_directory_is_rejected(tmp_path, mode):
+    directory = tmp_path / "unsafe"
+    directory.mkdir(mode=mode)
+    directory.chmod(mode)
+    with pytest.raises(ConnectionError, match="private"):
+        ConnectionState(directory)
+
+
+def test_attempt_secrets_survive_failed_credential_persistence(tmp_path, monkeypatch):
+    # Completion must never precede durable credential publication.
+    state = ConnectionState(tmp_path)
+    attempt = str(uuid.uuid4())
+    pending = {
+        "server": "https://service.example.test",
+        "request": {
+            "claim_attempt_id": attempt,
+            "code": "claim",
+            "recovery_secret": "secret",
+        },
+    }
+    state.write("attempts", attempt, pending)
+
+    def fail_link(*_args):
+        raise OSError("disk failure")
+
+    monkeypatch.setattr("os.link", fail_link)
+    with pytest.raises(ConnectionError, match="persist"):
+        state.write("connections", uuid.uuid4().hex, {"token": "host"})
+    assert state.read("attempts", attempt) == pending

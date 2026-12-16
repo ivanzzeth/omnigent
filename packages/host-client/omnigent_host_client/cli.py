@@ -87,6 +87,7 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
         if sum(bool(value) for value in (code, claim_attempt, connection)) > 1:
             raise ConnectionError("choose only one of code, claim-attempt or connection")
         state = ConnectionState(state_dir)
+        receipt = None
         if connection:
             receipt = state.read("connections", connection)
         else:
@@ -94,7 +95,10 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
                 saved = state.read("attempts", claim_attempt)
                 if saved.get("server") != server:
                     raise ConnectionError("saved attempt belongs to another service")
-                attempt = saved["request"]
+                if saved.get("connection"):
+                    receipt = state.read("connections", saved["connection"])
+                else:
+                    attempt = saved["request"]
             else:
                 code = code or click.prompt("Claim code", hide_input=True)
                 attempt = {
@@ -107,6 +111,7 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
                 state.write(
                     "attempts", attempt["claim_attempt_id"], {"server": server, "request": attempt}
                 )
+        if receipt is None:
             click.echo(f"Claim attempt: {attempt['claim_attempt_id']}")
             lock = state.root / "attempts" / f"{uuid.UUID(attempt['claim_attempt_id']).hex}.lock"
             with FileLock(lock):
@@ -114,6 +119,7 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
                     client.capabilities()
                     receipt = {**client.claim(attempt), "server": server}
                 state.write("connections", receipt["id"], receipt)
+                state.finish_attempt(attempt["claim_attempt_id"], receipt)
         validate("ClaimReceipt", receipt)
         if receipt.get("server") != server:
             raise ConnectionError("saved connection belongs to another service")

@@ -40,6 +40,11 @@ omnigent-host connect --server https://service.example.test --claim-attempt <att
 omnigent-host connect --server https://service.example.test --connection <connection-uuid>
 ```
 
+After credential publication, the attempt retains only its service and connection
+reference; consumed claim and recovery secrets are removed. Reusing that completed
+attempt resumes locally without another claim request. Existing state directories
+must be private (0700).
+
 The default state directory is `~/.omnigent/host-connections`; repository placement
 is separately controlled with `--workspace-root`. Connection credentials cannot
 serve as user or tenant administration credentials. `omnigent-host capabilities`

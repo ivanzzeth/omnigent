@@ -22,11 +22,23 @@ def identity(value: str) -> str:
 class ConnectionState:
     def __init__(self, root: Path):
         self.root = root.expanduser()
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for kind in ("attempts", "connections"):
-            (self.root / kind).mkdir(mode=0o700, exist_ok=True)
+        try:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for directory in (self.root, self.root / "attempts", self.root / "connections"):
+                directory.mkdir(mode=0o700, exist_ok=True)
+                info = directory.lstat()
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or info.st_mode & 0o077
+                    or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+                ):
+                    raise ConnectionError("connection state directories must be private (0700)")
+        except OSError:
+            raise ConnectionError("cannot initialize private connection state") from None
 
     def _path(self, kind: str, key: str) -> Path:
+        if kind not in {"attempts", "connections"}:
+            raise ConnectionError("invalid connection state category")
         return self.root / kind / f"{identity(key)}.json"
 
     def read(self, kind: str, key: str) -> dict:
@@ -42,6 +54,28 @@ class ConnectionState:
             raise ConnectionError("cannot read saved connection state") from None
 
     def write(self, kind: str, key: str, value: dict) -> None:
+        self._persist(kind, key, value)
+
+    def finish_attempt(self, key: str, receipt: dict) -> None:
+        """Keep a local resume reference after removing the consumed claim secrets."""
+        if self.read("connections", receipt["id"]) != receipt:
+            raise ConnectionError("completed claim does not match its saved connection")
+        saved = self.read("attempts", key)
+        marker = {"server": receipt["server"], "connection": receipt["id"]}
+        if saved == marker:
+            return
+        request = saved.get("request")
+        if (
+            saved.get("server") != receipt["server"]
+            or not isinstance(request, dict)
+            or request.get("claim_attempt_id") != receipt["claim_attempt_id"]
+        ):
+            raise ConnectionError("saved claim identity conflicts with the completed receipt")
+        # The credential was published and synced first; replacing this pending
+        # record cannot lose the connection, even if the process exits here.
+        self._persist("attempts", key, marker, replace=True)
+
+    def _persist(self, kind: str, key: str, value: dict, *, replace: bool = False) -> None:
         path = self._path(kind, key)
         temporary = None
         try:
@@ -51,13 +85,16 @@ class ConnectionState:
                 target.flush()
                 os.fsync(target.fileno())
             # Publish once, so a retry cannot silently replace an identity.
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                if self.read(kind, key) != value:
-                    raise ConnectionError(
-                        "saved connection identity conflicts with this attempt"
-                    ) from None
+            if replace:
+                os.replace(temporary, path)
+            else:
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    if self.read(kind, key) != value:
+                        raise ConnectionError(
+                            "saved connection identity conflicts with this attempt"
+                        ) from None
             if os.name != "nt":
                 directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
                 try:
