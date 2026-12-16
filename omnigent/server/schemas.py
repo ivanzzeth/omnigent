@@ -44,6 +44,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import GitMetadataGrant, StartupInputOptions
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.protocol.attachment_notices import reject_authored_framework_notices
+from omnigent.protocol.execution_policy import NativeExecutionPolicy
 from omnigent.runner.preparation_protocol import PreparationBinding, PreparationResult
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -2664,6 +2665,7 @@ class SessionResponse(BaseModel):
     created_at: int
     updated_at: int | None = None
     title: str | None = None
+    execution_policy: NativeExecutionPolicy | None = None
     preparation_binding: PreparationBinding | None = None
     preparation_result: PreparationResult | None = None
     labels: dict[str, str] = Field(default_factory=dict)

@@ -45,6 +45,19 @@ files, without changing the upstream baseline:
 | `server/auth.py`, `server/routes/runner_tunnel.py` | Optional provider hook reports the minted token's actual deadline; providers returning `None` retain the requested 1800-second deadline | Native binding-token mint tests cover the legacy default, shorter actual deadline and already-expired tokens |
 | `runner/_entry.py` | Refresh margin is at most one fifth of the issued lifetime and remains capped at 300 seconds | Runner cache tests cover 120/300/1800-second tokens and transient refresh failures |
 
+The optional native execution-policy transport is a separate additive seam:
+
+| Files | Purpose | Compatibility evidence |
+| --- | --- | --- |
+| `entities/conversation.py`, `server/schemas.py` | Optional server-composed policy in the native read response; ordinary create models cannot set it | Explicit policy survives session initialization; caller labels do not populate it |
+| `runner/session_init_protocol.py`, `server/routes/_sessions/orchestration.py` | Carry the same pure policy through the existing native snapshot and initialization envelope | Original preparation/fork/readiness tests; cross-session and cross-host policy rejection |
+
+`protocol/execution_policy.py` is a new pure contract owned by the protocol
+component. There is no upstream database migration or source relocation. Stores
+without a composition-layer policy continue to return `None`. This transport is
+not a credential or a live-authority check; consuming it for launch still requires
+an authorized, persisted server binding and the native launch fences.
+
 The table records why a patch exists; it is not permission to grow that patch.
 Prefer an existing store factory, provider or callback before editing another
 upstream file. If a new seam is necessary, keep it generic, preserve the old

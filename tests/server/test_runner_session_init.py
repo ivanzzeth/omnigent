@@ -1078,3 +1078,71 @@ async def test_native_permissions_recheck_cached_and_replacement_runner():
     registry.connection.hello.capabilities.append(CAP_NATIVE_TASK_PERMISSIONS)
     await initializer.initialize(conversation, client, timeout=1)
     assert len(client.calls) == 2
+
+
+def test_explicit_execution_policy_survives_native_initialization() -> None:
+    from uuid import UUID
+
+    from omnigent.protocol.execution_policy import NativeExecutionPolicy, NativeToolPolicy
+    from omnigent.server.schemas import SessionCreateMetadata, SessionCreateRequest
+
+    conversation = replace(_conversation(), host_id="host-export", labels={})
+    policy = NativeExecutionPolicy(
+        schema_version=1,
+        execution_id=UUID(int=1),
+        generation=2,
+        actor_ref="warehouse-exporter",
+        binding_digest="d" * 64,
+        session_id=conversation.id,
+        host_id="host-export",
+        connection_id=UUID(int=2),
+        connection_revision=7,
+        tools=NativeToolPolicy(
+            required=("reports__publish",), disable_conflicting_local_servers=("personal-reports",)
+        ),
+    )
+    conversation.execution_policy = policy
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(conversation, server_version="test")
+    )
+    assert envelope is not None
+    assert envelope.snapshot.execution_policy == policy
+    assert envelope.snapshot.labels == {}
+    # Ordinary create metadata has no field that can set this server state.
+    assert "execution_policy" not in SessionCreateMetadata.model_fields
+    assert "execution_policy" not in SessionCreateRequest.model_fields
+    conversation.execution_policy = None
+    conversation.labels["customer_execution_id"] = "caller-chosen"
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(conversation, server_version="test")
+    )
+    assert envelope is not None and envelope.snapshot.execution_policy is None
+
+
+@pytest.mark.parametrize(
+    "field,value", [("session_id", "other-session"), ("host_id", "other-host")]
+)
+def test_native_initialization_rejects_execution_policy_for_another_target(field, value) -> None:
+    from uuid import UUID
+
+    from pydantic import ValidationError
+
+    from omnigent.protocol.execution_policy import NativeExecutionPolicy
+
+    conversation = replace(_conversation(), host_id="host-export")
+    policy = {
+        "schema_version": 1,
+        "execution_id": UUID(int=1),
+        "generation": 2,
+        "actor_ref": "warehouse-exporter",
+        "binding_digest": "d" * 64,
+        "session_id": conversation.id,
+        "host_id": conversation.host_id,
+        "connection_id": UUID(int=2),
+        "connection_revision": 7,
+        "tools": {},
+    }
+    policy[field] = value
+    conversation.execution_policy = NativeExecutionPolicy.model_validate(policy)
+    with pytest.raises(ValidationError, match="execution policy belongs to another"):
+        build_runner_session_init_payload(conversation, server_version="test")

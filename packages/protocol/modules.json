@@ -49,6 +49,7 @@
   "omnigent.protocol.__init__",
   "omnigent.protocol.access_levels",
   "omnigent.protocol.attachment_notices",
+  "omnigent.protocol.execution_policy",
   "omnigent.protocol.host_labels",
   "omnigent.protocol.limits",
   "omnigent.protocol.repository_workspace",
