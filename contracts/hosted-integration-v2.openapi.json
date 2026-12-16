@@ -756,10 +756,18 @@
             "type": "boolean"
           },
           "email": {
-            "maxLength": 255,
-            "minLength": 3,
-            "title": "Email",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional contact metadata, never an identity key. Omitted/null preserves an existing contact; a new principal may have no contact.",
+            "title": "Email"
           },
           "name": {
             "default": "",
@@ -775,8 +783,7 @@
           }
         },
         "required": [
-          "subject",
-          "email"
+          "subject"
         ],
         "title": "SourcePrincipalRequest",
         "type": "object"

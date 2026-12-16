@@ -6,6 +6,10 @@ The adjacent SHA-256 file identifies the exact snapshot. It contains interface
 schemas and security declarations, never the private hosted implementation,
 configuration, database migrations or deployment values.
 
+Principal contact metadata is optional; issuer and subject remain the identity.
+No contact address needs to be fabricated for a non-human subject. Provisioning
+metadata does not grant membership or native execution authority.
+
 Do not edit this artifact as a second API authority. Service maintainers export
 it from their mounted router/schema assembly and review the diff. Public client
 builds consume this checked-in artifact without importing or checking out the
