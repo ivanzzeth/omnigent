@@ -16,12 +16,30 @@ wheel alongside the rest of the package.
 
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 import time
+from functools import cache
 from pathlib import Path
 
 from setuptools import setup
 from setuptools.command.build_py import build_py
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from packages.component_build import resolve_modules
+
+
+@cache
+def _client_source_modules() -> set[str]:
+    root = Path(__file__).resolve().parent
+    return set().union(
+        *(
+            resolve_modules(path.parent, root)
+            for path in (root / "packages").glob("*/modules.json")
+        )
+    )
+
 
 _MINIMUM_NODE_VERSION = (22, 13, 0)
 _MINIMUM_NODE_VERSION_TEXT = ".".join(str(part) for part in _MINIMUM_NODE_VERSION)
@@ -36,6 +54,25 @@ class _GenerateBuildInfo(build_py):
     wheel's build directory. No other behavior of the build is
     changed.
     """
+
+    def find_package_modules(self, package: str, package_dir: str):
+        owned = _client_source_modules()
+        return [
+            entry
+            for entry in super().find_package_modules(package, package_dir)
+            if ".".join(entry[:2]).strip(".") not in owned
+        ]
+
+    def find_data_files(self, package: str, src_dir: str):
+        root = Path(__file__).resolve().parent
+        owned: set[str] = set()
+        for manifest in (root / "packages").glob("*/assets.json"):
+            owned.update(json.loads(manifest.read_text()))
+        return [
+            name
+            for name in super().find_data_files(package, src_dir)
+            if Path(name).resolve().relative_to(root).as_posix() not in owned
+        ]
 
     def run(self) -> None:
         """Build the web UI, generate ``_build_info.py``, then run build_py."""

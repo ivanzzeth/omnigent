@@ -3268,7 +3268,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     if "task_mcp" in msg and not isinstance(task_mcp, dict):
         raise ValueError("task_mcp must be an object")
     return HostLaunchRunnerFrame(
-        task_mcp=task_mcp,
+        task_mcp=task_mcp if isinstance(task_mcp, dict) else None,
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),

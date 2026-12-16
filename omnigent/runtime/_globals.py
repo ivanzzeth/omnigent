@@ -6,6 +6,7 @@ Use the public getter functions in runtime/__init__.py instead.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from threading import Lock
@@ -234,3 +235,6 @@ def init(
     # toggle — different terminals in the same agent can have
     # different sandbox policies.
     _terminal_registry = TerminalRegistry()
+
+
+_gateway_inference_lookup: Callable[[str], dict[str, bool] | None] | None = None

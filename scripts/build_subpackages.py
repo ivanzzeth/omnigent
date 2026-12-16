@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib
+import json
 import shutil
 import subprocess
 import sys
@@ -12,9 +14,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+resolve_modules = importlib.import_module("packages.component_build").resolve_modules
+verify_client_exports = importlib.import_module("scripts.export_client_protocol").export
+
 LEGAL_FILES = ("LICENSE", "NOTICE")
 LICENSE_FILES_DECLARATION = 'license-files = ["LICENSE", "NOTICE"]'
 PACKAGE_DIRS = {
+    "omnigent-protocol": Path("packages/protocol"),
+    "omnigent-runtime": Path("packages/runtime"),
+    "omnigent-host-client": Path("packages/host-client"),
     "omnigent-client": Path("sdks/python-client"),
     "omnigent-ui-sdk": Path("sdks/ui"),
     "omnigent-slack": Path("integrations/slack"),
@@ -31,8 +40,28 @@ def staged_package(package_dir: Path) -> Iterator[Path]:
             source,
             staged,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache", "dist"),
+            ignore=shutil.ignore_patterns(
+                ".venv", "__pycache__", ".pytest_cache", "dist", "build", "*.egg-info"
+            ),
         )
+        manifest = source / "modules.json"
+        if manifest.exists():
+            files = [name.replace(".", "/") + ".py" for name in resolve_modules(source, REPO_ROOT)]
+            assets = source / "assets.json"
+            if assets.exists():
+                files.extend(json.loads(assets.read_text()))
+            for name in files:
+                original = REPO_ROOT / name
+                if not original.resolve().is_relative_to(REPO_ROOT / "omnigent"):
+                    raise ValueError("component source escapes the public product tree")
+                destination = staged / "src" / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(original, destination)
+            shutil.copy2(REPO_ROOT / "packages/component_build.py", staged / "component_build.py")
+            shutil.copy2(
+                REPO_ROOT / "packages/client_contract_modules.json",
+                staged / "client_contract_modules.json",
+            )
         for filename in LEGAL_FILES:
             shutil.copy2(REPO_ROOT / filename, staged / filename)
         _declare_license_files(staged / "pyproject.toml")
@@ -52,6 +81,7 @@ def _declare_license_files(pyproject: Path) -> None:
 
 def build_packages(package_names: Sequence[str], out_dir: Path, *, wheel_only: bool) -> None:
     """Build selected packages from temporary, self-contained source trees."""
+    verify_client_exports(check=True)
     output = out_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     for package_name in package_names:

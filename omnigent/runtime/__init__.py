@@ -6,6 +6,7 @@ touching _globals directly.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from omnigent.runtime import _globals
@@ -448,3 +449,12 @@ def get_harness_process_manager() -> HarnessProcessManager:
             "dispatches to a non-default harness"
         )
     return pm
+
+
+def set_gateway_inference_lookup(lookup: Callable[[str], dict[str, bool] | None] | None) -> None:
+    _globals._gateway_inference_lookup = lookup
+
+
+def reported_gateway_inference(host_id: str) -> dict[str, bool] | None:
+    lookup = _globals._gateway_inference_lookup
+    return lookup(host_id) if lookup is not None else None
