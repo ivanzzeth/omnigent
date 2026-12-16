@@ -1,5 +1,7 @@
 # Public hosted-service contracts
 
+See the [client and SDK guide](hosted-client-guide.md) for installation, credential boundaries, organization selection and runnable examples.
+
 `hosted-integration-v2.openapi.json` is a generated, reviewed snapshot of the
 public organization, delegated identity, access snapshot and connection API.
 The adjacent SHA-256 file identifies the exact snapshot. It contains interface

@@ -118,3 +118,13 @@ def test_host_exit_context_redacts_without_product_diagnostics(monkeypatch):
         crash_reporting._state, "daemon_target", "https://user:secret@host/path?token=secret"
     )
     assert crash_reporting._context_attrs()["daemon_target"] == "https://host/path"
+
+
+def test_client_build_does_not_require_product_generated_build_info(monkeypatch):
+    generated = ROOT / "omnigent/_build_info.py"
+    original = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: False if path == generated else original(path)
+    )
+    runtime = resolve_modules(ROOT / "packages/runtime", ROOT)
+    assert "omnigent._build_info" not in runtime

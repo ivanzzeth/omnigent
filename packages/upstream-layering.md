@@ -83,3 +83,10 @@ general plugin framework to avoid a small, explicit seam.
 
 No upstream version change, remote fetch, publication or production action is
 performed by these instructions themselves.
+
+
+The standalone runtime does not own the product-generated `_build_info.py`.
+It is optional update-check metadata with an existing absent-module fallback;
+requiring it made a clean public checkout depend on an earlier full-product
+build. The complete product retains its original generator and ownership.
+The missing-file counterexample and installed client journey check this boundary.

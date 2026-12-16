@@ -1,6 +1,5 @@
 {
   "include": [
-    "omnigent._build_info",
     "omnigent._e2e_policy_callables",
     "omnigent._runner_startup",
     "omnigent._startup_events",

@@ -1,5 +1,7 @@
 # omnigent-client
 
+For this fork's standalone Hosted candidate, follow the [client and SDK guide](../../contracts/hosted-client-guide.md), including its reviewed-wheel installation instructions and runnable organization example.
+
 Python client SDK for the [omnigent](https://github.com/omnigent-ai/omnigent)
 server API.
 

@@ -1,5 +1,7 @@
 # Standalone execution distributions
 
+For hosted organization enrollment and SDK use, see the [public client guide](../contracts/hosted-client-guide.md).
+
 All sources live in this public repository. These distributions do not require a
 hosted service repository to build or install:
 
