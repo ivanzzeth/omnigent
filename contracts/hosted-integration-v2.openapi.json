@@ -416,6 +416,7 @@
           "actor_ref": {
             "maxLength": 256,
             "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
             "title": "Actor Ref",
             "type": "string"
           },
@@ -521,6 +522,9 @@
         "properties": {
           "allow": {
             "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
               "type": "string"
             },
             "maxItems": 256,
@@ -528,7 +532,11 @@
             "type": "array"
           },
           "disable_conflicting_local_servers": {
+            "default": [],
             "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
               "type": "string"
             },
             "maxItems": 256,
@@ -540,7 +548,11 @@
             "type": "boolean"
           },
           "required": {
+            "default": [],
             "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
               "type": "string"
             },
             "maxItems": 256,
