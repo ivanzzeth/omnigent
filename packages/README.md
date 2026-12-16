@@ -56,6 +56,9 @@ that does not include the cloud application, routes, authentication, or database
 implementation. Abstract store interfaces and pure request-context helpers needed
 by local execution are similarly distinct from concrete storage implementations.
 The exact shared exceptions are reviewed in `client_contract_modules.json`.
+Product Gadget services, account cleanup, policy composition and CLI server creation
+remain product-owned; remote SDK recovery and Host exit reporting use generated
+pure constants/helpers rather than loading those implementations.
 
 Keep additions in `packages/host-client`, distribution manifests, and contract
 export tooling. Do not relocate upstream runtime, schema, or harness trees merely

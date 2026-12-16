@@ -20,6 +20,15 @@ EXPORTS = {
         "omnigent/server/auth.py",
         {"LEVEL_READ", "LEVEL_EDIT", "LEVEL_MANAGE", "LEVEL_OWNER"},
     ),
+    "omnigent/protocol/host_labels.py": (
+        "omnigent/server/managed_hosts.py",
+        {"REQUESTED_HOST_ID_LABEL_KEY"},
+    ),
+    "omnigent/protocol/session_labels.py": (
+        "omnigent/stores/conversation_store/__init__.py",
+        {"SIDE_CHAT_LABEL_KEY", "SIDE_CHAT_SOURCE_LABEL_KEY"},
+    ),
+    "omnigent/protocol/url_redaction.py": ("omnigent/diagnostics.py", {"redact_url"}),
     "omnigent/protocol/limits.py": ("omnigent/db/db_models.py", {"LABEL_VALUE_MAX_LEN"}),
 }
 

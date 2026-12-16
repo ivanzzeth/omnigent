@@ -15,7 +15,6 @@
   "omnigent.stores.__init__",
   "omnigent.stores.agent_store.__init__",
   "omnigent.stores.artifact_store.__init__",
-  "omnigent.stores.comment_store.__init__",
   "omnigent.stores.conversation_store.__init__",
   "omnigent.stores.conversation_store.activity_error",
   "omnigent.stores.file_store.__init__",
