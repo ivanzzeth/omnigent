@@ -69,11 +69,16 @@
           "digest": {
             "title": "Digest",
             "type": "string"
+          },
+          "etag": {
+            "title": "Etag",
+            "type": "string"
           }
         },
         "required": [
           "active_revision",
-          "digest"
+          "digest",
+          "etag"
         ],
         "title": "AccessSnapshotResponse",
         "type": "object"
@@ -841,6 +846,10 @@
             "title": "Active",
             "type": "boolean"
           },
+          "etag": {
+            "title": "Etag",
+            "type": "string"
+          },
           "external_ref": {
             "title": "External Ref",
             "type": "string"
@@ -858,7 +867,8 @@
           "id",
           "external_ref",
           "name",
-          "active"
+          "active",
+          "etag"
         ],
         "title": "SourceProjectResponse",
         "type": "object"
@@ -2450,6 +2460,132 @@
       }
     },
     "/org/v2/orgs/{org_id}/principals": {
+      "get": {
+        "operationId": "getSourcePrincipal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "title": "Subject",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourcePrincipalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Get Principal",
+        "tags": [
+          "Source integration"
+        ]
+      },
       "post": {
         "operationId": "ensureSourcePrincipal",
         "parameters": [
