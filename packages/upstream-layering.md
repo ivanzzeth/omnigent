@@ -37,6 +37,14 @@ protocol files are new. This count excludes the historical fork delta.
 | `runtime/__init__.py`, `runtime/_globals.py`, `server/routing_backend.py`, `server/routes/_sessions/common.py` | Observe routing capability through an optional callback | Existing routing regression tests; full product registers the original behavior |
 | `host/frames.py` | Explicit decoded-object type narrowing | Existing frame validation; null/non-object values remain rejected |
 
+The subsequent runner-token expiry seam touches three additional existing Python
+files, without changing the upstream baseline:
+
+| Files | Purpose | Compatibility evidence |
+| --- | --- | --- |
+| `server/auth.py`, `server/routes/runner_tunnel.py` | Optional provider hook reports the minted token's actual deadline; providers returning `None` retain the requested 1800-second deadline | Native binding-token mint tests cover the legacy default, shorter actual deadline and already-expired tokens |
+| `runner/_entry.py` | Refresh margin is at most one fifth of the issued lifetime and remains capped at 300 seconds | Runner cache tests cover 120/300/1800-second tokens and transient refresh failures |
+
 The table records why a patch exists; it is not permission to grow that patch.
 Prefer an existing store factory, provider or callback before editing another
 upstream file. If a new seam is necessary, keep it generic, preserve the old

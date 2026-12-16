@@ -78,7 +78,7 @@ _RUNNER_THREADPOOL_MAX_WORKERS_ENV_VAR = "OMNIGENT_RUNNER_THREADPOOL_MAX_WORKERS
 _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
 # Re-mint a delegated runner's owner JWT this many seconds before it
 # expires, so a live session's HTTP callbacks never present an expired
-# token. Well under the server-side token TTL.
+# token. Shorter issued lifetimes use a smaller proportional margin.
 _MANAGED_MINT_REFRESH_SKEW_S = 300.0
 _logger = logging.getLogger(__name__)
 
@@ -1044,6 +1044,7 @@ class _ManagedMintTokenFactory:
         self._proxy_bearer = proxy_bearer
         self._cached_token: str | None = None
         self._cached_expires_at = 0.0
+        self._cached_refresh_skew_s = _MANAGED_MINT_REFRESH_SKEW_S
         # Serializes mint/latch state across concurrent callbacks so a
         # decline reset and a re-mint cannot interleave into duplicate
         # mints or a declined-latch alongside a freshly cached token.
@@ -1084,7 +1085,7 @@ class _ManagedMintTokenFactory:
         now = time.time()
         if (
             self._cached_token is not None
-            and now < self._cached_expires_at - _MANAGED_MINT_REFRESH_SKEW_S
+            and now < self._cached_expires_at - self._cached_refresh_skew_s
         ):
             return self._cached_token
         try:
@@ -1137,6 +1138,9 @@ class _ManagedMintTokenFactory:
             return self._still_valid_cached_token(now)
         self._cached_token = token
         self._cached_expires_at = expires_at
+        self._cached_refresh_skew_s = min(
+            _MANAGED_MINT_REFRESH_SKEW_S, max(0.0, expires_at - time.time()) / 5
+        )
         # Promote the minted JWT to proxy bearer so subsequent refreshes
         # through the Apps proxy are authenticated with a valid credential.
         self._proxy_bearer = token
