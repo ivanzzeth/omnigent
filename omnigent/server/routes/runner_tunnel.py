@@ -422,12 +422,11 @@ def create_runner_tunnel_router(
                 "runner token minting is unsupported in this auth mode",
                 code=ErrorCode.INVALID_INPUT,
             )
-        now = int(time.time())
         expiry_of = getattr(auth_provider, "runner_token_expires_at", None)
         expires_at = expiry_of(bearer) if expiry_of is not None else None
         if expires_at is None:
-            expires_at = now + _MANAGED_RUNNER_TOKEN_TTL_S
-        if type(expires_at) is not int or expires_at <= now:
+            expires_at = int(time.time()) + _MANAGED_RUNNER_TOKEN_TTL_S
+        if type(expires_at) is not int or expires_at <= int(time.time()):
             raise OmnigentError("unauthenticated", code=ErrorCode.UNAUTHORIZED)
         return {
             "token": bearer,

@@ -1113,7 +1113,7 @@ class _ManagedMintTokenFactory:
                     self.declined = True
                     self.declined_by_server_error = response.is_server_error
                     return None
-                return self._still_valid_cached_token(now)
+                return self._still_valid_cached_token(time.time())
             if response.status_code in (401, 403):
                 if self._proxy_bearer is None:
                     # A successful mint would have promoted a bearer, so
@@ -1126,20 +1126,23 @@ class _ManagedMintTokenFactory:
                 # no still-valid cache left the mint loop cannot renew itself:
                 # latch proxy_auth_failed so the caller re-resolves SDK/OIDC
                 # instead of failing closed on every callback.
-                cached = self._still_valid_cached_token(now)
+                cached = self._still_valid_cached_token(time.time())
                 if cached is None:
                     self.proxy_auth_failed = True
                 return cached
-            return self._still_valid_cached_token(now)
+            return self._still_valid_cached_token(time.time())
         except (httpx.HTTPError, ValueError, KeyError, OSError):
             # Transient mint failure: keep serving the cached token while
             # it is still valid; otherwise report "no token" and let the
             # tunnel's / HTTP client's on-401 retry drive the next mint.
-            return self._still_valid_cached_token(now)
+            return self._still_valid_cached_token(time.time())
+        received_at = time.time()
+        if expires_at <= received_at:
+            return self._still_valid_cached_token(received_at)
         self._cached_token = token
         self._cached_expires_at = expires_at
         self._cached_refresh_skew_s = min(
-            _MANAGED_MINT_REFRESH_SKEW_S, max(0.0, expires_at - time.time()) / 5
+            _MANAGED_MINT_REFRESH_SKEW_S, (expires_at - received_at) / 5
         )
         # Promote the minted JWT to proxy bearer so subsequent refreshes
         # through the Apps proxy are authenticated with a valid credential.

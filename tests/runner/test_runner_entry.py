@@ -878,6 +878,31 @@ def test_managed_mint_factory_serves_cached_token_when_refresh_fails(
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("failure", [True, False])
+def test_managed_mint_factory_does_not_return_a_token_expired_during_mint(
+    monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    clock = [1000.0]
+    calls = []
+    monkeypatch.setattr("omnigent.runner._entry.time.time", lambda: clock[0])
+
+    def mint(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return "cached", 1120.0
+        clock[0] += 30
+        if failure:
+            raise httpx.ConnectError("transient failure")
+        return "expired-in-transit", 1120.0
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", mint)
+    factory = _make_managed_mint_factory("https://s.example.com", "btok")
+    assert factory is not None
+    clock[0] = 1100.0
+    assert factory() is None
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("lifetime,margin", [(300, 60), (1800, 300), (120, 24)])
 def test_managed_mint_factory_uses_the_issued_lifetime_for_refresh(
     monkeypatch: pytest.MonkeyPatch,

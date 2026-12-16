@@ -2187,12 +2187,18 @@ async def test_mint_token_endpoint_returns_owner_bearer_for_valid_binding_token(
 
 
 @pytest.mark.parametrize("remaining", [120, 0, -1])
-async def test_mint_token_endpoint_reports_the_issuer_actual_deadline(remaining: int) -> None:
-    deadline = int(time.time()) + remaining
+@pytest.mark.parametrize("hook_delay", [0, 121])
+async def test_mint_token_endpoint_reports_the_issuer_actual_deadline(
+    remaining: int, hook_delay: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [int(time.time())]
+    deadline = clock[0] + remaining
+    monkeypatch.setattr("omnigent.server.routes.runner_tunnel.time.time", lambda: clock[0])
 
     class DeadlineProvider(_MintingAuthProvider):
         def runner_token_expires_at(self, token: str) -> int | None:
             assert token.startswith("minted-owner-token:")
+            clock[0] += hook_delay
             return deadline
 
     token = "managed-runner-binding-token"
@@ -2204,7 +2210,7 @@ async def test_mint_token_endpoint_reports_the_issuer_actual_deadline(remaining:
         ),
     )
     response = await _post_mint_token(app, runner_id, token=token)
-    if remaining > 0:
+    if remaining > hook_delay:
         assert response.status_code == 200
         assert response.json()["expires_at"] == deadline
     else:
