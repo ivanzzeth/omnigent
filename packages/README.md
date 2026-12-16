@@ -55,6 +55,9 @@ ordinary remote SDK use and machine connection do not install that server.
 
 ## Upstream layering and upgrade checks
 
+See the [upstream delta and ownership record](upstream-layering.md) for the two
+baselines, exact touched source seams, and the later-upgrade review procedure.
+
 Independent distribution ownership preserves upstream module paths. For example,
 `omnigent.server.schemas` is a wire-data module owned by the protocol distribution;
 that does not include the cloud application, routes, authentication, or database

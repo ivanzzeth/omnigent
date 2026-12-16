@@ -1,0 +1,64 @@
+# Upstream and extension ownership
+
+This boundary change retains upstream `0814a5599d516862ab6e1bfd5e5c09a31f76c559`
+(v0.24.0). The fork immediately before this work was
+`4aac56335737bedb6574126b5ea35a206d032737`. Compare against both: the upstream
+comparison includes historical fork changes and must not be attributed entirely
+to the packaging work.
+
+## Where changes belong
+
+| Layer | Location | Constraint |
+| --- | --- | --- |
+| Single-tenant execution | Existing upstream `omnigent/` modules | Preserve paths and public behavior; no tenant management or consuming-product policy |
+| Public connection client | `packages/host-client/` | Claim, credential persistence, reconnect and diagnostics over a public service contract |
+| Distribution ownership | `packages/*/modules.json`, `assets.json`, `component_build.py` | Select an explicit dependency closure; do not move upstream trees to obtain a clean-looking namespace |
+| Pure exports | `scripts/export_client_protocol.py`, generated `omnigent/protocol/` helpers | Original definitions remain authoritative; check regenerated exports before accepting an upstream update |
+| Hosted service | Separate private service repository | Organizations, access snapshots, delegated identity, tenancy and management storage use existing upstream injection seams |
+| Consuming-product integration | That product's repository | Business states, tool policy, identities and deployment values never become upstream switches |
+
+There is one Host/Runner and one native session implementation. The public
+connection command launches that Host; it does not maintain another transport or
+scheduler. A distribution boundary is not a reason to rename existing modules.
+
+## Current source seams
+
+As of packaging commit `1ee6d929c16b6e84a10b47febc447786fc8d4a7c`, this work
+changes 21 pre-existing Python files under `omnigent/`; the additional pure
+protocol files are new. This count excludes the historical fork delta.
+
+| Files | Purpose | Compatibility evidence |
+| --- | --- | --- |
+| `db/__init__.py`, `onboarding/sandboxes/__init__.py`, `runtime/policies/__init__.py` | Lazy exports avoid importing backend implementations while importing pure child modules | Full-product exports remain; installed SDK/Host imports and existing routing tests |
+| `db/db_models.py`, `db/workspace_cache.py`, `routing_key.py`, `runner/session_projects.py` | One shared workspace ContextVar; old exports delegate to it | Workspace context identity test and original scope behavior |
+| `entities/agent.py`, `entities/conversation.py`, `entities/session_resources.py`, `server/schemas.py` | Type-only dependencies and generated pure validators | Generated-helper parity and schema/routing regressions |
+| `host/local_server.py`, `host/paths.py`, `host/daemon_lifecycle.py`, `telemetry/installation_id.py` | Pure local path helpers stay usable without cloud composition | Installed Host initialization and original compatible exports |
+| `host/crash_reporting.py`, `session_host.py` | Recovery and safe exit diagnostics use generated pure labels/redaction | Affinity recovery and exit-redaction tests with backend imports blocked |
+| `runtime/__init__.py`, `runtime/_globals.py`, `server/routing_backend.py`, `server/routes/_sessions/common.py` | Observe routing capability through an optional callback | Existing routing regression tests; full product registers the original behavior |
+| `host/frames.py` | Explicit decoded-object type narrowing | Existing frame validation; null/non-object values remain rejected |
+
+The table records why a patch exists; it is not permission to grow that patch.
+Prefer an existing store factory, provider or callback before editing another
+upstream file. If a new seam is necessary, keep it generic, preserve the old
+default, and add its rationale and discriminating check here. Do not introduce a
+general plugin framework to avoid a small, explicit seam.
+
+## Reviewing a later upstream update
+
+1. Keep upstream changes and extension changes in separate commits. Record the
+   proposed upstream baseline; an update is a separate authorized operation.
+2. Inspect `git diff 4aac56335737bedb6574126b5ea35a206d032737 -- omnigent`
+   for this work and compare the complete fork against the upstream baseline for
+   historical patches. Review touched seams explicitly instead of reapplying a
+   large patch blindly.
+3. Run `python scripts/export_client_protocol.py --check`. If upstream helpers
+   gain server dependencies, the exporter must fail rather than copy those
+   implementations into the public runtime.
+4. Use the existing boundary, routing and lifecycle tests for affected behavior.
+   Rebuild self-contained client distributions, inspect ownership overlap, and
+   install/run them without a private repository or full product installation.
+5. Exercise native Host reconnect and an actual execution before claiming runtime
+   compatibility. Import checks alone do not prove a harness can execute.
+
+No upstream version change, remote fetch, publication or production action is
+performed by these instructions themselves.
