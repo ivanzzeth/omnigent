@@ -202,6 +202,29 @@ async def test_create_with_empty_metadata_sends_json_object() -> None:
 
 
 @pytest.mark.asyncio
+async def test_create_explicit_external_host_and_reject_managed_selector() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST":
+            assert b'"host_id": "host_selected"' in request.content
+            return httpx.Response(201, json={"session_id": "conv_selected"})
+        return httpx.Response(200, json=_session_response_body(session_id="conv_selected"))
+
+    ns, client = _make_namespace(handler)
+    try:
+        session = await ns.create(b"bundle", host_id="host_selected", workspace="/workspace")
+        assert session.id == "conv_selected"
+        assert len(requests) == 2
+        with pytest.raises(ValueError, match="existing external Host"):
+            await ns.create(b"bundle", host_type="managed", host_id="host_selected")
+        assert len(requests) == 2
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_create_404_raises_omnigent_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

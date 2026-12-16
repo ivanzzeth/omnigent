@@ -90,3 +90,11 @@ It is optional update-check metadata with an existing absent-module fallback;
 requiring it made a clean public checkout depend on an earlier full-product
 build. The complete product retains its original generator and ownership.
 The missing-file counterexample and installed client journey check this boundary.
+
+
+Standalone native terminals also build conversation links. That link helper now
+handles absence of the optional complete-product `host.local_server` module;
+it uses the explicitly supplied service URL. Full-product local-server prefix
+handling is unchanged, and missing dependencies inside an installed local-server
+module still fail. The missing-module counterexample and original URL tests
+cover this small seam without shipping a server launcher in the client.

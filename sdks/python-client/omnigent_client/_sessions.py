@@ -452,6 +452,7 @@ class SessionsNamespace:
         reasoning_effort: str | None = None,
         workspace: str | None = None,
         host_type: str = "external",
+        host_id: str | None = None,
         sandbox_provider: str | None = None,
     ) -> Session:
         """
@@ -481,6 +482,8 @@ class SessionsNamespace:
         :param host_type: ``"external"`` (default) uploads the bundle and
             runs it on a caller-managed runner; ``"managed"`` uploads the
             bundle and has the server provision a sandbox host to run it.
+        :param host_id: Select an existing external Host explicitly. Managed
+            creates provision a new Host and cannot accept this selector.
         :param sandbox_provider: With ``host_type="managed"``, which
             configured sandbox provider to provision (e.g. ``"lakebox"``);
             ``None`` takes the server's first. Ignored for external hosts.
@@ -490,6 +493,8 @@ class SessionsNamespace:
         :raises OmnigentError: If the server returns a non-2xx
             status.
         """
+        if host_id is not None and host_type != "external":
+            raise ValueError("host_id selects an existing external Host")
         metadata: dict[str, Any] = {}
         if title is not None:
             metadata["title"] = title
@@ -503,7 +508,9 @@ class SessionsNamespace:
             metadata["host_type"] = host_type
         if sandbox_provider is not None:
             metadata["sandbox_provider"] = sandbox_provider
-        requested_host_id = await self._new_managed_host_id() if host_type == "managed" else None
+        requested_host_id = (
+            await self._new_managed_host_id() if host_type == "managed" else host_id
+        )
         extensions: dict[str, Any] = {}
         if requested_host_id is not None:
             metadata["host_id"] = requested_host_id

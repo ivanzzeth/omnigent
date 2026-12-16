@@ -24,3 +24,5 @@ the local Host launcher or bundle service implementations with it.
 
 This snapshot is under development with the service-boundary migration. It does
 not assert that every execution operation or a production endpoint has migrated.
+
+For source-bound native tasks, see the [execution SDK guide](hosted-execution-guide.md).

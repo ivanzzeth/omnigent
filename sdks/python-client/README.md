@@ -20,3 +20,5 @@ pip install omnigent-client
 
 See the [omnigent repository](https://github.com/omnigent-ai/omnigent) for full
 documentation.
+
+For source-bound native tasks, see the [execution SDK guide](../../contracts/hosted-execution-guide.md).
