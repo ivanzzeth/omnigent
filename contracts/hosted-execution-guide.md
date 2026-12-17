@@ -82,6 +82,29 @@ an unresolved outcome remains reserved and cannot silently execute again. The
 input example delivers one originating user message per execution attempt; it
 is not a general multi-turn chat interface.
 
+## Consecutive executions in one context
+
+A consuming backend may reserve a fresh source execution for the next user turn,
+using the same opaque context and compatible connection, workspace, executor and
+configuration. The previous execution must have a real terminal cancellation
+receipt first. Its generation is scoped to that execution, not a global context
+counter. Call the original SDK `sessions.create` with the new exact bundle and
+optional `project_id` from the plan. A compatible service reuses the original
+session and native recovery reference; it does not grant clients a general bundle
+replacement or restart permission. A missing thread, changed configuration or
+unproven termination fails closed instead of starting a replacement thread.
+Old execution, Runner and cancellation credentials cannot operate the new turn.
+
+For source-bound inputs, a compatible service adds
+`input_window: {"after_item_id": string | null}` to the dictionary returned by
+`sessions.post_event`. It is captured in the original input ledger before
+submission, and exact retries return the same window. Reconcile snapshots after
+that item; null means a new session with no earlier items. If a non-null boundary
+is absent, wait or report the unresolved result rather than replaying history.
+Native startup queues can return an opaque `pending_id` and later replace the
+input's transcript ID, so do not infer a boundary from input text or parse that
+pending ID. These fields require no private package or additional SDK transport.
+
 Cancellation uses the same native event route:
 
 An execution exchange may additionally return `cancellation_token` when its
