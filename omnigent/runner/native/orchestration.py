@@ -6111,11 +6111,24 @@ async def _auto_create_codex_terminal(
     )
 
     write_mcp_bridge_config(bridge_dir)
+    from omnigent.harnesses.native_tool_startup import EPOCH_ENV, begin
+    from omnigent.protocol.execution_policy import execution_policy_for_session
+
+    policy = execution_policy_for_session(
+        session_init.snapshot.execution_policy if session_init is not None else None, session_id
+    )
+    startup_epoch = (
+        begin(bridge_dir, session_id, policy.tools.required)
+        if policy and policy.tools.required
+        else None
+    )
     # Codex snapshots MCP tools when loading a thread. Refresh the relay left
     # by a previous launch before app-server startup or thread/resume discovers it.
     if ensure_comment_relay is not None:
         await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
     mcp_overrides = codex_mcp_config_overrides(bridge_dir)
+    if startup_epoch:
+        mcp_overrides.append(f"mcp_servers.omnigent.env.{EPOCH_ENV}={json.dumps(startup_epoch)}")
 
     # Omnigent coordinates for the codex-native policy hook. The hook runs as a
     # separate subprocess that POSTs tool calls to /policies/evaluate, so

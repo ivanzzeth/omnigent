@@ -1,5 +1,6 @@
 {
   "include": [
+    "omnigent.harnesses.native_tool_startup",
     "omnigent._e2e_policy_callables",
     "omnigent._runner_startup",
     "omnigent._startup_events",

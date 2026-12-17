@@ -91,6 +91,24 @@ requiring it made a clean public checkout depend on an earlier full-product
 build. The complete product retains its original generator and ownership.
 The missing-file counterexample and installed client journey check this boundary.
 
+## Explicit native tool startup and event preservation
+
+`harnesses/native_tool_startup.py` adds a launch/session/relay-bound observation
+to the existing native MCP bridge's actual `tools/list` response. Codex launch
+passes the epoch through its original MCP configuration; Runner refuses the
+first input when required discovery is absent. The relay's existing schema
+discovery and execution remain authoritative; there is no second MCP client.
+Required tools come from the explicit execution policy, never customer labels.
+Existing Cursor behavior retains its compatibility entry point.
+
+The Codex forwarder now mirrors `mcpToolCall` through its original durable item
+path. Field authority was checked against the installed Codex 0.174.0 CLI's
+`app-server generate-json-schema` (`McpToolCallThreadItem`); malformed shapes
+remain ignored. This is event translation, not another execution mechanism.
+Upgrade checks: `test_native_tool_startup.py`, forwarder `test_mcp_items.py` and
+`test_mcp_startup.py`, then an installed-client real native MCP journey. Unit
+success alone does not establish the final journey or support for other harnesses.
+
 
 Standalone native terminals also build conversation links. That link helper now
 handles absence of the optional complete-product `host.local_server` module;
