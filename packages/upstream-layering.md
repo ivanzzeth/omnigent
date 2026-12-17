@@ -116,3 +116,12 @@ it uses the explicitly supplied service URL. Full-product local-server prefix
 handling is unchanged, and missing dependencies inside an installed local-server
 module still fail. The missing-module counterexample and original URL tests
 cover this small seam without shipping a server launcher in the client.
+
+### Native SDK project selector
+
+The Python client exposes the existing multipart session metadata `project_id`
+as an optional `sessions.create` argument. The native session API remains the
+contract authority; the SDK forwards this selector without tenant policy or a
+new transport. Omitting it preserves upstream request metadata. Keep this small
+SDK seam until upstream exposes the same argument; replay the SDK namespace
+multipart tests during an upstream update (both omitted and selected cases).

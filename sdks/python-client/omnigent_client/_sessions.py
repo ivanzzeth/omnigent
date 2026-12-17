@@ -454,6 +454,7 @@ class SessionsNamespace:
         host_type: str = "external",
         host_id: str | None = None,
         sandbox_provider: str | None = None,
+        project_id: str | None = None,
     ) -> Session:
         """
         Create a new session from an uploaded agent bundle.
@@ -489,6 +490,7 @@ class SessionsNamespace:
             ``None`` takes the server's first. Ignored for external hosts.
             A managed create names its new host's id (see
             :meth:`_new_managed_host_id`), so the session routes by it.
+        :param project_id: Existing native project owning this session, when selected.
         :returns: The newly created :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx
             status.
@@ -496,6 +498,8 @@ class SessionsNamespace:
         if host_id is not None and host_type != "external":
             raise ValueError("host_id selects an existing external Host")
         metadata: dict[str, Any] = {}
+        if project_id is not None:
+            metadata["project_id"] = project_id
         if title is not None:
             metadata["title"] = title
         if labels is not None:

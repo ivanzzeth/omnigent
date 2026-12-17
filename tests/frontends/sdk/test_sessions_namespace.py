@@ -124,7 +124,8 @@ def _session_response_body(
 
 
 @pytest.mark.asyncio
-async def test_create_posts_bundle_and_returns_typed_session() -> None:
+@pytest.mark.parametrize("project_id", [None, "project-selected"])
+async def test_create_posts_bundle_and_returns_typed_session(project_id: str | None) -> None:
     captured: dict[str, Any] = {}
     calls: list[str] = []
 
@@ -149,6 +150,7 @@ async def test_create_posts_bundle_and_returns_typed_session() -> None:
         session = await ns.create(
             b"bundle-bytes",
             filename="agent.tar.gz",
+            project_id=project_id,
             title="debug title",
             labels={"env": "test"},
             reasoning_effort="high",
@@ -165,9 +167,11 @@ async def test_create_posts_bundle_and_returns_typed_session() -> None:
     assert str(captured["content_type"]).startswith("multipart/form-data; boundary=")
     body = bytes(captured["body"])
     assert b'name="metadata"' in body
-    assert (
-        b'{"title": "debug title", "labels": {"env": "test"}, "reasoning_effort": "high"}' in body
+    metadata = {} if project_id is None else {"project_id": project_id}
+    metadata.update(
+        {"title": "debug title", "labels": {"env": "test"}, "reasoning_effort": "high"}
     )
+    assert json.dumps(metadata).encode() in body
     assert b'name="bundle"; filename="agent.tar.gz"' in body
     assert b"bundle-bytes" in body
 
