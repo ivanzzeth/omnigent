@@ -23,9 +23,25 @@ credential in the SDK example's environment. A human session cannot substitute
 for this execution authorization.
 
 The current slice starts a single root task in an existing workspace, without
-repository preparation. Nonempty required-tool or conflicting-local-server
-policies fail closed until their startup enforcement is connected. The tested
-tool declaration is `{"inherit": false, "allow": []}`. Existing native and
+repository preparation. For `codex-native`, a nonempty required-tool policy
+requires `inherit: false`, no overlap between allowed and conflicting local
+servers, and both Host and Runner advertising `native_mcp_startup_v1`. Other
+harness/policy combinations and older clients fail closed. For example:
+
+```json
+{"inherit": false, "allow": [], "required": ["catalog__lookup"],
+ "disable_conflicting_local_servers": ["catalog"]}
+```
+
+Use the exact fields in the [public plan contract](hosted-integration-v2.openapi.json).
+The native bridge must actually discover the declared tools for the current
+launch epoch before task input is admitted; a previous launch's discovery file
+is not readiness evidence. Declare the task-owned `catalog` MCP in the exact bundle. Strict inheritance
+excludes machine-global servers outside the explicit allowlist without editing
+the user's global configuration. This does not
+add an MCP executor to Hosted or the SDK: the native harness still calls tools.
+The empty declaration `{"inherit": false, "allow": []}` remains supported.
+Existing native and
 compatibility operations retain their separate entrypoints; this slice does not
 migrate consuming-product workflows, existing sessions, or repository preparation.
 
@@ -79,6 +95,10 @@ existing cancellation worker's terminal receipt. Cancellation fences the origina
 generation against input and restart. Runner callbacks use a separate short-lived
 session-bound credential, revalidated against the original source; it cannot
 create another session or replace source revocation with a user login.
+Stopping the local harness or receiving a cancellation receipt does not prove
+that a remote MCP server stopped its running operation or reversed side effects.
+Source revocation rejects subsequent authorized operations; it is not a promise
+to kill work already running inside a remote tool service.
 
 ## Evidence scope
 
