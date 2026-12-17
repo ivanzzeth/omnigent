@@ -84,13 +84,27 @@ is not a general multi-turn chat interface.
 
 Cancellation uses the same native event route:
 
+An execution exchange may additionally return `cancellation_token` when its
+source matches the exact immutable plan. It is a separate cleanup capability,
+bound to that organization, execution/generation and binding digest. Its expiry
+never exceeds the original source authorization. Human and read-only exchanges
+do not receive it. Keep it secret and separate from ordinary access credentials.
+
+Ordinary execution access stops working as soon as its source is revoked,
+including for a stop event. Use the cleanup credential for cancellation after
+revocation; it cannot create/restart a session, send input, read results or move
+to another tenant/generation. The existing SDK accepts it as the Bearer for the
+exact stop operation, without any private server package:
+
 ```sh
+OMNIGENT_EXECUTION_TOKEN="$OMNIGENT_CANCELLATION_TOKEN" \
 python -m omnigent_client.examples.hosted_execution \
   --server "$HOSTED_URL" --org "$ORG_ID" cancel --session "$SESSION_ID"
 ```
 
 A response with `terminal: false` acknowledges a durable cancellation request;
-it does not prove termination. Repeat the same cancel operation to observe the
+`cancel_requested` means the original cleanup worker still owns the exact stop.
+It does not prove termination. Repeat the same cancel operation to observe the
 existing cancellation worker's terminal receipt. Cancellation fences the original
 generation against input and restart. Runner callbacks use a separate short-lived
 session-bound credential, revalidated against the original source; it cannot

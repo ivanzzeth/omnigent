@@ -328,6 +328,19 @@
             "title": "Access Token",
             "type": "string"
           },
+          "cancellation_token": {
+            "anyOf": [
+              {
+                "minLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional execution-only cleanup capability, issued only for an exact matching immutable plan. May stop only the bound original native execution after source revocation; never permits read, input, creation or restart. Expires no later than the original source authorization.",
+            "title": "Cancellation Token"
+          },
           "expires_in": {
             "maximum": 300.0,
             "minimum": 1.0,
