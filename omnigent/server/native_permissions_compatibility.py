@@ -6,7 +6,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.host.frames import CAP_NATIVE_TASK_PERMISSIONS
+from omnigent.host.frames import CAP_NATIVE_MCP_STARTUP, CAP_NATIVE_TASK_PERMISSIONS
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -57,6 +57,12 @@ def require_session_native_permissions_support(
     agent_cache: AgentCache | None = None,
 ) -> None:
     """Resolve the actual saved harness using the original session authority."""
+    policy = conversation.execution_policy
+    if policy is not None and policy.tools.required and CAP_NATIVE_MCP_STARTUP not in capabilities:
+        raise OmnigentError(
+            f"The {component} has no verified {CAP_NATIVE_MCP_STARTUP} support.",
+            code=ErrorCode.RUNNER_CAPABILITY_MISMATCH,
+        )
     if not (conversation.terminal_launch_args or conversation.git_metadata_grant):
         return
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl

@@ -96,6 +96,7 @@ CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_TASK_MCP_INHERITANCE = "task_mcp_inheritance_v1"
 CAP_NATIVE_TASK_PERMISSIONS = "native_task_permissions_v1"
+CAP_NATIVE_MCP_STARTUP = "native_mcp_startup_v1"
 CAP_PREPARE_TASK_WORKSPACE = "prepare_task_workspace_v1"
 CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
 CAP_MANAGED_WORKTREE = "managed_worktree_v1"
@@ -115,6 +116,7 @@ CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
+    CAP_NATIVE_MCP_STARTUP,
     CAP_NATIVE_TASK_PERMISSIONS,
     CAP_TASK_MCP_INHERITANCE,
     CAP_CODEX_SIDE_CHAT,

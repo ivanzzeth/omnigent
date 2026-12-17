@@ -63,3 +63,39 @@ async def test_no_discovery_fails_closed_without_starting_task(tmp_path):
     begin(tmp_path, "session", ("catalog__lookup",))
     with pytest.raises(RuntimeError, match="native_mcp_startup_unproven"):
         await require_discovery(tmp_path, "session", timeout=0.01)
+
+
+@pytest.mark.parametrize("component", ["host", "runner"])
+def test_unknown_runtime_cannot_silently_ignore_required_discovery(component):
+    from omnigent.entities import Conversation
+    from omnigent.errors import OmnigentError
+    from omnigent.host.frames import CAP_NATIVE_MCP_STARTUP
+    from omnigent.protocol.execution_policy import NativeExecutionPolicy
+    from omnigent.server.native_permissions_compatibility import (
+        require_session_native_permissions_support,
+    )
+
+    policy = NativeExecutionPolicy(
+        schema_version=1,
+        execution_id="11111111-1111-4111-8111-111111111111",
+        generation=1,
+        actor_ref="worker",
+        binding_digest="a" * 64,
+        session_id="session",
+        host_id="host",
+        connection_id="22222222-2222-4222-8222-222222222222",
+        connection_revision=1,
+        tools={"required": ["catalog__lookup"]},
+    )
+    conversation = Conversation(
+        id="session",
+        root_conversation_id="session",
+        created_at=0,
+        updated_at=0,
+        execution_policy=policy,
+    )
+    with pytest.raises(OmnigentError, match="native_mcp_startup_v1"):
+        require_session_native_permissions_support(conversation, (), component=component)
+    require_session_native_permissions_support(
+        conversation, [CAP_NATIVE_MCP_STARTUP], component=component
+    )
