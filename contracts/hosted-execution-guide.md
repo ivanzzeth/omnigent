@@ -123,3 +123,20 @@ issue workflow is implied by that fixture. Clients run with private repositories
 and server configuration hidden; the public DNS resolver remains available.
 Actual results, including pending checks, belong in the service's dated delivery
 record. Installation/import success alone does not prove execution or termination.
+
+### Long-running execution access
+
+An unexpired execution bearer can `POST /org/v2/execution-access-renewals` with
+an empty body. The service revalidates its original source and immutable binding;
+the result names the same delegation, scopes and target, expires within 300
+seconds, and never outlives the original source. Expired, revoked, cancellation-only
+and non-execution credentials cannot renew. A lost renewal response may be retried
+while the original bearer remains valid; this does not create or restart execution.
+
+The optional `omnigent_client.hosted_auth.HostedAccessAuth` implements this through
+HTTPX's existing auth extension. Pass the initial bearer and its absolute expiry
+to `OmnigentClient(auth=...)`; keep the original run deadline and cancellation
+capability separate. It does not receive an integration secret or original identity
+proof, follow renewal redirects, retry a rejected operation, or restore revoked
+rights. It only renews before expiry; a suspended client whose bearer has expired
+must return to its authorized consuming adapter rather than extending it locally.
