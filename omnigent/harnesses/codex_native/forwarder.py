@@ -9514,11 +9514,39 @@ def _image_generation_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCa
     )
 
 
-# Codex built-in tool item types this forwarder mirrors into Omnigent history.
-# ``mcpToolCall`` is intentionally absent: its event shape has not been
-# verified, so it is logged-but-skipped rather than mirrored with guessed
-# fields. Add it here once its real shape is captured.
+def _mcp_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
+    """Map the installed Codex app-server's verified McpToolCallThreadItem.
+
+    Source: ``codex app-server generate-json-schema`` (0.174.0), ThreadReadResponse.
+    The native client still executes MCP; this only preserves its public history.
+    """
+    server, tool, arguments = item.get("server"), item.get("tool"), item.get("arguments")
+    if not isinstance(server, str) or not server or not isinstance(tool, str) or not tool:
+        return None
+    if not isinstance(arguments, dict) or item.get("status") not in {
+        "inProgress",
+        "completed",
+        "failed",
+    }:
+        return None
+    result, error = item.get("result"), item.get("error")
+    if result is not None and not isinstance(result, dict):
+        return None
+    if error is not None and not isinstance(error, dict):
+        return None
+    payload = error if error is not None else result
+    output = (_json_string(payload) or "") if payload is not None else ""
+    return _CodexToolCall(
+        call_id=call_id,
+        name=tool if server == "omnigent" else f"{server}__{tool}",
+        arguments=arguments,
+        output=output,
+    )
+
+
+# Native tool items mirror through the original durable conversation-item path.
 _TOOL_ITEM_BUILDERS: dict[str, _ToolItemBuilder] = {
+    "mcpToolCall": _mcp_tool_call,
     "commandExecution": _command_execution_tool_call,
     "fileChange": _file_change_tool_call,
     "webSearch": _web_search_tool_call,

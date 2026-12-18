@@ -1,0 +1,130 @@
+"""Distribution ownership preserves upstream paths without shipping service implementations."""
+
+from pathlib import Path
+
+import pytest
+
+from packages.component_build import resolve_modules
+from scripts import export_client_protocol
+from scripts.export_client_protocol import export
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_shared_exports_match_their_upstream_authority():
+    export(check=True)
+
+
+def test_client_components_have_disjoint_sources_and_no_backend_implementations():
+    protocol = resolve_modules(ROOT / "packages/protocol", ROOT)
+    runtime = resolve_modules(ROOT / "packages/runtime", ROOT)
+    assert protocol and runtime and not protocol & runtime
+    combined = protocol | runtime
+    for forbidden in (
+        "omnigent.server.app",
+        "omnigent.server.auth",
+        "omnigent.server.host_registry",
+        "omnigent.db.db_models",
+        "omnigent.db.utils",
+        "omnigent.stores.host_store",
+        "omnigent.gadgets.service",
+        "omnigent.gadgets.access",
+        "omnigent.gadgets.accounts",
+    ):
+        assert forbidden not in combined
+    assert not any(name.endswith(".sqlalchemy_store") for name in combined)
+    assert not any(name.startswith("omnigent.server.routes.sessions.") for name in combined)
+    assert not any(name.startswith("omnigent.gadgets.") for name in runtime)
+    assert "omnigent.server.schemas" in protocol
+    assert "omnigent.runtime.workflow" in runtime
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    ["from omnigent.db.db_models import SqlUser", "import omnigent.server.app"],
+)
+def test_upstream_export_rejects_new_local_service_dependencies(tmp_path, monkeypatch, dependency):
+    authority = tmp_path / "authority.py"
+    authority.write_text(f"def shared():\n    {dependency}\n    return 1\n")
+    monkeypatch.setattr(export_client_protocol, "REPO_ROOT", tmp_path)
+    with pytest.raises(ValueError, match="service implementation dependency"):
+        export_client_protocol.render("authority.py", {"shared"})
+
+
+def test_workspace_context_keeps_original_identity():
+    from omnigent.db import current_workspace_id as package_current
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.protocol.workspace_context import current_workspace_id as shared_current
+
+    assert package_current is current_workspace_id is shared_current
+    original = current_workspace_id()
+    with workspace_scope(917):
+        assert package_current() == shared_current() == 917
+    assert current_workspace_id() == original
+
+
+@pytest.mark.asyncio
+async def test_sdk_affinity_recovery_does_not_load_cloud_services(monkeypatch):
+    import sys
+
+    import httpx
+    from omnigent_client import OmnigentClient
+
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.session_host import SessionRoutingTransport, get_session_host, set_session_host
+
+    sid = "94a2d032f6c0466e909174ea976e84ad"
+    for name in ("omnigent.server.managed_hosts", "omnigent.stores.conversation_store"):
+        monkeypatch.setitem(sys.modules, name, None)
+    seen = []
+
+    def reply(request):
+        seen.append(request)
+        session = {"id": sid, "agent_id": "agent", "status": "idle", "created_at": 0}
+        if "include_liveness" in request.url.params:
+            return httpx.Response(
+                200,
+                json={
+                    **session,
+                    "labels": {
+                        "omnigent.sandbox.requested_host_id": "owner",
+                    },
+                },
+            )
+        if request.headers.get(OMNIGENT_SLICE_KEY_HEADER) != "owner":
+            return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+        return httpx.Response(200, json=session)
+
+    set_session_host(sid, None)
+    try:
+        transport = SessionRoutingTransport(transport=httpx.MockTransport(reply))
+        async with OmnigentClient(
+            "https://service.example.test/api/2.0/omnigent", transport=transport
+        ) as client:
+            assert (await client.sessions.get(sid)).id == sid
+            assert (await client.sessions.get(sid)).id == sid
+        assert len(seen) == 4 and get_session_host(sid) == "owner"
+    finally:
+        set_session_host(sid, None)
+
+
+def test_host_exit_context_redacts_without_product_diagnostics(monkeypatch):
+    import sys
+
+    from omnigent.host import crash_reporting
+
+    monkeypatch.setitem(sys.modules, "omnigent.diagnostics", None)
+    monkeypatch.setattr(
+        crash_reporting._state, "daemon_target", "https://user:secret@host/path?token=secret"
+    )
+    assert crash_reporting._context_attrs()["daemon_target"] == "https://host/path"
+
+
+def test_client_build_does_not_require_product_generated_build_info(monkeypatch):
+    generated = ROOT / "omnigent/_build_info.py"
+    original = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file", lambda path: False if path == generated else original(path)
+    )
+    runtime = resolve_modules(ROOT / "packages/runtime", ROOT)
+    assert "omnigent._build_info" not in runtime

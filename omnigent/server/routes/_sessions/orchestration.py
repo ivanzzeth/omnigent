@@ -1871,6 +1871,7 @@ def _build_session_response(
         native_usage_baseline=native_usage_baseline,
         last_task_error=last_task_error,
         external_session_id=conv.external_session_id,
+        execution_policy=conv.execution_policy,
         preparation_binding=conv.preparation_binding,
         preparation_result=conv.preparation_result,
         terminal_launch_args=conv.terminal_launch_args,

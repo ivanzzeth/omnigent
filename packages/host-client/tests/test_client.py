@@ -1,0 +1,128 @@
+import json
+import stat
+import uuid
+
+import httpx
+import pytest
+from click.testing import CliRunner
+from omnigent_host_client import cli
+from omnigent_host_client.client import ConnectionError, HostedConnectionClient, server_url
+from omnigent_host_client.state import ConnectionState
+
+
+@pytest.mark.parametrize(
+    "url", ["https://service.example.test", "http://127.0.0.1:8080", "http://[::1]:8080"]
+)
+def test_explicit_service_url(url):
+    assert server_url(url + "/") == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.test",
+        "ftp://localhost",
+        "https://user:password@example.test",
+        "https://example.test?a=b",
+        "https://[broken",
+        "https://example.test:bad",
+    ],
+)
+def test_unsafe_service_url(url):
+    with pytest.raises(ConnectionError):
+        server_url(url)
+
+
+def test_claim_attempt_is_durable_before_network_and_recovers_lost_reply(tmp_path, monkeypatch):
+    requests = []
+    receipt = {
+        "id": uuid.uuid4().hex,
+        "host_id": uuid.uuid4().hex,
+        "name": "Desktop",
+        "org_id": "org",
+        "token": "secret-host-token-" + "x" * 32,
+        "expires_at": 4000000000,
+        "connection_revision": 1,
+    }
+    fail = True
+
+    def respond(request):
+        nonlocal fail
+        if request.url.path.endswith("capabilities"):
+            return httpx.Response(200, json={"api_version": "2", "recoverable_claims": True})
+        body = json.loads(request.content)
+        saved = ConnectionState(tmp_path).read("attempts", body["claim_attempt_id"])
+        assert saved == {"server": "https://service.example.test", "request": body}
+        requests.append(body)
+        if fail:
+            fail = False
+            raise httpx.ReadError("lost reply", request=request)
+        return httpx.Response(200, json={**receipt, "claim_attempt_id": body["claim_attempt_id"]})
+
+    factory = HostedConnectionClient
+    monkeypatch.setattr(
+        cli,
+        "HostedConnectionClient",
+        lambda server: factory(server, transport=httpx.MockTransport(respond)),
+    )
+    runs = []
+    monkeypatch.setattr(cli, "run_host", lambda value, _root: runs.append(value))
+    args = ["connect", "--server", "https://service.example.test", "--state-dir", str(tmp_path)]
+    first = CliRunner().invoke(cli.main, [*args, "--code", "a" * 43])
+    assert first.exit_code != 0
+    attempt = requests[0]["claim_attempt_id"]
+    retry = CliRunner().invoke(cli.main, [*args, "--claim-attempt", attempt])
+    assert retry.exit_code == 0, retry.output
+    assert len(runs) == 1 and requests[0] == requests[1]
+    assert "secret-host-token" not in first.output + retry.output
+    path = tmp_path / "connections" / f"{receipt['id']}.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    before = path.read_bytes()
+    reconnect = CliRunner().invoke(cli.main, [*args, "--connection", receipt["id"]])
+    assert reconnect.exit_code == 0 and len(requests) == 2 and len(runs) == 2
+    assert path.read_bytes() == before
+    completed = ConnectionState(tmp_path).read("attempts", attempt)
+    assert completed == {"server": "https://service.example.test", "connection": receipt["id"]}
+    recovered = CliRunner().invoke(cli.main, [*args, "--claim-attempt", attempt])
+    assert recovered.exit_code == 0 and len(requests) == 2 and len(runs) == 3
+
+
+def test_receipt_write_conflict_preserves_original(tmp_path):
+    state = ConnectionState(tmp_path)
+    key = uuid.uuid4().hex
+    state.write("connections", key, {"token": "original"})
+    with pytest.raises(ConnectionError):
+        state.write("connections", key, {"token": "different"})
+    assert state.read("connections", key) == {"token": "original"}
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o755])
+def test_unsafe_existing_state_directory_is_rejected(tmp_path, mode):
+    directory = tmp_path / "unsafe"
+    directory.mkdir(mode=mode)
+    directory.chmod(mode)
+    with pytest.raises(ConnectionError, match="private"):
+        ConnectionState(directory)
+
+
+def test_attempt_secrets_survive_failed_credential_persistence(tmp_path, monkeypatch):
+    # Completion must never precede durable credential publication.
+    state = ConnectionState(tmp_path)
+    attempt = str(uuid.uuid4())
+    pending = {
+        "server": "https://service.example.test",
+        "request": {
+            "claim_attempt_id": attempt,
+            "code": "claim",
+            "recovery_secret": "secret",
+        },
+    }
+    state.write("attempts", attempt, pending)
+
+    def fail_link(*_args):
+        raise OSError("disk failure")
+
+    monkeypatch.setattr("os.link", fail_link)
+    with pytest.raises(ConnectionError, match="persist"):
+        state.write("connections", uuid.uuid4().hex, {"token": "host"})
+    assert state.read("attempts", attempt) == pending

@@ -6138,13 +6138,18 @@ def create_runner_app(
     ) -> None:
         import json as _json
 
+        cached_init = _session_init_envelopes.get(session_id)
+        native_policy = cached_init[1].snapshot.execution_policy if cached_init else None
+        if native_policy is not None:
+            required_tools = frozenset(native_policy.tools.required)
+
         from omnigent.harnesses.claude_native.bridge import (
             BRIDGE_ID_LABEL_KEY,
             TOOLS_CHANGED_READY_TIMEOUT_S,
             ClaudeBridgeNotReady,
             bridge_dir_for_bridge_id,
-            cursor_issue_relay_id,
             post_tools_changed,
+            required_tool_relay_id,
             start_tool_relay,
         )
 
@@ -6218,7 +6223,12 @@ def create_runner_app(
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.bridge_dir == bridge_dir
-            and (not required_tools or cursor_issue_relay_id(bridge_dir, session_id=session_id))
+            and (
+                not required_tools
+                or required_tool_relay_id(
+                    bridge_dir, session_id=session_id, required_tools=required_tools
+                )
+            )
         ):
             return
 
@@ -6260,7 +6270,10 @@ def create_runner_app(
                 and current.routing_available == routing_stamp()
                 and current.bridge_dir == bridge_dir
                 and (
-                    not required_tools or cursor_issue_relay_id(bridge_dir, session_id=session_id)
+                    not required_tools
+                    or required_tool_relay_id(
+                        bridge_dir, session_id=session_id, required_tools=required_tools
+                    )
                 )
             ):
                 return
@@ -6268,6 +6281,8 @@ def create_runner_app(
         if required_tools and not required_tools <= {
             str(tool.get("name")) for tool in relay_schemas
         }:
+            if native_policy is not None:
+                raise RuntimeError("native_mcp_required_tools_missing")
             return  # Do not cache a failed managed discovery as a valid relay.
 
         _captured_session_id = session_id
@@ -6982,6 +6997,12 @@ def create_runner_app(
             await _ensure_comment_relay_started(
                 conv, explicit_bridge_dir=codex_bdir, await_notify=False
             )
+            cached_init = _session_init_envelopes.get(conv)
+            native_policy = cached_init[1].snapshot.execution_policy if cached_init else None
+            if native_policy is not None and native_policy.tools.required:
+                from omnigent.harnesses.native_tool_startup import require_discovery
+
+                await require_discovery(codex_bdir, conv)
         elif harness_name == "antigravity-native":
             from omnigent.harnesses.antigravity_native.bridge import (
                 ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,

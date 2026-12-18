@@ -119,9 +119,16 @@ def conversation_url(base_url: str, conversation_id: str) -> str:
     # BrowserRouter basename) under that prefix, so a bare /c/<id> link would
     # load a shell whose router matches nothing and render blank. Prefix it for
     # our own local managed server only; "" for remote/root (probe-free).
-    from omnigent.host.local_server import local_server_base_path
-
-    base_path = local_server_base_path(base_url)
+    try:
+        from omnigent.host.local_server import local_server_base_path
+    except ModuleNotFoundError as exc:
+        if exc.name != "omnigent.host.local_server":
+            raise
+        # Standalone clients connect to a supplied URL and do not own the
+        # complete product's optional local-server process or pidfile.
+        base_path = ""
+    else:
+        base_path = local_server_base_path(base_url)
     return f"{base_url.rstrip('/')}{base_path}/c/{encoded_id}"
 
 

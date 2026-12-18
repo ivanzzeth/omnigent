@@ -1126,6 +1126,9 @@ def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """
     global _server_host_registry
     _server_host_registry = host_registry
+    from omnigent.runtime import set_gateway_inference_lookup
+
+    set_gateway_inference_lookup(host_registry.gateway_inference if host_registry else None)
 
 
 def get_server_host_registry() -> HostRegistry | None:
@@ -1230,9 +1233,9 @@ __all__ = [
     "_EXTERNAL_SESSION_USAGE_TYPE",
     "_EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT",
     "_EXTERNAL_SUBAGENT_START_TYPE",
-    "_EXTERNAL_TOOL_OUTPUT_DELTA_TYPE",
     "_EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES",
     "_EXTERNAL_TERMINAL_ACTIVITY_TYPE",
+    "_EXTERNAL_TOOL_OUTPUT_DELTA_TYPE",
     "_FENCE_EXEMPT_EVENT_TYPES",
     "_FORK_HISTORY_NATIVE_HARNESSES",
     "_HARNESS_ELICITATION_REPARK_GRACE_S",

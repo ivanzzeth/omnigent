@@ -9,11 +9,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
-from omnigent.inner.native_attachments import (
+from omnigent.llms.adapters._content import redact_binary_payloads
+from omnigent.protocol.attachment_notices import (
     UNRESOLVED_ATTACHMENT_MARKER_PATTERN,
     reject_authored_framework_notices,
 )
-from omnigent.llms.adapters._content import redact_binary_payloads
+from omnigent.protocol.execution_policy import NativeExecutionPolicy
 
 # Attachment markers the native executors prepend to prompt text
 # ("[Attached: /tmp/.../x.png]" from claude-native's _content_to_text,
@@ -317,6 +318,8 @@ class Conversation:
     session_todos: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None
     model_override: str | None = None
+    # Set by server composition from its durable authorization binding.
+    execution_policy: NativeExecutionPolicy | None = None
     preparation_binding: dict[str, Any] | None = None
     preparation_result: dict[str, Any] | None = None
     inference_snapshot: dict[str, Any] | None = None
