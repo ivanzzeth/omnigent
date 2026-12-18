@@ -3,6 +3,54 @@
 Guidance for AI agents (Claude Code, Copilot, Cursor, etc.) working in this
 repository. See `CONTRIBUTING.md` for the full contributor workflow.
 
+## Product, service, and client boundaries
+
+Omnigent owns the generic single-tenant product and execution mechanisms:
+native sessions, Host/Runner lifecycle, harness adapters, workspace operations,
+and task preparation. A hosted layer owns multi-tenant organizations, membership,
+tenant isolation, and tenant-scoped service authorization. A consuming product
+owns its business objects, workflow, policy, and integration adapter.
+
+- Keep consuming-product workflow states, reviewer roles, private API routes,
+  fixed business tool names, and deployment assumptions out of this product.
+  Generic code, documentation, defaults, and new release metadata must be usable
+  without naming or checking out a particular consumer.
+- Use explicit, validated execution and tool-policy declarations. Customer
+  instructions, tool names, and labels are data; they must not activate a trusted
+  execution mode or select a privileged identity by convention.
+- Reuse native mechanisms and supported extension points. Hosted tenancy and
+  consumer business policy must not create a second implementation of the
+  session runtime, transport protocol, or execution lifecycle.
+- This public fork owns generic hosted-connection client support: machine claim,
+  connection credential management, reconnect, capability negotiation, and
+  diagnostics. Publish it from this repository, optionally as separate client
+  distributions; a separate public source repository is not required. Consume
+  a reviewed, versioned public service contract without importing or installing
+  the private hosted-server implementation. Keep tenant-management storage,
+  migrations, administrative applications, and private operations code in the
+  hosted service repository. The target service URL is caller configuration.
+- Keep protocol types and shared helpers independent of server implementations.
+  A separately distributed Host client and its complete dependency closure must
+  exclude cloud-server applications, storage implementations, hosted management,
+  and consumer business code. A renamed entry point or frozen executable does
+  not establish this boundary; necessary local runtime services remain runtime
+  responsibilities.
+- Minimize divergence from upstream. Keep connection-client additions and distribution
+  ownership in separate layers; prefer existing extension points over source moves
+  or repository-wide import rewrites. Pure shared types may retain upstream module
+  paths while their distributions exclude actual cloud implementations. Keep each
+  necessary upstream seam small, preserve compatible exports, and record its source
+  authority and upgrade check in `packages/README.md`. Do not upgrade the upstream
+  baseline as part of a boundary refactor.
+- Existing consumer-specific branches and packaging dependencies are migration
+  facts, not permission to add more. This guidance records the target boundary;
+  it does not claim the current packages already satisfy it or authorize a split,
+  release, data migration, or removal of compatibility behavior.
+- An authorized migration must retain tenant and task scope, native permissions,
+  revocation, input deduplication, exact cancellation, termination evidence,
+  workspace recovery, and existing session identities. Do not erase historical
+  migration revisions or restart active executions merely to remove a name.
+
 ## Reuse and design
 
 - Search for and reuse existing helpers before adding code. Refactor an existing

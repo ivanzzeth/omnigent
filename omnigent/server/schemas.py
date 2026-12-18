@@ -42,8 +42,9 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import GitMetadataGrant, StartupInputOptions
-from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.protocol.attachment_notices import reject_authored_framework_notices
+from omnigent.protocol.execution_policy import NativeExecutionPolicy
 from omnigent.runner.preparation_protocol import PreparationBinding, PreparationResult
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -1910,7 +1911,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         # Lazy import: schemas is imported by nearly every module, so
         # pulling the (FastAPI/click-importing) managed-hosts module in
         # at module scope would risk import cycles.
-        from omnigent.server.managed_hosts import is_repo_workspace, parse_repo_workspace
+        from omnigent.protocol.repository_workspace import is_repo_workspace, parse_repo_workspace
 
         if self.host_type == "managed":
             if self.requested_host_id is not None and not _MANAGED_HOST_ID_RE.fullmatch(
@@ -2147,7 +2148,7 @@ class SessionCreateMetadata(_SandboxProfileSelection):
         # Lazy import: schemas is imported nearly everywhere, so pulling
         # the FastAPI/click-importing managed-hosts module in at module
         # scope would risk import cycles.
-        from omnigent.server.managed_hosts import is_repo_workspace, parse_repo_workspace
+        from omnigent.protocol.repository_workspace import is_repo_workspace, parse_repo_workspace
 
         if self.host_type == "managed":
             if self.requested_host_id is not None and not _MANAGED_HOST_ID_RE.fullmatch(
@@ -2664,6 +2665,7 @@ class SessionResponse(BaseModel):
     created_at: int
     updated_at: int | None = None
     title: str | None = None
+    execution_policy: NativeExecutionPolicy | None = None
     preparation_binding: PreparationBinding | None = None
     preparation_result: PreparationResult | None = None
     labels: dict[str, str] = Field(default_factory=dict)
@@ -3052,7 +3054,7 @@ def _check_managed_sandbox_target(host_id: str | None, workspaces: list[str]) ->
     # Lazy import: schemas is imported by nearly every module, so
     # pulling the (FastAPI/click-importing) managed-hosts module in
     # at module scope would risk import cycles.
-    from omnigent.server.managed_hosts import parse_repo_workspace
+    from omnigent.protocol.repository_workspace import parse_repo_workspace
 
     if host_id is not None and not _MANAGED_HOST_ID_RE.fullmatch(host_id):
         raise ValueError("host_type 'managed' takes a host_id of 32 lowercase hex characters")

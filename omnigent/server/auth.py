@@ -424,6 +424,15 @@ class AuthProvider(ABC):
         """Return the authenticated user ID, or ``None``."""
         ...
 
+    def runner_token_expires_at(self, token: str) -> int | None:  # noqa: ARG002
+        """Return this already-issued token's actual epoch deadline, if known.
+
+        Issuers that shorten the requested lifetime can report their authoritative
+        expiry. None retains the requested lifetime for existing opaque issuers.
+        This does not authenticate a caller or authorize a new token.
+        """
+        return None
+
     def mint_runner_token(self, user_id: str, ttl_seconds: int) -> str | None:  # noqa: ARG002
         """
         Mint a short-lived bearer a managed-sandbox runner presents as *user_id*.

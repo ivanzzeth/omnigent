@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, TypeAlias
+from typing import Literal, Self, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import GitMetadataGrant
+from omnigent.protocol.execution_policy import NativeExecutionPolicy, execution_policy_for_session
 from omnigent.runner.preparation_protocol import (
     PreparationBinding,
 )
@@ -40,6 +41,7 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     parent_session_id: str | None = None
     root_session_id: str | None = None
     inference_config: dict[str, object] | None = None
+    execution_policy: NativeExecutionPolicy | None = None
     preparation: PreparationBinding | None = None
     # Recorded cost of this session alone, excluding sessions it spawned; a
     # native harness resumes its running cost total from it.
@@ -97,6 +99,16 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
 
+    @model_validator(mode="after")
+    def bound_execution_policy(self) -> Self:
+        execution_policy_for_session(self.snapshot.execution_policy, self.session_id)
+        if (
+            self.snapshot.execution_policy is not None
+            and self.snapshot.execution_policy.host_id != self.snapshot.host_id
+        ):
+            raise ValueError("execution policy belongs to another host")
+        return self
+
 
 def build_runner_session_init_payload(
     conversation: Conversation,
@@ -143,6 +155,7 @@ def build_runner_session_init_payload(
             workspace=conversation.workspace,
             host_id=conversation.host_id,
             git_branch=conversation.git_branch,
+            execution_policy=conversation.execution_policy,
             git_metadata_grant=conversation.git_metadata_grant,
             labels=conversation.labels,
             reasoning_effort=conversation.reasoning_effort,

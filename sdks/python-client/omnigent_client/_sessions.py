@@ -452,7 +452,9 @@ class SessionsNamespace:
         reasoning_effort: str | None = None,
         workspace: str | None = None,
         host_type: str = "external",
+        host_id: str | None = None,
         sandbox_provider: str | None = None,
+        project_id: str | None = None,
     ) -> Session:
         """
         Create a new session from an uploaded agent bundle.
@@ -481,16 +483,23 @@ class SessionsNamespace:
         :param host_type: ``"external"`` (default) uploads the bundle and
             runs it on a caller-managed runner; ``"managed"`` uploads the
             bundle and has the server provision a sandbox host to run it.
+        :param host_id: Select an existing external Host explicitly. Managed
+            creates provision a new Host and cannot accept this selector.
         :param sandbox_provider: With ``host_type="managed"``, which
             configured sandbox provider to provision (e.g. ``"lakebox"``);
             ``None`` takes the server's first. Ignored for external hosts.
             A managed create names its new host's id (see
             :meth:`_new_managed_host_id`), so the session routes by it.
+        :param project_id: Existing native project owning this session, when selected.
         :returns: The newly created :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx
             status.
         """
+        if host_id is not None and host_type != "external":
+            raise ValueError("host_id selects an existing external Host")
         metadata: dict[str, Any] = {}
+        if project_id is not None:
+            metadata["project_id"] = project_id
         if title is not None:
             metadata["title"] = title
         if labels is not None:
@@ -503,7 +512,9 @@ class SessionsNamespace:
             metadata["host_type"] = host_type
         if sandbox_provider is not None:
             metadata["sandbox_provider"] = sandbox_provider
-        requested_host_id = await self._new_managed_host_id() if host_type == "managed" else None
+        requested_host_id = (
+            await self._new_managed_host_id() if host_type == "managed" else host_id
+        )
         extensions: dict[str, Any] = {}
         if requested_host_id is not None:
             metadata["host_id"] = requested_host_id

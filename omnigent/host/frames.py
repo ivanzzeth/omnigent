@@ -27,7 +27,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from os import PathLike
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
@@ -96,6 +96,7 @@ CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_TASK_MCP_INHERITANCE = "task_mcp_inheritance_v1"
 CAP_NATIVE_TASK_PERMISSIONS = "native_task_permissions_v1"
+CAP_NATIVE_MCP_STARTUP = "native_mcp_startup_v1"
 CAP_PREPARE_TASK_WORKSPACE = "prepare_task_workspace_v1"
 CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
 CAP_MANAGED_WORKTREE = "managed_worktree_v1"
@@ -115,6 +116,7 @@ CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
+    CAP_NATIVE_MCP_STARTUP,
     CAP_NATIVE_TASK_PERMISSIONS,
     CAP_TASK_MCP_INHERITANCE,
     CAP_CODEX_SIDE_CHAT,
@@ -3268,7 +3270,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     if "task_mcp" in msg and not isinstance(task_mcp, dict):
         raise ValueError("task_mcp must be an object")
     return HostLaunchRunnerFrame(
-        task_mcp=cast("dict[str, object] | None", task_mcp),
+        task_mcp=task_mcp if isinstance(task_mcp, dict) else None,
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
         binding_token=_required_str(msg, "binding_token"),
