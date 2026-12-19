@@ -125,3 +125,18 @@ contract authority; the SDK forwards this selector without tenant policy or a
 new transport. Omitting it preserves upstream request metadata. Keep this small
 SDK seam until upstream exposes the same argument; replay the SDK namespace
 multipart tests during an upstream update (both omitted and selected cases).
+
+## Retired runner exit facts
+
+`host/runner_exit.py` retains original handles for at most one hour and 1024
+entries using the existing TTL cache dependency. `host/connect.py` records handles
+at stop, supersession, watcher retirement and cleanup, and invalidates them on a
+new launch. Status and worktree release share the original physical-exit check:
+Popen poll or zygote captured-process observation, never a new PID lookup. A stop
+ACK alone is not proof. Missing, evicted or post-restart records are unknown.
+There is no new wire field, persistent execution ledger or upstream baseline.
+
+On upstream updates, rerun `tests/host/test_runner_exit.py`, the stop/status,
+launch ordering, supersession and lease scenarios in `test_connect.py`, and
+`test_runner_zygote.py`. Preserve the post-await identity check so a concurrent
+launch cannot inherit a previous process's exit observation.

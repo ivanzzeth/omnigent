@@ -29,7 +29,8 @@ import psutil
 import pytest
 
 import omnigent
-from omnigent.host.connect import HostProcess
+from omnigent.host.connect import HostProcess, _RunnerHandle
+from omnigent.host.frames import HostRunnerStatusFrame, HostStopRunnerFrame
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import (
     _ZYGOTE_LOST_EXIT_CODE,
@@ -728,6 +729,29 @@ async def test_abandoned_forked_spawn_consumes_its_exit_status(
         assert manager.poll(proc.pid) is None
     finally:
         proc.kill()
+
+
+@pytest.mark.asyncio
+async def test_retired_forked_runner_keeps_real_exit_proof(
+    manager: ZygoteManager, tmp_path: Path
+) -> None:
+    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
+    host = HostProcess(
+        identity=HostIdentity(host_id="host-exit-proof", name="test"),
+        server_url="http://localhost:8000",
+    )
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    try:
+        assert (await host._handle_runner_status(query)).status == "alive"
+        assert (await host._handle_stop(HostStopRunnerFrame("stop", "runner"))).status == "stopped"
+        assert proc.physical_exit_confirmed()
+        assert "runner" not in host._runners
+        for _ in range(2):
+            assert (await host._handle_runner_status(query)).status == "dead"
+    finally:
+        proc.kill()
+        _wait_exit(proc)
 
 
 def test_poll_after_stop_reports_live_runner_as_none(manager: ZygoteManager, tmp_path) -> None:

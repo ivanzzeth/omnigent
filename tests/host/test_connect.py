@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import click
 import httpx
+import psutil
 import pytest
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, InvalidStatus, InvalidURI
@@ -4788,7 +4789,9 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert "runner_aaa" not in host._runners
 
 
-async def test_stopped_runner_retains_confirmed_exit_status(tmp_path: Path) -> None:
+async def test_stopped_runner_retains_confirmed_exit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A stop acknowledgement must not erase the original process exit fact."""
     host = _make_host_process()
     proc = subprocess.Popen(
@@ -4798,10 +4801,27 @@ async def test_stopped_runner_retains_confirmed_exit_status(tmp_path: Path) -> N
     )
     runner_id = "runner_stopped_status"
     host._runners[runner_id] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    started = threading.Event()
+    release = threading.Event()
+    original_stop = host._stop_runner_proc
+
+    def _stop(original: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
+        started.set()
+        assert release.wait(5)
+        original_stop(original)
+
+    monkeypatch.setattr(host, "_stop_runner_proc", _stop)
+    stop = asyncio.create_task(
+        host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id=runner_id))
+    )
     try:
-        result = await host._handle_stop(
-            HostStopRunnerFrame(request_id="stop", runner_id=runner_id)
+        assert await asyncio.to_thread(started.wait, 5)
+        status = await host._handle_runner_status(
+            HostRunnerStatusFrame(request_id="stopping", runner_id=runner_id)
         )
+        assert status.status == "alive"
+        release.set()
+        result = await stop
         assert result.status == "stopped" and proc.poll() is not None
         for request_id in ("first", "repeated"):
             status = await host._handle_runner_status(
@@ -4810,6 +4830,8 @@ async def test_stopped_runner_retains_confirmed_exit_status(tmp_path: Path) -> N
             assert status.status == "dead"
         assert runner_id not in host._runners
     finally:
+        release.set()
+        await stop
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=5)
@@ -4830,6 +4852,94 @@ async def test_watched_runner_retains_confirmed_exit_status(tmp_path: Path) -> N
         HostRunnerStatusFrame(request_id="after-watch", runner_id=runner_id)
     )
     assert status.status == "dead"
+
+
+async def test_stop_timeout_is_not_exit_proof(tmp_path: Path) -> None:
+    host = _make_host_process()
+    proc = Mock(spec=subprocess.Popen, pid=123)
+    proc.poll.return_value = None
+    proc.wait.side_effect = subprocess.TimeoutExpired("runner", 5)
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    frame = HostStopRunnerFrame(request_id="stop", runner_id="runner")
+    assert (await host._handle_stop(frame)).status == "stopped"
+    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    assert (await host._handle_runner_status(query)).status == "alive"
+    assert proc.wait.call_count == 2
+    assert proc.kill.call_count == 1
+    proc.poll.return_value = 0
+    assert (await host._handle_runner_status(query)).status == "dead"
+    assert (await _make_host_process()._handle_runner_status(query)).status == "unknown"
+
+
+@pytest.mark.parametrize("change", ["launch", "replacement"])
+@pytest.mark.parametrize("location", ["active", "retired"])
+async def test_status_cannot_borrow_exit_from_previous_launch(
+    change: str, location: str, tmp_path: Path
+) -> None:
+    host = _make_host_process()
+    entered = threading.Event()
+    release = threading.Event()
+    proc = Mock(spec=subprocess.Popen, pid=123)
+
+    def _poll() -> int:
+        entered.set()
+        assert release.wait(5)
+        return 0
+
+    proc.poll.side_effect = _poll
+    old = _RunnerHandle(proc=proc, log_path=tmp_path / "old.log")
+    if location == "active":
+        host._runners["runner"] = old
+    else:
+        host._runner_exits.remember("runner", old)
+    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    task = asyncio.create_task(host._handle_runner_status(query))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        if change == "launch":
+            completion = asyncio.get_running_loop().create_future()
+            host._track_pending_runner_launch("runner", completion)
+            completion.set_result(None)
+            await asyncio.sleep(0)
+        else:
+            new_proc = Mock(spec=subprocess.Popen, pid=456)
+            new_proc.poll.return_value = None
+            host._runners["runner"] = _RunnerHandle(proc=new_proc, log_path=tmp_path / "new.log")
+        release.set()
+        assert (await task).status == "unknown"
+        expected = "unknown" if change == "launch" else "alive"
+        assert (await host._handle_runner_status(query)).status == expected
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.parametrize("state", ["live", "gone", "reused", "zombie", "denied", "unknown"])
+async def test_retired_zygote_status_uses_original_physical_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str
+) -> None:
+    original = Mock()
+    original.is_running.return_value = state != "reused"
+    original.status.return_value = (
+        psutil.STATUS_ZOMBIE if state == "zombie" else psutil.STATUS_RUNNING
+    )
+    if state in {"gone", "denied", "unknown"}:
+        error = {"gone": psutil.NoSuchProcess, "denied": psutil.AccessDenied, "unknown": OSError}
+        original.is_running.side_effect = error[state](123)
+    factory = Mock(return_value=original)
+    monkeypatch.setattr("psutil.Process", factory)
+    manager = ZygoteManager()
+    proc = ZygoteRunnerProc(123, manager)
+    factory.side_effect = AssertionError("must not recapture a reused PID")
+    monkeypatch.setattr(manager, "poll", Mock(side_effect=AssertionError("control IPC")))
+    host = _make_host_process()
+    host._runner_exits.remember(
+        "runner", _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    )
+    result = await host._handle_runner_status(
+        HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    )
+    assert result.status == ("dead" if state in {"gone", "reused", "zombie"} else "alive")
 
 
 async def test_handle_stop_unknown_runner() -> None:
@@ -4941,10 +5051,8 @@ async def test_handle_runner_status_unknown_for_untracked_runner() -> None:
     Verify ``_handle_runner_status`` reports ``unknown`` for a runner
     this host has no record of.
 
-    Covers a runner that was stopped (``_handle_stop`` popped it) and a
-    fresh post-restart host that never spawned it — the exact
-    host-restart case that used to strand the server on a full connect
-    grace. Both must read ``unknown`` so the server relaunches at once.
+    A fresh post-restart host cannot recover an original process identity.
+    Missing or expired records remain unknown, never evidence of exit.
     """
     host = _make_host_process()
     result = await host._handle_runner_status(
@@ -9077,8 +9185,10 @@ async def test_run_survives_host_maintenance_start_failure(
     assert host._maintenance_janitor is None
 
 
+@pytest.mark.parametrize("previous_runner", [False, True])
 async def test_launch_cancelled_midspawn_does_not_leak_untracked_runner(
     tmp_path: Path,
+    previous_runner: bool,
 ) -> None:
     """Cancelling a launch mid-spawn tears the runner down instead of leaking it.
 
@@ -9126,6 +9236,15 @@ async def test_launch_cancelled_midspawn_does_not_leak_untracked_runner(
         binding_token="tok_cancel",
         workspace=str(workspace),
     )
+    runner_id = token_bound_runner_id(frame.binding_token)
+    if previous_runner:
+        old_proc = original_popen(
+            [sys.executable, "-c", "pass"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        old_proc.wait(timeout=5)
+        host._runners[runner_id] = _RunnerHandle(proc=old_proc, log_path=tmp_path / "old.log")
 
     with patch("omnigent.host.connect.subprocess.Popen", side_effect=_slow_popen):
         task = asyncio.create_task(host._handle_launch(frame))
@@ -9136,12 +9255,17 @@ async def test_launch_cancelled_midspawn_does_not_leak_untracked_runner(
         with pytest.raises(asyncio.CancelledError):
             await task
         assert host._runner_stop_tasks, "abandoned spawn teardown was not retained"
-        release_spawn.set()
-        await host._drain_runner_stop_tasks()
+        try:
+            assert spawned[0].poll() is None
+            status = await host._handle_runner_status(HostRunnerStatusFrame("status", runner_id))
+            assert status.status == "unknown"
+        finally:
+            release_spawn.set()
+            await host._drain_runner_stop_tasks()
 
     assert spawned, "the spawn thread should have created a process"
     # Never registered (that is the leak window) ...
-    assert not host._runners
+    assert set(host._runners) == ({runner_id} if previous_runner else set())
     # ... but also not left running: the retained teardown task terminates it.
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and spawned[0].poll() is None:
