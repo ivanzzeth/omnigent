@@ -4939,7 +4939,46 @@ async def test_retired_zygote_status_uses_original_physical_identity(
     result = await host._handle_runner_status(
         HostRunnerStatusFrame(request_id="status", runner_id="runner")
     )
-    assert result.status == ("dead" if state in {"gone", "reused", "zombie"} else "alive")
+    expected = "dead" if state in {"gone", "reused", "zombie"} else "alive"
+    if state in {"denied", "unknown"}:
+        expected = "unknown"
+    assert result.status == expected
+
+
+async def test_same_binding_preflight_refusal_preserves_live_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    host = _make_host_process()
+    frame = HostLaunchRunnerFrame(
+        request_id="preflight",
+        binding_token="same-binding",
+        workspace=str(tmp_path),
+        harness="claude-native",
+    )
+    runner_id = token_bound_runner_id(frame.binding_token)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    handle = _RunnerHandle(proc=proc, log_path=tmp_path / "original.log")
+    host._runners[runner_id] = handle
+    spawn = Mock(side_effect=AssertionError("preflight refusal must not spawn"))
+    monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
+    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: False)
+    ws = _CollectingWs()
+    try:
+        await host._dispatch_host_frame(ws, frame)
+        await asyncio.sleep(0)  # Settle launch-completion callbacks before the next request.
+        result = decode_host_frame(ws.sent[-1])
+        assert isinstance(result, HostLaunchRunnerResultFrame) and result.status == "failed"
+        assert host._runners[runner_id] is handle and proc.poll() is None
+        status = await host._handle_runner_status(HostRunnerStatusFrame("status", runner_id))
+        assert status.status == "alive"
+        spawn.assert_not_called()
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 async def test_handle_stop_unknown_runner() -> None:
