@@ -148,3 +148,9 @@ real exit code. Status and lease callers reuse that primitive without control IP
 or a new PID capture. A same-ID preflight refusal leaves the original handle and
 exit facts intact; invalidation starts immediately before the spawn is scheduled.
 The connection CLI reuses the existing protocol-owned runtime VERSION constant.
+
+Exit observations are retained at their original observation points, including
+stop's captured-identity/PID checks and wait-loop completion, and NoSuchProcess
+from a native stop or signal. A successful signal, elapsed wait, access denial or
+control failure is never an exit observation. Native poll/wait exit-code behavior
+is preserved; later lease/status checks cannot erase an already observed exit.

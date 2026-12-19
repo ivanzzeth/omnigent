@@ -91,6 +91,7 @@ class ZygoteRunnerProc:
             self._process: psutil.Process | None = psutil.Process(pid)
         except psutil.NoSuchProcess:
             self._process = None
+            self._physical_exit_observed = True
 
     def poll(self) -> int | None:
         """Return the exit code if the runner has exited, else ``None``.
@@ -101,10 +102,12 @@ class ZygoteRunnerProc:
         # Publish a consumed exit status before another poll can replace it.
         with self._poll_lock:
             if self.returncode is not None:
+                self._physical_exit_observed = True
                 return self.returncode
             code = self._manager.poll(self.pid, zygote_generation=self._zygote_generation)
             if code is not None:
                 self.returncode = code
+                self._physical_exit_observed = True
             return self.returncode
 
     def physical_status(self) -> Literal["alive", "dead", "unknown"]:
@@ -163,11 +166,13 @@ class ZygoteRunnerProc:
         forkserver poller may consume and cache this child's actual exit code.
         """
         process = self._process
-        if self.returncode is not None or process is None:
+        if self._physical_exit_observed or self.returncode is not None or process is None:
+            self._physical_exit_observed = True
             return
-        with contextlib.suppress(psutil.NoSuchProcess):
+        try:
             for send_signal in (process.terminate, process.kill):
                 if not process.is_running() or not _proc.process_alive(self.pid):
+                    self._physical_exit_observed = True
                     return
                 send_signal()
                 deadline = time.monotonic() + timeout
@@ -177,7 +182,10 @@ class ZygoteRunnerProc:
                         break
                     time.sleep(min(0.05, remaining))
                 else:
+                    self._physical_exit_observed = True
                     return
+        except psutil.NoSuchProcess:
+            self._physical_exit_observed = True
 
     def _signal(self, sig: int) -> None:
         """Signal the captured runner, ignoring an exited or inaccessible process.
@@ -185,10 +193,15 @@ class ZygoteRunnerProc:
         :param sig: POSIX signal number.
         """
         process = self._process
-        if self.returncode is not None or process is None:
+        if self._physical_exit_observed or self.returncode is not None or process is None:
+            self._physical_exit_observed = True
             return
-        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        try:
             process.send_signal(sig)
+        except psutil.NoSuchProcess:
+            self._physical_exit_observed = True
+        except (psutil.AccessDenied, OSError):
+            pass
 
 
 class ZygoteManager:

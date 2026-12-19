@@ -708,6 +708,7 @@ def test_stop_forked_runner_does_not_signal_a_missing_identity(
         "wait_identity_gone",
         "wait_pid_gone",
         "signal_no_such_process",
+        "read_no_such_process",
         "timeout",
         "signal_denied",
         "signal_oserror",
@@ -733,6 +734,8 @@ def test_stop_records_only_observed_exit(
         original.is_running.side_effect = [True, False]
     elif observation == "wait_pid_gone":
         alive.side_effect = [True, False]
+    elif observation == "read_no_such_process":
+        original.is_running.side_effect = psutil.NoSuchProcess(123)
     failures = {
         "signal_no_such_process": psutil.NoSuchProcess,
         "signal_denied": psutil.AccessDenied,
