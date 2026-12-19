@@ -4788,6 +4788,50 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert "runner_aaa" not in host._runners
 
 
+async def test_stopped_runner_retains_confirmed_exit_status(tmp_path: Path) -> None:
+    """A stop acknowledgement must not erase the original process exit fact."""
+    host = _make_host_process()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    runner_id = "runner_stopped_status"
+    host._runners[runner_id] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    try:
+        result = await host._handle_stop(
+            HostStopRunnerFrame(request_id="stop", runner_id=runner_id)
+        )
+        assert result.status == "stopped" and proc.poll() is not None
+        for request_id in ("first", "repeated"):
+            status = await host._handle_runner_status(
+                HostRunnerStatusFrame(request_id=request_id, runner_id=runner_id)
+            )
+            assert status.status == "dead"
+        assert runner_id not in host._runners
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+async def test_watched_runner_retains_confirmed_exit_status(tmp_path: Path) -> None:
+    """A completed watcher may retire diagnostics without losing exit evidence."""
+    host = _make_host_process()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    runner_id = "runner_watched_status"
+    host._runners[runner_id] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    await asyncio.to_thread(proc.wait, timeout=5)
+    await host._watch_runner(runner_id)
+    assert runner_id not in host._runners
+    status = await host._handle_runner_status(
+        HostRunnerStatusFrame(request_id="after-watch", runner_id=runner_id)
+    )
+    assert status.status == "dead"
+
+
 async def test_handle_stop_unknown_runner() -> None:
     """
     Verify that _handle_stop returns status='failed' for an
