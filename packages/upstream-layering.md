@@ -125,3 +125,32 @@ contract authority; the SDK forwards this selector without tenant policy or a
 new transport. Omitting it preserves upstream request metadata. Keep this small
 SDK seam until upstream exposes the same argument; replay the SDK namespace
 multipart tests during an upstream update (both omitted and selected cases).
+
+## Retired runner exit facts
+
+`host/runner_exit.py` retains original handles for at most one hour and 1024
+entries using the existing TTL cache dependency. `host/connect.py` records handles
+at stop, supersession, watcher retirement and cleanup, and invalidates them on a
+new launch. Status and worktree release share the original physical-exit check:
+Popen poll or zygote captured-process observation, never a new PID lookup. A stop
+ACK alone is not proof. Missing, evicted or post-restart records are unknown.
+There is no new wire field, persistent execution ledger or upstream baseline.
+
+On upstream updates, rerun `tests/host/test_runner_exit.py`, the stop/status,
+launch ordering, supersession and lease scenarios in `test_connect.py`, and
+`test_runner_zygote.py`. Preserve the post-await identity check so a concurrent
+launch cannot inherit a previous process's exit observation.
+
+The captured zygote process owns its physical alive/dead/unknown observation;
+`physical_exit_confirmed` remains the boolean compatibility view. A confirmed exit
+is monotonic even when later reads are denied; the forkserver alone supplies the
+real exit code. Status and lease callers reuse that primitive without control IPC
+or a new PID capture. A same-ID preflight refusal leaves the original handle and
+exit facts intact; invalidation starts immediately before the spawn is scheduled.
+The connection CLI reuses the existing protocol-owned runtime VERSION constant.
+
+Exit observations are retained at their original observation points, including
+stop's captured-identity/PID checks and wait-loop completion, and NoSuchProcess
+from a native stop or signal. A successful signal, elapsed wait, access denial or
+control failure is never an exit observation. Native poll/wait exit-code behavior
+is preserved; later lease/status checks cannot erase an already observed exit.

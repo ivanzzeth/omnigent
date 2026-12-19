@@ -1,6 +1,8 @@
 import json
 import stat
+import tomllib
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -126,3 +128,14 @@ def test_attempt_secrets_survive_failed_credential_persistence(tmp_path, monkeyp
     with pytest.raises(ConnectionError, match="persist"):
         state.write("connections", uuid.uuid4().hex, {"token": "host"})
     assert state.read("attempts", attempt) == pending
+
+
+def test_reported_versions_match_distribution_metadata():
+    metadata = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    expected = metadata["project"]["version"]
+    version = CliRunner().invoke(cli.main, ["--version"])
+    assert version.exit_code == 0
+    assert version.output.strip().endswith("version " + expected)
+    capabilities = CliRunner().invoke(cli.main, ["capabilities"])
+    assert capabilities.exit_code == 0
+    assert json.loads(capabilities.output)["version"] == expected

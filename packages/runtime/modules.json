@@ -183,6 +183,7 @@
     "omnigent.host.mcp_inventory",
     "omnigent.host.mcp_tools",
     "omnigent.host.plugins",
+    "omnigent.host.runner_exit",
     "omnigent.host.runner_zygote",
     "omnigent.host.service",
     "omnigent.host.session_env",

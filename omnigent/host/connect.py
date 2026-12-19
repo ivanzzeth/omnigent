@@ -168,6 +168,7 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
+from omnigent.host.runner_exit import RunnerExitRecords, runner_exit_confirmed, runner_exit_status
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
@@ -1260,6 +1261,7 @@ class _RunnerHandle:
         or superseded launches, even after the exit watcher pops them.
     :param create_time: Process start time recorded while the runner was
         alive, used to reject a reused PID before signalling a forked runner.
+    :param status_superseded: A new same-ID launch invalidated this observation target.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1268,6 +1270,7 @@ class _RunnerHandle:
     connect_marker: Path | None = None
     stop_requested: bool = False
     create_time: float | None = None
+    status_superseded: bool = False
 
 
 @dataclass(frozen=True)
@@ -1384,6 +1387,7 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._runner_exits: RunnerExitRecords[_RunnerHandle] = RunnerExitRecords()
         self._worktree_leases: dict[int, WorktreeLease] = {}
         from omnigent.onboarding.provider_config import load_config
 
@@ -1704,12 +1708,7 @@ class HostProcess:
         return await asyncio.shield(task)
 
     def _release_worktree_lease(self, proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
-        exited = (
-            proc.physical_exit_confirmed()
-            if isinstance(proc, ZygoteRunnerProc)
-            else proc.poll() is not None
-        )
-        if exited:
+        if runner_exit_confirmed(proc):
             lease = self._worktree_leases.pop(id(proc), None)
             if lease is not None:
                 lease.release()
@@ -2353,6 +2352,7 @@ class HostProcess:
         # abandoned fork would never be watched, stopped, or reaped, and the
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
+        self._invalidate_runner_exit(runner_id)
         with self._host_subprocess_op():
             spawn = asyncio.ensure_future(
                 asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
@@ -2414,8 +2414,10 @@ class HostProcess:
             superseded = []
         for rid, handle in superseded:
             self._runners.pop(rid, None)
+            self._runner_exits.remember(rid, handle)
             handle.stop_requested = True
             self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+        self._runner_exits.discard(runner_id)
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
@@ -2658,6 +2660,7 @@ class HostProcess:
         """
         handle = self._runners.pop(frame.runner_id, None)
         if handle is not None:
+            self._runner_exits.remember(frame.runner_id, handle)
             handle.stop_requested = True
         return handle
 
@@ -2781,6 +2784,11 @@ class HostProcess:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
 
+    def _invalidate_runner_exit(self, runner_id: str) -> None:
+        self._runner_exits.discard(runner_id)
+        if handle := self._runners.get(runner_id):
+            handle.status_superseded = True
+
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]
     ) -> None:
@@ -2807,9 +2815,8 @@ class HostProcess:
         status queries remain independent.
 
         A tracked running process is ``alive`` (booting or serving), an
-        exited process is ``dead``, and an untracked runner with no pending
-        launch is ``unknown``. The server can recover promptly in the latter
-        two cases.
+        exited original process is ``dead``, including a recently retired handle.
+        Without an original identity or a pending launch it is ``unknown``.
 
         :param frame: The status query frame.
         :returns: Liveness, or ``sign_in_pending`` for an exact bounded startup wait.
@@ -2817,16 +2824,13 @@ class HostProcess:
         while pending := self._pending_runner_launches.get(frame.runner_id):
             # Shield shared completions from a status request's cancellation.
             await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
-        handle = self._runners.get(frame.runner_id)
-        if handle is None:
+        handle = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
+        if handle is None or handle.status_superseded:
             status = "unknown"
         else:
-            # poll() is a lock-free waitpid for a direct-Popen runner, but a
-            # blocking control-socket round-trip (bounded only by the 30s
-            # control timeout, and contended against a booting zygote) for a
-            # zygote-forked one — so run it off the loop, matching
-            # _watch_runner / _handle_stop, lest a slow zygote stall the daemon.
-            status = "alive" if await asyncio.to_thread(handle.proc.poll) is None else "dead"
+            # Keep process observation off the control loop and use the same
+            # physical-exit primitive as worktree lease release.
+            status = await asyncio.to_thread(runner_exit_status, handle.proc)
             if (
                 status == "alive"
                 and not handle.stop_requested
@@ -2838,6 +2842,13 @@ class HostProcess:
                 and not handle.stop_requested
             ):
                 status = "sign_in_pending"
+            current = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
+            if (
+                current is not handle
+                or handle.status_superseded
+                or self._pending_runner_launches.get(frame.runner_id)
+            ):
+                status = "unknown"
         return HostRunnerStatusResultFrame(
             request_id=frame.request_id,
             status=status,
@@ -2878,6 +2889,7 @@ class HostProcess:
             # an intentional termination, not a crash to report.
             return
         self._runners.pop(runner_id)
+        self._runner_exits.remember(runner_id, handle)
         self._release_worktree_lease(handle.proc)
         self._trigger_maintenance("runner_exited")
         had_connected = None
@@ -5725,7 +5737,8 @@ class HostProcess:
                 handle.proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
-        for handle in self._runners.values():
+        for runner_id, handle in self._runners.items():
+            self._runner_exits.remember(runner_id, handle)
             self._release_worktree_lease(handle.proc)
         self._runners.clear()
 
