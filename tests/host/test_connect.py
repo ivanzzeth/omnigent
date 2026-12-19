@@ -4899,6 +4899,7 @@ async def test_status_cannot_borrow_exit_from_previous_launch(
         if change == "launch":
             completion = asyncio.get_running_loop().create_future()
             host._track_pending_runner_launch("runner", completion)
+            host._invalidate_runner_exit("runner")  # The launch reached its spawn boundary.
             completion.set_result(None)
             await asyncio.sleep(0)
         else:
@@ -4943,10 +4944,17 @@ async def test_retired_zygote_status_uses_original_physical_identity(
     if state in {"denied", "unknown"}:
         expected = "unknown"
     assert result.status == expected
+    if expected == "dead":
+        original.is_running.side_effect = psutil.AccessDenied(123)
+        assert (
+            await host._handle_runner_status(HostRunnerStatusFrame("again", "runner"))
+        ).status == "dead"
+    assert proc.returncode is None
 
 
+@pytest.mark.parametrize("previous_state", ["active", "retired"])
 async def test_same_binding_preflight_refusal_preserves_live_runner(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, previous_state: str
 ) -> None:
     host = _make_host_process()
     frame = HostLaunchRunnerFrame(
@@ -4957,12 +4965,20 @@ async def test_same_binding_preflight_refusal_preserves_live_runner(
     )
     runner_id = token_bound_runner_id(frame.binding_token)
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
+        [
+            sys.executable,
+            "-c",
+            "pass" if previous_state == "retired" else "import time; time.sleep(60)",
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     handle = _RunnerHandle(proc=proc, log_path=tmp_path / "original.log")
-    host._runners[runner_id] = handle
+    if previous_state == "active":
+        host._runners[runner_id] = handle
+    else:
+        proc.wait(timeout=5)
+        host._runner_exits.remember(runner_id, handle)
     spawn = Mock(side_effect=AssertionError("preflight refusal must not spawn"))
     monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
     monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: False)
@@ -4972,9 +4988,12 @@ async def test_same_binding_preflight_refusal_preserves_live_runner(
         await asyncio.sleep(0)  # Settle launch-completion callbacks before the next request.
         result = decode_host_frame(ws.sent[-1])
         assert isinstance(result, HostLaunchRunnerResultFrame) and result.status == "failed"
-        assert host._runners[runner_id] is handle and proc.poll() is None
+        if previous_state == "active":
+            assert host._runners[runner_id] is handle and proc.poll() is None
+        else:
+            assert host._runner_exits.get(runner_id) is handle and proc.poll() == 0
         status = await host._handle_runner_status(HostRunnerStatusFrame("status", runner_id))
-        assert status.status == "alive"
+        assert status.status == ("alive" if previous_state == "active" else "dead")
         spawn.assert_not_called()
     finally:
         proc.kill()

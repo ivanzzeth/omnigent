@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Callable
 from time import monotonic
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypeVar
 
 from cachetools import TTLCache
 
@@ -34,6 +34,16 @@ class RunnerExitRecords(Generic[Handle]):
 
 def runner_exit_confirmed(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> bool:
     """Use the captured process identity, never a new lookup of its PID."""
+    return runner_exit_status(proc) == "dead"
+
+
+def runner_exit_status(
+    proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
+) -> Literal["alive", "dead", "unknown"]:
+    """Preserve native uncertainty instead of interpreting failed observation as life."""
     if isinstance(proc, ZygoteRunnerProc):
-        return proc.physical_exit_confirmed()
-    return proc.poll() is not None
+        return proc.physical_status()
+    try:
+        return "alive" if proc.poll() is None else "dead"
+    except OSError:
+        return "unknown"

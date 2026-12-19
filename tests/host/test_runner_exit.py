@@ -1,6 +1,11 @@
 """Retention limits do not turn absent process identities into exit proof."""
 
-from omnigent.host.runner_exit import RunnerExitRecords
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+from omnigent.host.runner_exit import RunnerExitRecords, runner_exit_confirmed, runner_exit_status
 
 
 def test_retention_expires_without_refreshing_on_query() -> None:
@@ -24,3 +29,11 @@ def test_retention_bounds_capacity_and_invalidates_reused_identity() -> None:
     records.discard("new")
     assert records.get("new") is None
     records.discard("missing")
+
+
+@pytest.mark.parametrize("failure", [PermissionError, ChildProcessError])
+def test_failed_direct_process_observation_remains_unknown(failure: type[OSError]) -> None:
+    proc = Mock(spec=subprocess.Popen)
+    proc.poll.side_effect = failure("unavailable process observation")
+    assert runner_exit_status(proc) == "unknown"
+    assert not runner_exit_confirmed(proc)

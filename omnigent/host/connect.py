@@ -168,7 +168,7 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
-from omnigent.host.runner_exit import RunnerExitRecords, runner_exit_confirmed
+from omnigent.host.runner_exit import RunnerExitRecords, runner_exit_confirmed, runner_exit_status
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
@@ -2107,8 +2107,6 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
-        if log_runner_id is not None:
-            self._invalidate_runner_exit(log_runner_id)
         with (
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
@@ -2354,6 +2352,7 @@ class HostProcess:
         # abandoned fork would never be watched, stopped, or reaped, and the
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
+        self._invalidate_runner_exit(runner_id)
         with self._host_subprocess_op():
             spawn = asyncio.ensure_future(
                 asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
@@ -2794,7 +2793,6 @@ class HostProcess:
         self, runner_id: str, completion: asyncio.Future[None]
     ) -> None:
         """Keep queued and active launches visible to this runner's status queries."""
-        self._invalidate_runner_exit(runner_id)
         pending = self._pending_runner_launches.setdefault(runner_id, set())
         pending.add(completion)
 
@@ -2832,9 +2830,7 @@ class HostProcess:
         else:
             # Keep process observation off the control loop and use the same
             # physical-exit primitive as worktree lease release.
-            status = (
-                "dead" if await asyncio.to_thread(runner_exit_confirmed, handle.proc) else "alive"
-            )
+            status = await asyncio.to_thread(runner_exit_status, handle.proc)
             if (
                 status == "alive"
                 and not handle.stop_requested

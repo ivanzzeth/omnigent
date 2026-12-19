@@ -14,6 +14,7 @@ from pathlib import Path
 import click
 from filelock import FileLock
 
+from omnigent.version import VERSION
 from omnigent_host_client.client import (
     ConnectionError,
     HostedConnectionClient,
@@ -24,7 +25,7 @@ from omnigent_host_client.state import ConnectionState
 
 
 @click.group()
-@click.version_option("0.24.0")
+@click.version_option(VERSION)
 def main():
     """Connect this computer to an explicitly selected hosted service."""
 
@@ -33,7 +34,7 @@ def main():
 def capabilities():
     """Print local client capabilities for product launchers."""
     click.echo(
-        json.dumps({"client": "omnigent-host", "version": "0.24.0", "claim_api_version": "2"})
+        json.dumps({"client": "omnigent-host", "version": VERSION, "claim_api_version": "2"})
     )
 
 

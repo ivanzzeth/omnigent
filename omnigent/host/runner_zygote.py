@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import psutil
 
@@ -85,6 +85,7 @@ class ZygoteRunnerProc:
             manager._generation if zygote_generation is None else zygote_generation
         )
         self.returncode: int | None = None
+        self._physical_exit_observed = False
         self._poll_lock = threading.Lock()
         try:
             self._process: psutil.Process | None = psutil.Process(pid)
@@ -106,17 +107,30 @@ class ZygoteRunnerProc:
                 self.returncode = code
             return self.returncode
 
+    def physical_status(self) -> Literal["alive", "dead", "unknown"]:
+        """Observe the captured identity, retaining confirmed exit without control IPC."""
+        process = self._process
+        if self._physical_exit_observed or self.returncode is not None or process is None:
+            self._physical_exit_observed = True
+            return "dead"
+        status: Literal["alive", "dead", "unknown"] = "unknown"
+        try:
+            status = (
+                "dead"
+                if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+                else "alive"
+            )
+        except psutil.NoSuchProcess:
+            status = "dead"
+        except (psutil.AccessDenied, OSError):
+            pass
+        if status == "dead":
+            self._physical_exit_observed = True
+        return "dead" if self._physical_exit_observed else status
+
     def physical_exit_confirmed(self) -> bool:
         """Confirm the captured process exited without waiting for exit-status IPC."""
-        process = self._process
-        if self.returncode is not None or process is None:
-            return True
-        try:
-            return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
-        except psutil.NoSuchProcess:
-            return True
-        except (psutil.AccessDenied, OSError):
-            return False
+        return self.physical_status() == "dead"
 
     def wait(self, timeout: float | None = None) -> int:
         """Block until the runner exits or *timeout* elapses.

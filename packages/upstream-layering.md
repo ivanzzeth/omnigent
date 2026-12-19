@@ -140,3 +140,11 @@ On upstream updates, rerun `tests/host/test_runner_exit.py`, the stop/status,
 launch ordering, supersession and lease scenarios in `test_connect.py`, and
 `test_runner_zygote.py`. Preserve the post-await identity check so a concurrent
 launch cannot inherit a previous process's exit observation.
+
+The captured zygote process owns its physical alive/dead/unknown observation;
+`physical_exit_confirmed` remains the boolean compatibility view. A confirmed exit
+is monotonic even when later reads are denied; the forkserver alone supplies the
+real exit code. Status and lease callers reuse that primitive without control IPC
+or a new PID capture. A same-ID preflight refusal leaves the original handle and
+exit facts intact; invalidation starts immediately before the spawn is scheduled.
+The connection CLI reuses the existing protocol-owned runtime VERSION constant.

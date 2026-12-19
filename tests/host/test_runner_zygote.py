@@ -733,8 +733,13 @@ async def test_abandoned_forked_spawn_consumes_its_exit_status(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deny_after", ["stop", "query"])
+@pytest.mark.parametrize("failure", [psutil.AccessDenied, OSError])
 async def test_retired_forked_runner_keeps_real_exit_proof(
-    manager: ZygoteManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deny_after: str
+    manager: ZygoteManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deny_after: str,
+    failure: type[Exception],
 ) -> None:
     proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
     host = HostProcess(
@@ -751,11 +756,12 @@ async def test_retired_forked_runner_keeps_real_exit_proof(
         if deny_after == "query":
             assert (await host._handle_runner_status(query)).status == "dead"
         unavailable = Mock()
-        unavailable.is_running.side_effect = psutil.AccessDenied(proc.pid)
+        unavailable.is_running.side_effect = failure(proc.pid)
         with monkeypatch.context() as patcher:
             patcher.setattr(proc, "_process", unavailable)
             for _ in range(2):
                 assert (await host._handle_runner_status(query)).status == "dead"
+        assert proc.returncode is None  # Physical observation must not fabricate an exit code.
     finally:
         proc.kill()
         _wait_exit(proc)
