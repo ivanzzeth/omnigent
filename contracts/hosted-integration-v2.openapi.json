@@ -423,6 +423,114 @@
         "title": "ExecutionContext",
         "type": "object"
       },
+      "ExecutionInput": {
+        "additionalProperties": false,
+        "properties": {
+          "input_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Input Id",
+            "type": "string"
+          },
+          "input_window": {
+            "$ref": "#/components/schemas/InputWindow"
+          },
+          "item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Id"
+          },
+          "pending_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Id"
+          },
+          "response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Id"
+          },
+          "terminal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TerminalResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "input_id",
+          "input_window"
+        ],
+        "title": "ExecutionInput",
+        "type": "object"
+      },
+      "ExecutionInputResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "execution_id": {
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "supported": {
+            "title": "Supported",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schema_version",
+          "supported",
+          "execution_id",
+          "generation",
+          "session_id",
+          "input"
+        ],
+        "title": "ExecutionInputResponse",
+        "type": "object"
+      },
       "ExecutionPlan": {
         "additionalProperties": false,
         "properties": {
@@ -623,6 +731,27 @@
           "workspace"
         ],
         "title": "ExistingWorkspace",
+        "type": "object"
+      },
+      "InputWindow": {
+        "additionalProperties": false,
+        "properties": {
+          "after_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Item Id"
+          }
+        },
+        "required": [
+          "after_item_id"
+        ],
+        "title": "InputWindow",
         "type": "object"
       },
       "ListedConnection": {
@@ -1259,6 +1388,33 @@
           "etag"
         ],
         "title": "SourceProjectResponse",
+        "type": "object"
+      },
+      "TerminalResult": {
+        "additionalProperties": false,
+        "properties": {
+          "outcome": {
+            "enum": [
+              "completed",
+              "failed",
+              "cancelled",
+              "incomplete"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "through_item_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Through Item Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "through_item_id"
+        ],
+        "title": "TerminalResult",
         "type": "object"
       }
     },
@@ -3626,6 +3782,133 @@
           }
         ],
         "summary": "Ensure Project",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/sessions/{session_id}/execution-input": {
+      "get": {
+        "operationId": "getExecutionInput",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionInputResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceDelegatedAccess": []
+          }
+        ],
+        "summary": "Get Execution Input",
         "tags": [
           "Source integration"
         ]
