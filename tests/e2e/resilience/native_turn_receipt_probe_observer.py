@@ -57,6 +57,12 @@ _original_request = CodexAppServerClient.request
 
 
 async def observed_request(self, method, params):
+    if method in ("turn/start", "turn/steer"):
+        record(
+            "native_rpc_send",
+            method=method,
+            stable_id=current_input_attributes().get("input_stable_id"),
+        )
     response = await _original_request(self, method, params)
     client_id = params.get("clientUserMessageId")
     if method in ("turn/start", "turn/steer") and client_id:
@@ -170,7 +176,8 @@ def reserve(self, conversation_id, receipt):
         return True
 
 
-def user(self, conversation_id, receipt):
+def user(self, conversation_id, receipt, *, reporter_runner_id):
+    assert self.get_conversation(conversation_id).runner_id == reporter_runner_id
     with fixture_lock:
         assert isinstance(receipt, NativeTurnUserReceipt)
         key = (conversation_id, receipt.client_id)
@@ -189,7 +196,8 @@ def required_without_lock(conversation_id, attempt):
     )
 
 
-def terminal(self, conversation_id, receipt):
+def terminal(self, conversation_id, receipt, *, reporter_runner_id):
+    assert self.get_conversation(conversation_id).runner_id == reporter_runner_id
     with fixture_lock:
         assert isinstance(receipt, NativeTurnTerminalReceipt)
         key = (conversation_id, receipt.client_id)

@@ -12,6 +12,7 @@ _IDENTIFIERS = {
     "input_stable_id": re.compile(r"[0-9a-f]{32}"),
     "pending_id": re.compile(r"pending_[0-9a-f]{32}"),
     "delivery_attempt_id": re.compile(r"[0-9a-f]{32}"),
+    "native_turn_receipt_instance": re.compile(r"[0-9a-f]{64}"),
 }
 INPUT_FIELDS = frozenset((*_IDENTIFIERS, "input_enqueued_at_ms", "native_turn_receipt_version"))
 _DETAIL_IDS = frozenset(

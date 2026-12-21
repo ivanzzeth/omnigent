@@ -314,7 +314,19 @@ def _codex_binding_matches(
 def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -> None:
     """Refuse unsent input when an await outlives the original session binding."""
     current = read_bridge_state(bridge_dir)
-    if current is None or not _codex_binding_matches(current, expected):
+    strict = current_input_attributes().get("native_turn_receipt_version") == 1
+    if (
+        current is None
+        or not _codex_binding_matches(current, expected)
+        or (
+            strict
+            and (
+                not current_input_attributes().get("native_turn_receipt_instance")
+                or current.receipt_instance()
+                != current_input_attributes().get("native_turn_receipt_instance")
+            )
+        )
+    ):
         raise _CodexNativeInputUndelivered(
             CodexStartupFailure(
                 message="Codex native session changed before this message could be delivered.",
@@ -535,6 +547,14 @@ async def _native_delivery_request_once(
         params = {**params, "clientUserMessageId": client_message_id}
     else:
         client_message_id = None
+    if (
+        current_input_attributes().get("native_turn_receipt_version") == 1
+        and client_message_id is None
+    ):
+        raise _CodexNativeInputUndelivered(
+            CodexStartupFailure(message="Native turn receipt delivery identity is missing."),
+            preserve_session=True,
+        )
     log_input_event(
         _logger,
         "codex_native_delivery_attempt",
@@ -546,6 +566,8 @@ async def _native_delivery_request_once(
         requested_native_turn_id=requested_turn_id,
     )
     try:
+        if current_input_attributes().get("native_turn_receipt_version") == 1:
+            _require_codex_binding(bridge_dir, state)
         # Turn input is acknowledged before execution; shell RPCs may await completion.
         timeout = _DELIVERY_RPC_TIMEOUT_SECONDS if method in {"turn/start", "turn/steer"} else None
         async with asyncio.timeout(timeout):

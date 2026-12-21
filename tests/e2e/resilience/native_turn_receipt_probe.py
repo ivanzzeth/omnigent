@@ -167,7 +167,7 @@ def verify_relations(root, session_id, turns, public_items):
     return matrix
 
 
-def run(root):
+def run(root, *, unsupported_executable=False):
     assert socket.if_nameindex() == [(1, "lo")], "run in a fresh loopback-only network namespace"
     assert os.environ.get("HOME") == str(root / "home"), "use the probe's private HOME"
     assert not Path("/etc/codex/managed_config.toml").exists(), (
@@ -197,6 +197,48 @@ def run(root):
             launch_args=["--ask-for-approval", "on-request", "--sandbox", "workspace-write"],
         )
         stamp("session", session_id=session_id, host_id=lab.host_id)
+        # Strict opt-in is offered only once the runner has a live exact thread.
+        state = wait_for(
+            lambda: bridge(root / "lab", session_id), timeout=45, what="actual native bridge"
+        )
+        if unsupported_executable:
+            assert state.receipt_instance() is None
+        else:
+            assert state.receipt_instance(), (
+                "use a directly verifiable stable Codex 0.174.0 executable"
+            )
+        wait_for(
+            lambda: (
+                lab.client.get(f"/v1/sessions/{session_id}").json().get("external_session_id")
+                == state.thread_id
+            ),
+            timeout=10,
+            what="native thread mirrored to original session",
+        )
+        if unsupported_executable:
+            response = lab.client.post(
+                f"/v1/sessions/{session_id}/events",
+                headers={"Omnigent-Turn-Receipt-Version": "1"},
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "stable_id": STABLE_IDS[0],
+                        "content": [{"type": "input_text", "text": "strict unsupported"}],
+                    },
+                },
+            )
+            assert response.status_code == 409
+            assert not any(event["kind"] == "native_rpc_send" for event in records(root))
+            assert not any(
+                event["kind"] == "receipt_delivery_committed" for event in records(root)
+            )
+            lab.script_turn("ORDINARY_WRAPPER", [{"text": "ORDINARY_OK"}], harness="codex")
+            assert lab.send_message(session_id, "Reply to ORDINARY_WRAPPER").status_code == 202
+            lab.wait_for_text(session_id, "ORDINARY_OK")
+            assert len(asyncio.run(read_turns(state))) == 1
+            stamp("unsupported_executable_rejected_and_ordinary_completed", strict_status=409)
+            return
         marker = "NATIVE_SAME_TEXT_494"
         rejected = lab.client.post(
             f"/v1/sessions/{session_id}/events",
@@ -412,4 +454,6 @@ def run(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="new private temporary output directory")
-    run(parser.parse_args().root.resolve())
+    parser.add_argument("--unsupported-executable", action="store_true")
+    args = parser.parse_args()
+    run(args.root.resolve(), unsupported_executable=args.unsupported_executable)

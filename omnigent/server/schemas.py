@@ -1264,6 +1264,7 @@ class CreateResponseRequest(BaseModel):
     delivery_attempt_id: str | None = None
     input_enqueued_at_ms: int | None = None
     native_turn_receipt_version: Literal[1] | None = None
+    native_turn_receipt_instance: str | None = None
     # Runner-validated authorization for one delivery, separate from user content/history.
     authorized_native_shell_command: str | None = None
     conversation: ConversationRef | None = None

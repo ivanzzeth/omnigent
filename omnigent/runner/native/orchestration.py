@@ -515,6 +515,32 @@ _AUTO_CODEX_APP_SERVERS: dict[str, CodexNativeAppServer] = {}
 _AUTO_CODEX_BRIDGE_DIRS: dict[str, Path] = {}
 
 
+def native_turn_receipt_binding(session_id: str) -> tuple[str, str] | None:
+    """Read only the live registered app-server and exact published bridge."""
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    server = _AUTO_CODEX_APP_SERVERS.get(session_id)
+    bridge_dir = _AUTO_CODEX_BRIDGE_DIRS.get(session_id)
+    if (
+        server is None
+        or bridge_dir is None
+        or server.proc is None
+        or server.proc.returncode is not None
+    ):
+        return None
+    state = read_bridge_state(bridge_dir)
+    if (
+        state is None
+        or state.session_id != session_id
+        or state.receipt_process is None
+        or state.receipt_process != server.receipt_process
+        or state.socket_path != server.listen_url
+    ):
+        return None
+    instance = state.receipt_instance()
+    return (instance, state.thread_id) if instance else None
+
+
 def codex_native_bridge_dir(session_id: str) -> Path:
     """The bridge directory a session's Codex terminal was launched into.
 
@@ -6421,6 +6447,7 @@ async def _auto_create_codex_terminal(
                     socket_path=codex_ws_url,
                     thread_id=launch_config.external_session_id,
                     codex_home=str(codex_home),
+                    receipt_process=app_server.receipt_process,
                     # The session workspace: without it the executor falls back
                     # to the runner process's own cwd when starting turns.
                     cwd=workspace,
@@ -7110,6 +7137,7 @@ async def _codex_discover_thread_and_forward(
                 socket_path=codex_ws_url,
                 thread_id=thread_id,
                 codex_home=str(codex_home),
+                receipt_process=app_server.receipt_process if app_server is not None else None,
                 # The session workspace: without it the executor falls back
                 # to the runner process's own cwd when starting turns.
                 cwd=workspace,

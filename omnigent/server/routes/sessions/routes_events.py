@@ -2813,6 +2813,7 @@ def register_events_routes(
         if body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
             user_evidence = None
             receipt_user_required = False
+            reporter_runner_id = None
             if "native_turn_user" in body.data:
                 try:
                     user_evidence = NativeTurnUserEvidence.model_validate(
@@ -2827,10 +2828,17 @@ def register_events_routes(
                     session_id,
                     delivery_attempt_id=user_evidence.client_id,
                 )
-                if receipt_user_required and not _has_bound_runner_authority(request, conv):
-                    raise OmnigentError(
-                        "native receipt requires bound runner authority", code=ErrorCode.FORBIDDEN
-                    )
+                if receipt_user_required:
+                    reporter_runner_id = _reporting_runner_id(request)
+                    if (
+                        not reporter_runner_id
+                        or reporter_runner_id != conv.runner_id
+                        or not _has_bound_runner_authority(request, conv)
+                    ):
+                        raise OmnigentError(
+                            "native receipt requires bound runner authority",
+                            code=ErrorCode.FORBIDDEN,
+                        )
 
             async def _direct_input() -> None:
                 # Typed in a native terminal; read the label as the item lands.
@@ -2849,6 +2857,7 @@ def register_events_routes(
                 on_direct_input=_direct_input,
             )
             if user_evidence is not None and receipt_user_required:
+                assert reporter_runner_id is not None
                 recorded = await asyncio.to_thread(
                     commit_user_evidence,
                     conversation_store,
@@ -2857,6 +2866,7 @@ def register_events_routes(
                     body.data.get("source_id", ""),
                     _new_external_conversation_item(session_id, body),
                     item_id,
+                    reporter_runner_id=reporter_runner_id,
                 )
                 if not recorded:
                     raise OmnigentError(
@@ -2973,8 +2983,12 @@ def register_events_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             if "native_turn_terminal" in body.data:
-                if body.type != _EXTERNAL_SESSION_STATUS_TYPE or not _has_bound_runner_authority(
-                    request, conv
+                reporter_runner_id = _reporting_runner_id(request)
+                if (
+                    not reporter_runner_id
+                    or reporter_runner_id != conv.runner_id
+                    or body.type != _EXTERNAL_SESSION_STATUS_TYPE
+                    or not _has_bound_runner_authority(request, conv)
                 ):
                     raise OmnigentError(
                         "native receipt requires bound runner authority", code=ErrorCode.FORBIDDEN
@@ -2997,7 +3011,11 @@ def register_events_routes(
                     delivery_attempt_id=terminal_evidence.client_id,
                 )
                 if required and not await asyncio.to_thread(
-                    commit_terminal_evidence, conversation_store, session_id, terminal_evidence
+                    commit_terminal_evidence,
+                    conversation_store,
+                    session_id,
+                    terminal_evidence,
+                    reporter_runner_id=reporter_runner_id,
                 ):
                     raise OmnigentError(
                         "native terminal receipt not confirmed", code=ErrorCode.CONFLICT

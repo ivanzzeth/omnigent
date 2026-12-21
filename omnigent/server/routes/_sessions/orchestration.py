@@ -184,7 +184,7 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
-from omnigent.server.native_turn_receipt import supports_native_turn_receipt
+from omnigent.server.native_turn_receipt import native_turn_receipt_instance
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -9798,18 +9798,24 @@ async def _dispatch_session_event_to_runner_impl(
             )
             if receipt_required:
                 current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                instance = (
+                    (
+                        await native_turn_receipt_instance(
+                            current,
+                            host_registry=host_registry,
+                            runner_router=runner_router,
+                        )
+                    )
+                    if current is not None
+                    else None
+                )
                 if (
                     native_harness != "codex-native"
                     or not pending_id
                     or current is None
                     or current.runner_id != conv.runner_id
                     or current.host_id != conv.host_id
-                    or not await asyncio.to_thread(
-                        supports_native_turn_receipt,
-                        current,
-                        host_registry=host_registry,
-                        runner_router=runner_router,
-                    )
+                    or instance is None
                 ):
                     if pending_id is not None:
                         pending_inputs.resolve(session_id, pending_id)
@@ -9832,7 +9838,22 @@ async def _dispatch_session_event_to_runner_impl(
                 except BaseException:
                     pending_inputs.resolve(session_id, pending_id)
                     raise
+                # Recheck after the durable reservation and before actual forwarding.
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if (
+                    current is None
+                    or current.runner_id != conv.runner_id
+                    or current.host_id != conv.host_id
+                    or await native_turn_receipt_instance(
+                        current, host_registry=host_registry, runner_router=runner_router
+                    )
+                    != instance
+                ):
+                    raise OmnigentError(
+                        "native turn receipt instance changed", code=ErrorCode.CONFLICT
+                    )
                 input_delivery["native_turn_receipt_version"] = 1
+                input_delivery["native_turn_receipt_instance"] = instance
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             await _forward_native_terminal_message(

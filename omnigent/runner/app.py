@@ -4405,10 +4405,16 @@ def create_runner_app(
                     ),
                 },
             )
+        binding = await asyncio.to_thread(_native_runtime.native_turn_receipt_binding, session_id)
         return JSONResponse(
             status_code=200,
             content={
                 "id": session_id,
+                **(
+                    {"native_turn_receipt": {"instance": binding[0], "thread_id": binding[1]}}
+                    if binding
+                    else {}
+                ),
                 "agent_id": agent_id,
                 "status": status,
                 "created_at": int(created_at),
@@ -8385,6 +8391,18 @@ def create_runner_app(
                 authorized_command = shell_command_from_input(body.get("content"))
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
+        if isinstance(body, dict) and body.get("native_turn_receipt_version") == 1:
+            binding = await asyncio.to_thread(
+                _native_runtime.native_turn_receipt_binding, conversation_id
+            )
+            if (
+                binding is None
+                or binding[0] != body.get("native_turn_receipt_instance")
+                or body.get("type") != "message"
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "native_turn_receipt_unavailable"}
+                )
         body_type = body.get("type") if isinstance(body, dict) else None
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "

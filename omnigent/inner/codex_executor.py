@@ -605,7 +605,9 @@ def _find_codex_cli() -> str | None:
     return resolve_cli_binary("codex", env_var=_CODEX_PATH_ENV)
 
 
-async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | None:
+async def _codex_cli_version_text(
+    codex_path: str, *leading_args: str, require_success: bool = False
+) -> str | None:
     """Return the exact version token reported by ``codex --version``."""
     try:
         proc = await _create_subprocess_exec(
@@ -631,6 +633,8 @@ async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | 
             close_subprocess_transport(proc)
         if isinstance(error, asyncio.CancelledError):
             raise
+        return None
+    if require_success and proc.returncode != 0:
         return None
     match = re.fullmatch(
         r"\s*codex-cli\s+(\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?)\s*",

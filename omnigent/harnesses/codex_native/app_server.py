@@ -50,6 +50,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.codex_egress import CertificateFailure, detect_certificate_failure
 from omnigent.harnesses.codex_native.bridge import (
+    CodexReceiptProcessBinding,
     clear_certificate_failure,
     mirror_applied_codex_settings,
     read_codex_config_model,
@@ -2527,6 +2528,29 @@ def _build_native_codex_app_server_argv(
     return [tagged_argv0, *launch_args, *overrides, "app-server", "--listen", listen_url]
 
 
+async def _probe_native_turn_executable(
+    executable: str, launch_args: Sequence[str]
+) -> tuple[int, int, int, int] | None:
+    """Identify the actual direct stable Codex executable for the v1 receipt contract."""
+    from omnigent.inner.codex_executor import _codex_binary_identity, _codex_cli_version_text
+
+    if launch_args or not Path(executable).is_absolute():
+        return None
+    try:
+        with Path(executable).open("rb") as handle:
+            if handle.read(4) != b"\x7fELF":
+                return None  # Cannot verify executable wrappers or other process layouts.
+    except OSError:
+        return None
+    before = _codex_binary_identity(executable)
+    if before is None:
+        return None
+    version = await _codex_cli_version_text(executable, require_success=True)
+    if version != "0.174.0" or _codex_binary_identity(executable) != before:
+        return None
+    return before
+
+
 @dataclass
 class CodexNativeAppServer:
     """
@@ -2625,6 +2649,7 @@ class CodexNativeAppServer:
     pinned_effort: str | None = None
     model_catalog_rows: list[_JsonObject] | None = None
     process_registry_tag: str | None = None
+    receipt_process: CodexReceiptProcessBinding | None = field(default=None, init=False)
     process_owner_lock: CodexNativeProcessOwnerLock | None = None
     codex_cli_version: tuple[int, int, int] | None = None
     trust_project: bool = False
@@ -2714,6 +2739,8 @@ class CodexNativeAppServer:
         proc_env = codex_app_server_diagnostic_env(
             {**self.env, "CODEX_HOME": str(self.codex_home)}
         )
+        self.receipt_process = None
+        receipt_identity = await _probe_native_turn_executable(executable, launch_args)
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
             self.proc = await asyncio.create_subprocess_exec(
@@ -2731,6 +2758,21 @@ class CodexNativeAppServer:
                 self.process_owner_lock.close()
                 self.process_owner_lock = None
             raise
+        if receipt_identity is not None:
+            import psutil
+
+            try:
+                binding = CodexReceiptProcessBinding(
+                    instance=self.process_registry_tag,
+                    executable=executable,
+                    identity=receipt_identity,
+                    pid=self.proc.pid,
+                    created_at=psutil.Process(self.proc.pid).create_time(),
+                )
+                if binding.is_live():
+                    self.receipt_process = binding
+            except (psutil.Error, OSError):
+                pass
         if self.process_owner_lock is not None:
             register_codex_native_process(
                 pid=self.proc.pid,
@@ -3356,6 +3398,7 @@ class CodexNativeAppServer:
                 self.proc = None
                 self.stderr_task = None
                 self.process_registry_tag = None
+                self.receipt_process = None
                 self.process_owner_lock = None
                 if diagnostics is not None:
                     diagnostics.finish()

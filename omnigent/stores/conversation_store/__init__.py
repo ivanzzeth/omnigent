@@ -589,17 +589,17 @@ class ConversationStore(ABC):
         return False
 
     def record_native_turn_user(
-        self, conversation_id: str, receipt: NativeTurnUserReceipt
+        self, conversation_id: str, receipt: NativeTurnUserReceipt, *, reporter_runner_id: str
     ) -> bool:
         """Record the original native user item after its successful durable append."""
-        del conversation_id, receipt
+        del conversation_id, receipt, reporter_runner_id
         return False
 
     def record_native_turn_terminal(
-        self, conversation_id: str, receipt: NativeTurnTerminalReceipt
+        self, conversation_id: str, receipt: NativeTurnTerminalReceipt, *, reporter_runner_id: str
     ) -> bool:
         """Record a verified terminal with its durably committed through-item."""
-        del conversation_id, receipt
+        del conversation_id, receipt, reporter_runner_id
         return False
 
     def list_pending_inputs_page(

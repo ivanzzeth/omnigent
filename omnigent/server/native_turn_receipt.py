@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 import uuid
 from typing import TYPE_CHECKING
+
+import httpx
 
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
@@ -23,7 +27,7 @@ if TYPE_CHECKING:
     from omnigent.stores.agent_store import AgentStore
 
 
-def supports_native_turn_receipt(
+def _has_native_turn_receipt_route(
     conversation: Conversation,
     *,
     host_registry: HostRegistry | None,
@@ -60,6 +64,74 @@ def supports_native_turn_receipt(
     )
 
 
+async def native_turn_receipt_instance(
+    conversation: Conversation,
+    *,
+    host_registry: HostRegistry | None,
+    runner_router: RunnerRouter | None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+) -> str | None:
+    """Query the original bound runner without cached status or creating a runtime."""
+    from omnigent.server.routes._sessions.orchestration import _RUNNER_STATUS_PROBE_TIMEOUT_S
+
+    if runner_router is None or not await asyncio.to_thread(
+        _has_native_turn_receipt_route,
+        conversation,
+        host_registry=host_registry,
+        runner_router=runner_router,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+    ):
+        return None
+    try:
+        async with asyncio.timeout(_RUNNER_STATUS_PROBE_TIMEOUT_S):
+            routed = await asyncio.to_thread(
+                runner_router.client_for_existing_conversation, conversation.id
+            )
+            if routed is None or routed.runner_id != conversation.runner_id:
+                return None
+            response = await routed.client.get(f"/v1/sessions/{conversation.id}")
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+    except (TimeoutError, OSError, OmnigentError, httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("id") != conversation.id:
+        return None
+    proof = payload.get("native_turn_receipt")
+    if not isinstance(proof, dict) or not conversation.external_session_id:
+        return None
+    instance = proof.get("instance")
+    if (
+        not isinstance(instance, str)
+        or re.fullmatch(r"[0-9a-f]{64}", instance) is None
+        or proof.get("thread_id") != conversation.external_session_id
+    ):
+        return None
+    return instance
+
+
+async def supports_native_turn_receipt(
+    conversation: Conversation,
+    *,
+    host_registry: HostRegistry | None,
+    runner_router: RunnerRouter | None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+) -> bool:
+    return (
+        await native_turn_receipt_instance(
+            conversation,
+            host_registry=host_registry,
+            runner_router=runner_router,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        is not None
+    )
+
+
 def source_item_id(session_id: str, source: str) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-external-item:{session_id}:{source}").hex
 
@@ -75,6 +147,8 @@ def commit_user_evidence(
     source_id: str,
     expected: NewConversationItem,
     item_id: str,
+    *,
+    reporter_runner_id: str,
 ) -> bool:
     prefix = f"{evidence.thread_id}:{evidence.turn_id}:"
     if (
@@ -104,11 +178,16 @@ def commit_user_evidence(
             item_id=item_id,
             response_id=response_id,
         ),
+        reporter_runner_id=reporter_runner_id,
     )
 
 
 def commit_terminal_evidence(
-    store: ConversationStore, session_id: str, evidence: NativeTurnTerminalEvidence
+    store: ConversationStore,
+    session_id: str,
+    evidence: NativeTurnTerminalEvidence,
+    *,
+    reporter_runner_id: str,
 ) -> bool:
     prefix = f"{evidence.thread_id}:{evidence.turn_id}:"
     sources = evidence.source_ids
@@ -155,4 +234,5 @@ def commit_terminal_evidence(
             outcome=evidence.outcome,
             through_item_id=ids[-1],
         ),
+        reporter_runner_id=reporter_runner_id,
     )
