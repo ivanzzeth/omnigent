@@ -1,4 +1,0 @@
-include packages/component_build.py
-include packages/__init__.py
-include packages/client_contract_modules.json
-recursive-include packages */modules.json */setup.py */pyproject.toml

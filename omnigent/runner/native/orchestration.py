@@ -94,7 +94,6 @@ from omnigent.native.native_coding_agents import (
 from omnigent.native.native_dispatch import resolve_hook
 from omnigent.pi_prompt import pi_prompt_args
 from omnigent.process_logging import process_log_reference
-from omnigent.protocol.execution_policy import NativeExecutionPolicy, execution_policy_for_session
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runner.memory_guidance import (
     claude_memory_import_note,
@@ -838,7 +837,6 @@ class _CodexNativeLaunchConfig:
     reasoning_effort: str | None = None
     bridge_id: str | None = None
     git_metadata_grant: GitMetadataGrant | None = None
-    execution_policy: NativeExecutionPolicy | None = None
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
@@ -1668,9 +1666,6 @@ async def _codex_native_launch_config(
     ):
         raise RuntimeError("Git metadata grant no longer matches the session binding")
     return _CodexNativeLaunchConfig(
-        execution_policy=execution_policy_for_session(
-            snapshot.get("execution_policy"), session_id
-        ),
         git_metadata_grant=grant,
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
@@ -6116,21 +6111,11 @@ async def _auto_create_codex_terminal(
     )
 
     write_mcp_bridge_config(bridge_dir)
-    from omnigent.harnesses.native_tool_startup import EPOCH_ENV, begin
-
-    policy = launch_config.execution_policy
-    startup_epoch = (
-        begin(bridge_dir, session_id, policy.tools.required)
-        if policy and policy.tools.required
-        else None
-    )
     # Codex snapshots MCP tools when loading a thread. Refresh the relay left
     # by a previous launch before app-server startup or thread/resume discovers it.
     if ensure_comment_relay is not None:
         await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
     mcp_overrides = codex_mcp_config_overrides(bridge_dir)
-    if startup_epoch:
-        mcp_overrides.append(f"mcp_servers.omnigent.env.{EPOCH_ENV}={json.dumps(startup_epoch)}")
 
     # Omnigent coordinates for the codex-native policy hook. The hook runs as a
     # separate subprocess that POSTs tool calls to /policies/evaluate, so

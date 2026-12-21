@@ -1667,7 +1667,6 @@ async def _send_hello(
     from omnigent.host.frames import (
         CAP_CODEX_SIDE_CHAT_RESUME,
         CAP_MCP_REGISTRY,
-        CAP_NATIVE_MCP_STARTUP,
         CAP_NATIVE_TASK_PERMISSIONS,
         CAP_TCP_EGRESS,
     )
@@ -1687,7 +1686,6 @@ async def _send_hello(
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
                     CAP_NATIVE_TASK_PERMISSIONS,
-                    CAP_NATIVE_MCP_STARTUP,
                     CAP_TCP_EGRESS,
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,

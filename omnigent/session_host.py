@@ -297,8 +297,8 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
         self, base_url: str, caller_headers: httpx.Headers, session_id: str
     ) -> str | None:
         """Resolve a session's host from authorized snapshots, following child inheritance."""
-        from omnigent.protocol.host_labels import REQUESTED_HOST_ID_LABEL_KEY
-        from omnigent.protocol.session_labels import (
+        from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+        from omnigent.stores.conversation_store import (
             SIDE_CHAT_LABEL_KEY,
             SIDE_CHAT_SOURCE_LABEL_KEY,
         )

@@ -452,7 +452,7 @@ def pid_is_recorded_daemon(
     import psutil
 
     if pid_alive is None:
-        from omnigent.host.paths import _pid_alive as pid_alive
+        from omnigent.host.local_server import _pid_alive as pid_alive
     if not pid_alive(record.pid):
         return False
     if record.started_at <= 0:

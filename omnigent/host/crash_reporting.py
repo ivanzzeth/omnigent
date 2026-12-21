@@ -174,7 +174,7 @@ def set_host_exit_context(*, daemon_target: str | None = None, host_id: str | No
 
 
 def _context_attrs() -> dict[str, object]:
-    from omnigent.protocol.url_redaction import redact_url
+    from omnigent.diagnostics import redact_url
 
     return {
         "host_id": _state.host_id,

@@ -9760,10 +9760,6 @@ def _handle_and_write_mcp_request(
         }
     try:
         _write_jsonrpc(response, stdout_lock, framed=framed)
-        if method == "tools/list" and "result" in response:
-            from omnigent.harnesses.native_tool_startup import record
-
-            record(bridge_dir, response["result"])
         if epoch and isinstance(relay_id, str) and relay_id == cursor_issue_relay_id(bridge_dir):
             result = response.get("result")
             listed = result.get("tools") if isinstance(result, dict) else None
@@ -9908,15 +9904,6 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
 
 def cursor_issue_relay_id(bridge_dir: Path, *, session_id: str | None = None) -> str | None:
     """Identify the existing relay if its active directory contains the issue tools."""
-    return required_tool_relay_id(
-        bridge_dir, session_id=session_id, required_tools=CURSOR_ISSUE_TOOLS
-    )
-
-
-def required_tool_relay_id(
-    bridge_dir: Path, *, required_tools: frozenset[str], session_id: str | None = None
-) -> str | None:
-    """Identify a live relay with the exact session and declared required tool surface."""
     relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
     if session_id is not None and (
         relay.get("session_id") != session_id or relay.get("pid") != os.getpid()
@@ -9925,7 +9912,10 @@ def required_tool_relay_id(
     pid, url, tools = relay.get("pid"), relay.get("url"), relay.get("tools")
     if not isinstance(pid, int) or not isinstance(url, str) or not isinstance(tools, list):
         return None
-    if not {str(tool.get("name")) for tool in tools if isinstance(tool, dict)} >= required_tools:
+    if (
+        not {str(tool.get("name")) for tool in tools if isinstance(tool, dict)}
+        >= CURSOR_ISSUE_TOOLS
+    ):
         return None
     from omnigent.inner._proc import process_alive
 
