@@ -248,6 +248,7 @@ class ManagedWorktree:
                 [
                     "status",
                     "--porcelain=v1",
+                    "-z",
                     "--untracked-files=all",
                     "--ignored",
                     "--ignore-submodules=none",
@@ -274,13 +275,18 @@ class ManagedWorktree:
                 "disk_exists": True,
                 "git_registered": True,
             }
-            if inspect:
-                return receipt
-            if receipt["state"] == "dirty":
+            if not inspect and receipt["state"] == "dirty":
                 raise WorktreeError("tracked, untracked, ignored or submodule content; preserved")
             head = _run_git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=str(target))
             if head.returncode:
                 raise WorktreeError("worktree commit is unknown; preserved")
+            if inspect:
+                # Git marks ignored entries with "!! ". They and clean gitlinks
+                # forbid removal, but are not uncommitted source changes.
+                workspace_clean = all(
+                    entry.startswith("!! ") for entry in dirty.stdout.split("\0") if entry
+                )
+                return {**receipt, "head": head.stdout.strip(), "workspace_clean": workspace_clean}
             recovery = (
                 "refs/lingxiao/recovery/" + self.identity["worktree_id"] + "/" + operation_id
             )
