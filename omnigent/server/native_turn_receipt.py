@@ -1,0 +1,158 @@
+"""Verify native receipt references with the original conversation store."""
+
+from __future__ import annotations
+
+import uuid
+from typing import TYPE_CHECKING
+
+from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.protocol.native_turn_receipt import (
+    NATIVE_TURN_RECEIPT_CAPABILITY,
+    NativeTurnTerminalEvidence,
+    NativeTurnTerminalReceipt,
+    NativeTurnUserEvidence,
+    NativeTurnUserReceipt,
+)
+from omnigent.stores.conversation_store import ConversationStore
+
+if TYPE_CHECKING:
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.agent_store import AgentStore
+
+
+def supports_native_turn_receipt(
+    conversation: Conversation,
+    *,
+    host_registry: HostRegistry | None,
+    runner_router: RunnerRouter | None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+) -> bool:
+    """Require the selected native harness and its connected Host and Runner."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _codex_side_chat_thread_id,
+        _is_native_terminal_session,
+        _resolve_harness,
+    )
+
+    if (
+        conversation.parent_conversation_id
+        or not conversation.runner_id
+        or not conversation.host_id
+        or host_registry is None
+        or runner_router is None
+        or _resolve_harness(conversation, agent_store=agent_store, agent_cache=agent_cache)
+        != "codex-native"
+        or not _is_native_terminal_session(conversation)
+        or _codex_side_chat_thread_id(conversation) is not None
+    ):
+        return False
+    host = host_registry.get(conversation.host_id)
+    return (
+        host is not None
+        and NATIVE_TURN_RECEIPT_CAPABILITY in host.hello.capabilities
+        and runner_router.runner_has_capability(
+            conversation.runner_id, NATIVE_TURN_RECEIPT_CAPABILITY
+        )
+    )
+
+
+def source_item_id(session_id: str, source: str) -> str:
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-external-item:{session_id}:{source}").hex
+
+
+def _unverified() -> OmnigentError:
+    return OmnigentError("native turn evidence is not confirmed", code=ErrorCode.CONFLICT)
+
+
+def commit_user_evidence(
+    store: ConversationStore,
+    session_id: str,
+    evidence: NativeTurnUserEvidence,
+    source_id: str,
+    expected: NewConversationItem,
+    item_id: str,
+) -> bool:
+    prefix = f"{evidence.thread_id}:{evidence.turn_id}:"
+    if (
+        not source_id.startswith(prefix)
+        or not source_id[len(prefix) :]
+        or item_id != source_item_id(session_id, source_id)
+    ):
+        raise _unverified()
+    item = store.get_item(session_id, item_id)
+    response_id = f"codex_{evidence.turn_id}"
+    if (
+        item is None
+        or item.response_id != response_id
+        or expected.response_id != response_id
+        or item.type != "message"
+        or not isinstance(item.data, MessageData)
+        or item.data.role != "user"
+        or item.status != "completed"
+        or item.data != expected.data
+    ):
+        raise _unverified()
+    return store.record_native_turn_user(
+        session_id,
+        NativeTurnUserReceipt(
+            **evidence.model_dump(),
+            source_id=source_id,
+            item_id=item_id,
+            response_id=response_id,
+        ),
+    )
+
+
+def commit_terminal_evidence(
+    store: ConversationStore, session_id: str, evidence: NativeTurnTerminalEvidence
+) -> bool:
+    prefix = f"{evidence.thread_id}:{evidence.turn_id}:"
+    sources = evidence.source_ids
+    if len(set(sources)) != len(sources) or any(
+        not s.startswith(prefix) or not s[len(prefix) :] for s in sources
+    ):
+        raise _unverified()
+    ids = [source_item_id(session_id, source) for source in sources]
+    response_id = f"codex_{evidence.turn_id}"
+    items = [store.get_item(session_id, item_id) for item_id in ids]
+    if any(
+        item is None or item.response_id != response_id or item.status != "completed"
+        for item in items
+    ):
+        raise _unverified()
+    user = items[0]
+    if (
+        user is None
+        or user.type != "message"
+        or not isinstance(user.data, MessageData)
+        or user.data.role != "user"
+    ):
+        raise _unverified()
+    if len(ids) > 1:
+        page = store.list_items(session_id, after=ids[0], before=ids[-1], limit=128, order="asc")
+        if (
+            page.has_more
+            or [item.id for item in page.data if item.response_id == response_id] != ids[1:-1]
+        ):
+            raise _unverified()
+    # The authoritative terminal lists the entire turn. Refuse a conflicting
+    # committed late item rather than silently moving the upper bound.
+    after = store.list_items(session_id, after=ids[-1], limit=128, order="asc")
+    if after.has_more or any(item.response_id == response_id for item in after.data):
+        raise _unverified()
+    return store.record_native_turn_terminal(
+        session_id,
+        NativeTurnTerminalReceipt(
+            client_id=evidence.client_id,
+            thread_id=evidence.thread_id,
+            turn_id=evidence.turn_id,
+            response_id=response_id,
+            item_id=ids[0],
+            outcome=evidence.outcome,
+            through_item_id=ids[-1],
+        ),
+    )

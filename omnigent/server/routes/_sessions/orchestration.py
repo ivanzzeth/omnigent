@@ -102,6 +102,7 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
+from omnigent.protocol.native_turn_receipt import NativeTurnDelivery
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -183,6 +184,7 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
+from omnigent.server.native_turn_receipt import supports_native_turn_receipt
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -3674,12 +3676,27 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
-        matched = pending_inputs.resolve_matching_text(
-            session_id,
-            text,
-            hold=True,
-            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+        user_evidence = body.data.get("native_turn_user")
+        client_id = user_evidence.get("client_id") if isinstance(user_evidence, dict) else None
+        strict_receipt = (
+            isinstance(client_id, str)
+            and await asyncio.to_thread(
+                conversation_store.native_turn_receipt_required,
+                session_id,
+                delivery_attempt_id=client_id,
+            )
+            is True
         )
+        if strict_receipt:
+            matched = pending_inputs.hold_delivery_attempt(session_id, client_id)
+        else:
+            matched = pending_inputs.resolve_matching_text(
+                session_id,
+                text,
+                hold=True,
+                claude_commands=native_agent is not None
+                and native_agent.harness == "claude-native",
+            )
         drained = matched.matched
         match_method = matched.match_method
         if agent_message_candidate:
@@ -3699,7 +3716,12 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        if (
+            drained is None
+            and not strict_receipt
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
@@ -9498,6 +9520,19 @@ async def _dispatch_session_event_to_runner_impl(
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+    stable_id = body.data.get("stable_id")
+    receipt_required = (
+        body.type == "message"
+        and isinstance(stable_id, str)
+        and await asyncio.to_thread(
+            conversation_store.native_turn_receipt_required, session_id, stable_id
+        )
+        is True
+    )
+    if receipt_required and not _is_native_terminal_session(conv):
+        raise OmnigentError(
+            "native turn receipt requires a native terminal", code=ErrorCode.CONFLICT
+        )
     if body.type == "message":
         disconnect_outcome.note_user_turn(conv.id)
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
@@ -9622,6 +9657,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                **({"native_turn_receipt_required": True} if receipt_required else {}),
             )
             if queues_message
             else None
@@ -9760,6 +9796,43 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
+            if receipt_required:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if (
+                    native_harness != "codex-native"
+                    or not pending_id
+                    or current is None
+                    or current.runner_id != conv.runner_id
+                    or current.host_id != conv.host_id
+                    or not await asyncio.to_thread(
+                        supports_native_turn_receipt,
+                        current,
+                        host_registry=host_registry,
+                        runner_router=runner_router,
+                    )
+                ):
+                    if pending_id is not None:
+                        pending_inputs.resolve(session_id, pending_id)
+                    raise OmnigentError("native turn receipt unavailable", code=ErrorCode.CONFLICT)
+                try:
+                    delivery = NativeTurnDelivery.model_validate(
+                        {
+                            "input_id": stable_id,
+                            "pending_id": pending_id,
+                            "delivery_attempt_id": input_delivery.get("delivery_attempt_id"),
+                        }
+                    )
+                    if not await asyncio.to_thread(
+                        conversation_store.reserve_native_turn_delivery, session_id, delivery
+                    ):
+                        raise OmnigentError(
+                            "native turn delivery already reserved or unavailable",
+                            code=ErrorCode.CONFLICT,
+                        )
+                except BaseException:
+                    pending_inputs.resolve(session_id, pending_id)
+                    raise
+                input_delivery["native_turn_receipt_version"] = 1
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             await _forward_native_terminal_message(

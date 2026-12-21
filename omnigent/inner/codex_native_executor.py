@@ -397,6 +397,10 @@ async def _native_delivery_request(
 ) -> CodexMessage | None:
     """Reconnect once after an authoritative refusal; never retry socket loss."""
     _require_codex_binding(bridge_dir, state)
+    if current_input_attributes().get("native_turn_receipt_version") == 1:
+        return await _native_delivery_request_once(
+            client, method, params, state, bridge_dir=bridge_dir
+        )
     try:
         return await _native_delivery_request_once(
             client, method, params, state, bridge_dir=bridge_dir
@@ -503,6 +507,17 @@ async def _native_delivery_request_once(
     bridge_dir: Path,
 ) -> CodexMessage | None:
     """Pair each RPC attempt with its result; ``None`` means a receipt confirmed a lost reply."""
+    if (
+        current_input_attributes().get("native_turn_receipt_version") == 1
+        and method != "turn/start"
+    ):
+        raise _CodexNativeInputUndelivered(
+            CodexStartupFailure(
+                message="Native turn receipt requires an independent Codex turn",
+                remediation="Wait for the active turn to complete.",
+            ),
+            preserve_session=True,
+        )
     attempt_id = uuid.uuid4().hex
     stage = _DELIVERY_STAGES[method]
     expected = params.get("expectedTurnId") if method == "turn/steer" else None
@@ -923,6 +938,22 @@ async def _inject_codex_turn(
     settings_overrides: Mapping[str, object],
 ) -> NativeTurnAcceptance | None:
     """Retain input while a standalone shell or explicitly refused compaction settles."""
+    if current_input_attributes().get("native_turn_receipt_version") == 1:
+        if state.active_turn_id is not None:
+            raise _CodexNativeInputUndelivered(
+                CodexStartupFailure(
+                    message="Native turn receipt requires an independent Codex turn",
+                    remediation="Wait for the active turn to complete.",
+                ),
+                preserve_session=True,
+            )
+        return await _start_codex_turn(
+            client,
+            bridge_dir=bridge_dir,
+            state=state,
+            input_items=input_items,
+            settings_overrides=settings_overrides,
+        )
     state = await _wait_for_shell_completion(client, bridge_dir, state)
     try:
         return await _inject_codex_turn_once(
