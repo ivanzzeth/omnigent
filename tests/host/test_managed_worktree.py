@@ -57,6 +57,28 @@ def operate(managed, *, inspect=False, operation=None):
     )
 
 
+def test_inspection_returns_actual_worktree_commit_without_writing_refs(managed):
+    path = Path(managed.load()["path"])
+    _git(path, "commit", "--allow-empty", "-qm", "only in linked worktree")
+    expected = _run_git(["rev-parse", "HEAD"], cwd=str(path)).stdout.strip()
+    assert expected != _run_git(["rev-parse", "HEAD"], cwd=str(managed.source)).stdout.strip()
+    before = _run_git(["show-ref"], cwd=str(path)).stdout
+    record = managed.record.read_bytes()
+    receipt = operate(managed, inspect=True)
+    assert receipt["head"] == expected
+    assert receipt["state"] == "clean" and receipt["workspace_clean"] is True
+    assert _run_git(["show-ref"], cwd=str(path)).stdout == before
+    assert managed.record.read_bytes() == record
+
+
+def test_inspection_preserves_tree_when_head_is_unknown(managed):
+    path = Path(managed.load()["path"])
+    _git(path, "checkout", "--orphan", "unborn")
+    with pytest.raises(WorktreeError, match="commit is unknown"):
+        operate(managed, inspect=True)
+    assert path.is_dir() and (path / "tracked").read_text() == "initial"
+
+
 def test_clean_detached_delete_receipt_recovery_and_restore(managed):
     path = Path(managed.load()["path"])
     _git(path, "checkout", "--detach")
@@ -86,7 +108,9 @@ def test_clean_detached_delete_receipt_recovery_and_restore(managed):
 def test_dirty_and_ignored_are_preserved(managed, name):
     path = Path(managed.load()["path"])
     (path / name).write_text("must survive")
-    assert operate(managed, inspect=True)["state"] == "dirty"
+    receipt = operate(managed, inspect=True)
+    assert receipt["state"] == "dirty"
+    assert receipt["workspace_clean"] is (name == "cache")
     with pytest.raises(WorktreeError, match="content"):
         operate(managed)
     assert (path / name).read_text() == "must survive"
@@ -131,8 +155,9 @@ def test_use_lock_cross_process_and_unknown_occupancy(managed):
         "except Timeout: sys.exit(0)"
     )
     assert subprocess.run([sys.executable, "-c", script, str(managed.lock_path)]).returncode == 0
-    with pytest.raises(WorktreeError, match=r"busy|occupancy"):
-        operate(managed)
+    for inspect in (True, False):
+        with pytest.raises(WorktreeError, match=r"busy|occupancy"):
+            operate(managed, inspect=inspect)
     with pytest.raises(WorktreeError, match=r"busy|occupancy"):
         managed.create(
             repo_path=str(managed.source),
@@ -263,6 +288,10 @@ async def test_original_host_create_inspect_remove_handlers(managed):
     )
     inspected = await host._handle_remove_worktree(frame)
     assert inspected.receipt["state"] == "clean"
+    assert (
+        inspected.receipt["head"]
+        == _run_git(["rev-parse", "HEAD"], cwd=created.worktree_path).stdout.strip()
+    )
     frame.inspect = False
     removed = await host._handle_remove_worktree(frame)
     assert removed.receipt["disk_exists"] is False
@@ -279,7 +308,16 @@ def test_submodule_ignored_content_preserved(managed, tmp_path):
     _git(child, "commit", "-qm", "child")
     _git(path, "-c", "protocol.file.allow=always", "submodule", "add", str(child), "sub")
     _git(path, "commit", "-qam", "submodule")
+    receipt = operate(managed, inspect=True)
+    assert receipt["state"] == "dirty" and receipt["workspace_clean"] is True
     (path / "sub/secret-cache").write_text("retain")
+    assert operate(managed, inspect=True)["workspace_clean"] is True
+    (path / "sub/unknown").write_text("untracked")
+    assert operate(managed, inspect=True)["workspace_clean"] is False
+    (path / "sub/unknown").unlink()
+    (path / "sub/.gitignore").write_text("local change")
+    assert operate(managed, inspect=True)["workspace_clean"] is False
+    (path / "sub/.gitignore").write_text("secret-cache\n")
     with pytest.raises(WorktreeError, match="content"):
         operate(managed)
     assert (path / "sub/secret-cache").read_text() == "retain"
