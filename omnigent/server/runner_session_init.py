@@ -251,11 +251,7 @@ class RunnerSessionInitializer:
             )
         timeout = preparation_timeout(conversation.preparation_binding, timeout)
         connection = self._registry.get(runner_id)
-        if (
-            conversation.terminal_launch_args
-            or conversation.git_metadata_grant
-            or (conversation.execution_policy and conversation.execution_policy.tools.required)
-        ):
+        if conversation.terminal_launch_args or conversation.git_metadata_grant:
             from omnigent.server.native_permissions_compatibility import (
                 require_session_native_permissions_support,
             )

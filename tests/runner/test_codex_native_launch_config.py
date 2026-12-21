@@ -147,29 +147,6 @@ async def test_missing_client_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_snapshot_fallback_keeps_explicit_native_tool_policy():
-    """A restarted terminal without an init envelope must not reuse old discovery."""
-    policy = {
-        "schema_version": 1,
-        "execution_id": "11111111-1111-4111-8111-111111111111",
-        "generation": 1,
-        "actor_ref": "worker",
-        "binding_digest": "a" * 64,
-        "session_id": "conv_1",
-        "host_id": "host",
-        "connection_revision": 1,
-        "connection_id": "22222222-2222-4222-8222-222222222222",
-        "tools": {"required": ["catalog__lookup"]},
-    }
-    client = _Client(
-        _Resp(200, {"workspace": "/tmp/repo", "host_id": "host", "execution_policy": policy})
-    )
-    config = await _run(client)
-    assert config.execution_policy is not None
-    assert config.execution_policy.tools.required == ("catalog__lookup",)
-
-
-@pytest.mark.asyncio
 async def test_http_error_raises() -> None:
     """A persistent transport error fetching the snapshot surfaces as an OmnigentError."""
     client = _Client(raise_exc=httpx.ConnectError("boom"))

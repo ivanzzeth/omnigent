@@ -78,7 +78,7 @@ _RUNNER_THREADPOOL_MAX_WORKERS_ENV_VAR = "OMNIGENT_RUNNER_THREADPOOL_MAX_WORKERS
 _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
 # Re-mint a delegated runner's owner JWT this many seconds before it
 # expires, so a live session's HTTP callbacks never present an expired
-# token. Shorter issued lifetimes use a smaller proportional margin.
+# token. Well under the server-side token TTL.
 _MANAGED_MINT_REFRESH_SKEW_S = 300.0
 _logger = logging.getLogger(__name__)
 
@@ -1044,7 +1044,6 @@ class _ManagedMintTokenFactory:
         self._proxy_bearer = proxy_bearer
         self._cached_token: str | None = None
         self._cached_expires_at = 0.0
-        self._cached_refresh_skew_s = _MANAGED_MINT_REFRESH_SKEW_S
         # Serializes mint/latch state across concurrent callbacks so a
         # decline reset and a re-mint cannot interleave into duplicate
         # mints or a declined-latch alongside a freshly cached token.
@@ -1085,7 +1084,7 @@ class _ManagedMintTokenFactory:
         now = time.time()
         if (
             self._cached_token is not None
-            and now < self._cached_expires_at - self._cached_refresh_skew_s
+            and now < self._cached_expires_at - _MANAGED_MINT_REFRESH_SKEW_S
         ):
             return self._cached_token
         try:
@@ -1113,7 +1112,7 @@ class _ManagedMintTokenFactory:
                     self.declined = True
                     self.declined_by_server_error = response.is_server_error
                     return None
-                return self._still_valid_cached_token(time.time())
+                return self._still_valid_cached_token(now)
             if response.status_code in (401, 403):
                 if self._proxy_bearer is None:
                     # A successful mint would have promoted a bearer, so
@@ -1126,24 +1125,18 @@ class _ManagedMintTokenFactory:
                 # no still-valid cache left the mint loop cannot renew itself:
                 # latch proxy_auth_failed so the caller re-resolves SDK/OIDC
                 # instead of failing closed on every callback.
-                cached = self._still_valid_cached_token(time.time())
+                cached = self._still_valid_cached_token(now)
                 if cached is None:
                     self.proxy_auth_failed = True
                 return cached
-            return self._still_valid_cached_token(time.time())
+            return self._still_valid_cached_token(now)
         except (httpx.HTTPError, ValueError, KeyError, OSError):
             # Transient mint failure: keep serving the cached token while
             # it is still valid; otherwise report "no token" and let the
             # tunnel's / HTTP client's on-401 retry drive the next mint.
-            return self._still_valid_cached_token(time.time())
-        received_at = time.time()
-        if expires_at <= received_at:
-            return self._still_valid_cached_token(received_at)
+            return self._still_valid_cached_token(now)
         self._cached_token = token
         self._cached_expires_at = expires_at
-        self._cached_refresh_skew_s = min(
-            _MANAGED_MINT_REFRESH_SKEW_S, (expires_at - received_at) / 5
-        )
         # Promote the minted JWT to proxy bearer so subsequent refreshes
         # through the Apps proxy are authenticated with a valid credential.
         self._proxy_bearer = token

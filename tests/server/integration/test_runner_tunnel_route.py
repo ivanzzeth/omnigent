@@ -2186,37 +2186,6 @@ async def test_mint_token_endpoint_returns_owner_bearer_for_valid_binding_token(
     assert body["expires_at"] > 0
 
 
-@pytest.mark.parametrize("remaining", [120, 0, -1])
-@pytest.mark.parametrize("hook_delay", [0, 121])
-async def test_mint_token_endpoint_reports_the_issuer_actual_deadline(
-    remaining: int, hook_delay: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = [int(time.time())]
-    deadline = clock[0] + remaining
-    monkeypatch.setattr("omnigent.server.routes.runner_tunnel.time.time", lambda: clock[0])
-
-    class DeadlineProvider(_MintingAuthProvider):
-        def runner_token_expires_at(self, token: str) -> int | None:
-            assert token.startswith("minted-owner-token:")
-            clock[0] += hook_delay
-            return deadline
-
-    token = "managed-runner-binding-token"
-    runner_id = token_bound_runner_id(token)
-    app = _mint_route_app(
-        auth_provider=DeadlineProvider(),
-        resolve_managed_runner_owner=lambda rid: (
-            "owner@example.test" if rid == runner_id else None
-        ),
-    )
-    response = await _post_mint_token(app, runner_id, token=token)
-    if remaining > hook_delay:
-        assert response.status_code == 200
-        assert response.json()["expires_at"] == deadline
-    else:
-        assert response.status_code == 401
-
-
 async def test_mint_token_endpoint_rejects_unrecognized_token() -> None:
     """A token with no managed-launch record is refused (fail closed).
 

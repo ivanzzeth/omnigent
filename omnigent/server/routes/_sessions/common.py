@@ -1126,9 +1126,6 @@ def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """
     global _server_host_registry
     _server_host_registry = host_registry
-    from omnigent.runtime import set_gateway_inference_lookup
-
-    set_gateway_inference_lookup(host_registry.gateway_inference if host_registry else None)
 
 
 def get_server_host_registry() -> HostRegistry | None:

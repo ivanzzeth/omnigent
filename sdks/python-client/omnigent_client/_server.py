@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import pathlib
 import signal
@@ -87,11 +86,6 @@ class LocalServer:
 
     def _start(self) -> None:
         """Launch the server subprocess."""
-        if importlib.util.find_spec("omnigent.cli") is None:
-            raise RuntimeError(
-                "LocalServer requires the optional omnigent product installation; "
-                "the client SDK contains no server"
-            )
         self._tmpdir = tempfile.mkdtemp(prefix="omnigent-client-")
         db_uri = f"sqlite:///{self._tmpdir}/chat.db"
         art_loc = f"{self._tmpdir}/artifacts"

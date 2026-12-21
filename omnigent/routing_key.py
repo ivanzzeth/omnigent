@@ -34,7 +34,7 @@ def client_routing_key() -> str:
 
 def _key_path() -> Path:
     # Late import: local_server pulls in server modules.
-    from omnigent.host.paths import _local_data_dir
+    from omnigent.host.local_server import _local_data_dir
 
     return _local_data_dir() / "routing_key"
 

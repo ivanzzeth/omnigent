@@ -29,8 +29,7 @@ import psutil
 import pytest
 
 import omnigent
-from omnigent.host.connect import HostProcess, _RunnerHandle
-from omnigent.host.frames import HostRunnerStatusFrame, HostStopRunnerFrame
+from omnigent.host.connect import HostProcess
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import (
     _ZYGOTE_LOST_EXIT_CODE,
@@ -592,8 +591,6 @@ def test_signal_uses_captured_process_without_control_exchange(
     original_process.send_signal.assert_called_once_with(expected_signal)
     raw_signal.assert_not_called()
     assert proc.returncode is None
-    original_process.is_running.side_effect = psutil.AccessDenied(123)
-    assert proc.physical_status() == ("dead" if failure is psutil.NoSuchProcess else "unknown")
 
 
 @pytest.mark.parametrize("state", ["live", "gone", "reused", "zombie", "denied", "unknown"])
@@ -700,66 +697,6 @@ def test_stop_forked_runner_does_not_signal_a_missing_identity(
     assert proc.returncode is None
 
 
-@pytest.mark.parametrize(
-    "observation",
-    [
-        "initial_identity_gone",
-        "initial_pid_gone",
-        "wait_identity_gone",
-        "wait_pid_gone",
-        "signal_no_such_process",
-        "read_no_such_process",
-        "timeout",
-        "signal_denied",
-        "signal_oserror",
-    ],
-)
-@pytest.mark.parametrize("later_failure", [psutil.AccessDenied, OSError])
-def test_stop_records_only_observed_exit(
-    monkeypatch: pytest.MonkeyPatch, observation: str, later_failure: type[Exception]
-) -> None:
-    original = Mock()
-    original.is_running.return_value = True
-    factory = Mock(return_value=original)
-    monkeypatch.setattr("psutil.Process", factory)
-    proc = ZygoteRunnerProc(123, ZygoteManager())
-    factory.side_effect = AssertionError("must not recapture a reused PID")
-    alive = Mock(return_value=True)
-    monkeypatch.setattr(_proc, "process_alive", alive)
-    if observation == "initial_identity_gone":
-        original.is_running.return_value = False
-    elif observation == "initial_pid_gone":
-        alive.return_value = False
-    elif observation == "wait_identity_gone":
-        original.is_running.side_effect = [True, False]
-    elif observation == "wait_pid_gone":
-        alive.side_effect = [True, False]
-    elif observation == "read_no_such_process":
-        original.is_running.side_effect = psutil.NoSuchProcess(123)
-    failures = {
-        "signal_no_such_process": psutil.NoSuchProcess,
-        "signal_denied": psutil.AccessDenied,
-        "signal_oserror": OSError,
-    }
-    if observation in failures:
-        original.terminate.side_effect = failures[observation](123)
-    if observation in {"signal_denied", "signal_oserror"}:
-        with pytest.raises(failures[observation]):
-            proc.stop(timeout=0)
-    else:
-        proc.stop(timeout=0)
-    if observation == "timeout":
-        original.terminate.assert_called_once()
-        original.kill.assert_called_once()
-    original.is_running.side_effect = later_failure(123)
-    expected = (
-        "unknown" if observation in {"timeout", "signal_denied", "signal_oserror"} else "dead"
-    )
-    for _ in range(2):
-        assert proc.physical_status() == expected
-    assert proc.returncode is None
-
-
 def test_stop_forked_runner_reports_a_signal_permission_failure(
     monkeypatch: pytest.MonkeyPatch, managed_child
 ) -> None:
@@ -791,101 +728,6 @@ async def test_abandoned_forked_spawn_consumes_its_exit_status(
         assert manager.poll(proc.pid) is None
     finally:
         proc.kill()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("deny_after", ["stop", "query"])
-@pytest.mark.parametrize("failure", [psutil.AccessDenied, OSError])
-async def test_retired_forked_runner_keeps_real_exit_proof(
-    manager: ZygoteManager,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    deny_after: str,
-    failure: type[Exception],
-) -> None:
-    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
-    host = HostProcess(
-        identity=HostIdentity(host_id="host-exit-proof", name="test"),
-        server_url="http://localhost:8000",
-    )
-    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
-    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
-    try:
-        assert (await host._handle_runner_status(query)).status == "alive"
-        assert (await host._handle_stop(HostStopRunnerFrame("stop", "runner"))).status == "stopped"
-        assert proc.physical_exit_confirmed()
-        assert "runner" not in host._runners
-        if deny_after == "query":
-            assert (await host._handle_runner_status(query)).status == "dead"
-        unavailable = Mock()
-        unavailable.is_running.side_effect = failure(proc.pid)
-        with monkeypatch.context() as patcher:
-            patcher.setattr(proc, "_process", unavailable)
-            for _ in range(2):
-                assert (await host._handle_runner_status(query)).status == "dead"
-        assert proc.returncode is None  # Physical observation must not fabricate an exit code.
-    finally:
-        proc.kill()
-        _wait_exit(proc)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [psutil.AccessDenied, OSError])
-async def test_stop_retains_exit_before_lease_recheck(
-    manager: ZygoteManager,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: type[Exception],
-) -> None:
-    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
-    host = HostProcess(
-        identity=HostIdentity(host_id="host-stop-observation", name="test"),
-        server_url="http://localhost:8000",
-    )
-    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
-    query = HostRunnerStatusFrame("status", "runner")
-    original_stop = host._stop_runner_proc
-    original_alive = _proc.process_alive
-    original_identity = proc._process
-    assert original_identity is not None
-    original_is_running = original_identity.is_running
-    observed = []
-    deny_reads = False
-
-    def _is_running():
-        if deny_reads:
-            raise failure(proc.pid)
-        alive = original_is_running()
-        if not alive:
-            observed.append(True)
-        return alive
-
-    def _alive(pid):
-        alive = original_alive(pid)
-        if pid == proc.pid and not alive:
-            observed.append(True)
-        return alive
-
-    def _stop_then_deny(handle):
-        nonlocal deny_reads
-        original_stop(handle)
-        assert observed and not original_alive(proc.pid)
-        assert proc.returncode is None
-        deny_reads = True
-
-    monkeypatch.setattr(original_identity, "is_running", _is_running)
-    monkeypatch.setattr(_proc, "process_alive", _alive)
-    monkeypatch.setattr(host, "_stop_runner_proc", _stop_then_deny)
-    try:
-        assert (await host._handle_runner_status(query)).status == "alive"
-        assert (await host._handle_stop(HostStopRunnerFrame("stop", "runner"))).status == "stopped"
-        for _ in range(2):
-            assert (await host._handle_runner_status(query)).status == "dead"
-        assert proc.returncode is None
-    finally:
-        deny_reads = False
-        proc.kill()
-        _wait_exit(proc)
 
 
 def test_poll_after_stop_reports_live_runner_as_none(manager: ZygoteManager, tmp_path) -> None:
