@@ -1456,8 +1456,11 @@ class SessionsNamespace:
             session_url(self._base, session_id, "events"),
             json=event,
             headers=headers,
+            follow_redirects=False if turn_receipt_version == 1 else httpx.USE_CLIENT_DEFAULT,
         )
         raise_for_status(resp.status_code, response_body(resp))
+        if turn_receipt_version == 1 and resp.status_code != 202:
+            raise OmnigentError("turn receipt input requires HTTP 202", resp.status_code)
         return require_json_object(resp, "POST /v1/sessions/{session_id}/events")
 
     async def resolve_elicitation(
