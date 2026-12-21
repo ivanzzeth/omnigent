@@ -6861,6 +6861,7 @@ async def _codex_discover_thread_and_forward(
     )
     from omnigent.runner._entry import (
         _make_auth_token_factory,
+        _runner_tunnel_binding_token_from_env,
         _RunnerDatabricksAuth,
     )
 
@@ -7166,6 +7167,13 @@ async def _codex_discover_thread_and_forward(
                 exc_info=True,
             )
 
+        # Keep callback authority on the runner's own HTTP client. The native
+        # app-server and model subprocess do not receive this binding header.
+        from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+        binding_token = _runner_tunnel_binding_token_from_env()
+        if binding_token:
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
         await supervise_forwarder(
             base_url=server_url,
             headers=headers,
@@ -7253,6 +7261,7 @@ async def _codex_forward_known_thread(
     from omnigent.harnesses.codex_native.forwarder import supervise_forwarder
     from omnigent.runner._entry import (
         _make_auth_token_factory,
+        _runner_tunnel_binding_token_from_env,
         _RunnerDatabricksAuth,
     )
 
@@ -7262,6 +7271,13 @@ async def _codex_forward_known_thread(
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
         headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        # Keep callback authority on the runner's own HTTP client. The native
+        # app-server and model subprocess do not receive this binding header.
+        from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+        binding_token = _runner_tunnel_binding_token_from_env()
+        if binding_token:
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
         await supervise_forwarder(
             base_url=server_url,
             headers=headers,

@@ -254,6 +254,7 @@ class DrainedInput:
     uncertain: bool = False
     created_at: float | None = None
     retired: bool = False
+    native_turn_receipt_required: bool = False
 
 
 @dataclass
@@ -332,6 +333,7 @@ class _Entry:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     retired: bool = False
+    native_turn_receipt_required: bool = False
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -411,6 +413,7 @@ def record(
     stable_id: str | None = None,
     *,
     background_titles_enabled: bool = True,
+    native_turn_receipt_required: bool = False,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -457,6 +460,7 @@ def record(
             created_by=created_by,
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
+            native_turn_receipt_required=native_turn_receipt_required,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -686,6 +690,22 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         return _drained_input(entry) if entry is not None else None
 
 
+def hold_delivery_attempt(conversation_id: str, attempt_id: str) -> MatchedDrain:
+    """Hold only an exact native clientId match, leaving every other input intact."""
+    with _lock:
+        _evict_stale_locked(conversation_id, _now())
+        matching = [
+            entry
+            for entry in _pending.get(conversation_id, {}).values()
+            if entry.delivery_attempt_id == attempt_id and not entry.held
+        ]
+        if len(matching) != 1:
+            return MatchedDrain(None, [])
+        entry = matching[0]
+        entry.held = True
+        return MatchedDrain(_drained_input(entry), [], match_method="native_client_id")
+
+
 def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput | None:
     """
     Drain the oldest pending entry (FIFO) and return it.
@@ -728,7 +748,9 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
             (
                 pid
                 for pid, entry in _active_entries(entries, now)
-                if not entry.held and not entry.interrupted
+                if not entry.held
+                and not entry.interrupted
+                and not entry.native_turn_receipt_required
             ),
             None,
         )
@@ -847,6 +869,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
             else _now()
         ),
         retired=drained.retired,
+        native_turn_receipt_required=drained.native_turn_receipt_required,
     )
     with _lock:
         entries = _pending.get(conversation_id, {})
@@ -938,7 +961,11 @@ def resolve_matching_text(
         ):
             # Held matches still own their mirrors while persistence is in progress.
             candidates = [(pid, entry) for pid, entry in candidates if not entry.retired]
-        ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
+        ordered = [
+            (pid, entry)
+            for pid, entry in candidates
+            if not entry.held and not entry.native_turn_receipt_required
+        ]
         texts = [
             _shell_command_text(entry.content)
             if shell_command
@@ -1090,6 +1117,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         lifecycle_response_id=entry.lifecycle_response_id,
         created_at=entry.created_at,
         retired=entry.retired,
+        native_turn_receipt_required=entry.native_turn_receipt_required,
     )
 
 

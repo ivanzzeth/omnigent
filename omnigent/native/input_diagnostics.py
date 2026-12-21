@@ -13,7 +13,7 @@ _IDENTIFIERS = {
     "pending_id": re.compile(r"pending_[0-9a-f]{32}"),
     "delivery_attempt_id": re.compile(r"[0-9a-f]{32}"),
 }
-INPUT_FIELDS = frozenset((*_IDENTIFIERS, "input_enqueued_at_ms"))
+INPUT_FIELDS = frozenset((*_IDENTIFIERS, "input_enqueued_at_ms", "native_turn_receipt_version"))
 _DETAIL_IDS = frozenset(
     {
         "response_id",
@@ -61,6 +61,11 @@ def input_attributes(source: Mapping[str, object] | None) -> dict[str, str | int
         value = source.get(key)
         if isinstance(value, str) and pattern.fullmatch(value):
             attrs[key] = value
+    if (
+        type(source.get("native_turn_receipt_version")) is int
+        and source["native_turn_receipt_version"] == 1
+    ):
+        attrs["native_turn_receipt_version"] = 1
     enqueued_at = source.get("input_enqueued_at_ms")
     if (
         isinstance(enqueued_at, int)

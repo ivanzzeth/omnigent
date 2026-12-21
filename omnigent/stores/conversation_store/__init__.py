@@ -16,6 +16,11 @@ from omnigent.entities import (
     PagedList,
 )
 from omnigent.entities.conversation import GitMetadataGrant
+from omnigent.protocol.native_turn_receipt import (
+    NativeTurnDelivery,
+    NativeTurnTerminalReceipt,
+    NativeTurnUserReceipt,
+)
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -562,6 +567,40 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    def native_turn_receipt_required(
+        self,
+        conversation_id: str,
+        input_id: str | None = None,
+        *,
+        delivery_attempt_id: str | None = None,
+    ) -> bool:
+        """Whether the authoritative input reservation requires a native receipt."""
+        del conversation_id
+        if (input_id is None) == (delivery_attempt_id is None):
+            raise ValueError("exactly one native receipt input identifier is required")
+        return False
+
+    def reserve_native_turn_delivery(
+        self, conversation_id: str, receipt: NativeTurnDelivery
+    ) -> bool:
+        """Commit the first actual delivery identity; repeats must not permit re-dispatch."""
+        del conversation_id, receipt
+        return False
+
+    def record_native_turn_user(
+        self, conversation_id: str, receipt: NativeTurnUserReceipt
+    ) -> bool:
+        """Record the original native user item after its successful durable append."""
+        del conversation_id, receipt
+        return False
+
+    def record_native_turn_terminal(
+        self, conversation_id: str, receipt: NativeTurnTerminalReceipt
+    ) -> bool:
+        """Record a verified terminal with its durably committed through-item."""
+        del conversation_id, receipt
+        return False
 
     def list_pending_inputs_page(
         self,
