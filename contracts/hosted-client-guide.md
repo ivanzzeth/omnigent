@@ -14,10 +14,10 @@ With Python 3.12 and uv installed:
 ```sh
 uv venv --python 3.12 ./client-env
 uv pip install --python ./client-env/bin/python \
-  ./wheels/omnigent_protocol-0.24.0.post1-py3-none-any.whl \
-  ./wheels/omnigent_client-0.24.0.post1-py3-none-any.whl \
-  ./wheels/omnigent_runtime-0.24.0.post1-py3-none-any.whl \
-  ./wheels/omnigent_host_client-0.24.0.post1-py3-none-any.whl
+  ./wheels/omnigent_protocol-0.24.0.post2-py3-none-any.whl \
+  ./wheels/omnigent_client-0.24.0.post2-py3-none-any.whl \
+  ./wheels/omnigent_runtime-0.24.0.post2-py3-none-any.whl \
+  ./wheels/omnigent_host_client-0.24.0.post2-py3-none-any.whl
 ```
 
 No private wheel or complete `omnigent` server package is required. If you want
