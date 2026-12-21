@@ -1669,6 +1669,7 @@ async def _send_hello(
         CAP_MCP_REGISTRY,
         CAP_NATIVE_MCP_STARTUP,
         CAP_NATIVE_TASK_PERMISSIONS,
+        CAP_NATIVE_TURN_RECEIPT,
         CAP_TCP_EGRESS,
     )
     from omnigent.inner.native_attachments import (
@@ -1688,6 +1689,7 @@ async def _send_hello(
                     CAP_MCP_REGISTRY,
                     CAP_NATIVE_TASK_PERMISSIONS,
                     CAP_NATIVE_MCP_STARTUP,
+                    CAP_NATIVE_TURN_RECEIPT,
                     CAP_TCP_EGRESS,
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,

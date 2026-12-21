@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+from pydantic import ValidationError
 
 from omnigent.codex_approval_modes import codex_permission_preset_from_thread_settings
 from omnigent.debug_logging import debug_event
@@ -90,6 +91,10 @@ from omnigent.native._native_supersession import (
     unfiled_clear_replacement_body,
 )
 from omnigent.process_logging import log_info_once
+from omnigent.protocol.native_turn_receipt import (
+    NativeTurnTerminalEvidence,
+    NativeTurnUserEvidence,
+)
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
@@ -759,6 +764,7 @@ class _CodexForwarderState:
     approval_preset: str | None = None
     posted_approval_preset: str | None = None
     parent_session_id: str | None = None
+    receipt_turn: NativeTurnUserEvidence | None = None
     codex_client: CodexAppServerClient | None = None
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
@@ -5689,6 +5695,88 @@ async def _handle_completed_event(
     )
 
 
+async def _read_native_terminal_evidence(
+    codex_client: CodexAppServerClient,
+    bridge_dir: Path,
+    params: _JsonObject,
+    forwarder_state: _CodexForwarderState,
+) -> NativeTurnTerminalEvidence | None:
+    """Read the real terminal turn; supply all and only its supported durable source IDs."""
+    user = forwarder_state.receipt_turn
+    state = read_bridge_state(bridge_dir)
+    if (
+        user is None
+        or state is None
+        or state.thread_id != user.thread_id
+        or _thread_id_from_params(params) != user.thread_id
+        or _terminal_turn_id_from_params(params) != user.turn_id
+    ):
+        return None
+    try:
+        async with asyncio.timeout(5):
+            reply = await codex_client.request(
+                "thread/read", {"threadId": user.thread_id, "includeTurns": True}
+            )
+        result = reply.get("result")
+        if not isinstance(result, dict) or not isinstance(thread := result.get("thread"), dict):
+            return None
+        if thread["id"] != user.thread_id or read_bridge_state(bridge_dir) != state:
+            return None
+        candidates = [turn for turn in thread["turns"] if turn.get("id") == user.turn_id]
+        if len(candidates) != 1:
+            return None
+        turn = candidates[0]
+        raw_status = _raw_turn_status(turn)
+        if raw_status not in {
+            "completed",
+            "failed",
+            "interrupted",
+            "cancelled",
+            "canceled",
+            "incomplete",
+        }:
+            return None
+        if _terminal_error_from_turn(params) or _terminal_error_from_turn({"turn": turn}):
+            outcome = "failed"
+        elif raw_status in {"interrupted", "cancelled", "canceled"}:
+            outcome = "cancelled"
+        else:
+            outcome = raw_status
+        sources = []
+        users = 0
+        for item in turn["items"]:
+            kind, native_id = item.get("type"), item.get("id")
+            if kind == "reasoning":
+                continue  # This existing native item has no durable public mirror.
+            if not isinstance(native_id, str) or not native_id:
+                return None
+            source = f"{user.thread_id}:{user.turn_id}:{native_id}"
+            if kind == "userMessage":
+                users += 1
+                if users != 1 or sources or item.get("clientId") != user.client_id:
+                    return None
+                sources.append(source)
+            elif kind == "agentMessage":
+                if item.get("text"):
+                    sources.append(source)
+            elif kind in {"commandExecution", "mcpToolCall"}:
+                if _user_shell_command(item) is not None or item.get("status") not in {
+                    "completed",
+                    "failed",
+                }:
+                    return None
+                if _codex_tool_call_from_item(item) is None:
+                    return None
+                sources.extend((f"{source}:call", f"{source}:output"))
+            else:
+                return None  # Unsupported side effects, child turns, or unknown item shape.
+        if users != 1:
+            return None
+        return NativeTurnTerminalEvidence(**user.model_dump(), outcome=outcome, source_ids=sources)
+    except (KeyError, TypeError, ValueError, TimeoutError, OSError, CodexAppServerResponseError):
+        return None
+
+
 async def _handle_terminal_turn_boundary(
     client: httpx.AsyncClient,
     *,
@@ -5809,7 +5897,24 @@ async def _handle_terminal_turn_boundary_inner(
         if terminal.edge is not None:
             if on_status_edge is not None:
                 on_status_edge(terminal.edge)
-            await _post_turn_status_edge(client, session_id, terminal.edge)
+            evidence = None
+            if (
+                preparation_error is None
+                and bridge_dir is not None
+                and codex_client is not None
+                and forwarder_state is not None
+            ):
+                evidence = await _read_native_terminal_evidence(
+                    codex_client, bridge_dir, params, forwarder_state
+                )
+            posted = await _post_turn_status_edge(
+                client,
+                session_id,
+                terminal.edge,
+                **({"native_turn_terminal": evidence} if evidence is not None else {}),
+            )
+            if posted and evidence is not None and forwarder_state is not None:
+                forwarder_state.receipt_turn = None
             if forwarder_state is not None and terminal.edge.status == "failed":
                 forwarder_state.turn_failure_surfaced = True
                 await forwarder_state.forget_posted_terminals()
@@ -7628,7 +7733,9 @@ async def _handle_completed_item_inner(
     if source_id is None:
         return
     if item_type == "userMessage":
-        posted = await _post_user_message(client, session_id, params, item, source_id=source_id)
+        posted = await _post_user_message(
+            client, session_id, params, item, source_id=source_id, forwarder_state=forwarder_state
+        )
         if posted and forwarder_state is not None:
             turn_id = _turn_id_from_payload(params)
             if turn_id:
@@ -8826,6 +8933,7 @@ async def _ensure_user_message_posted(
         recovered_params,
         user_item,
         source_id=source_id,
+        forwarder_state=forwarder_state,
     ):
         forwarder_state.note_user_message_posted(turn_id)
 
@@ -8868,6 +8976,7 @@ async def _post_user_message(
     item: _JsonObject,
     *,
     source_id: str | None = None,
+    forwarder_state: _CodexForwarderState | None = None,
 ) -> bool:
     """
     Persist a Codex user message observed from the TUI.
@@ -8904,6 +9013,21 @@ async def _post_user_message(
             session_id,
             _source_id(params, item),
         )
+    evidence = None
+    if (
+        forwarder_state is not None
+        and text
+        and not has_file_block
+        and not item_data.get("is_meta")
+    ):
+        with contextlib.suppress(ValidationError):
+            evidence = NativeTurnUserEvidence.model_validate(
+                {
+                    "client_id": item.get("clientId"),
+                    "thread_id": _thread_id_from_params(params),
+                    "turn_id": _turn_id_from_payload(params),
+                }
+            )
     return await _post_external_item(
         client,
         session_id,
@@ -8911,6 +9035,8 @@ async def _post_user_message(
         item_data=item_data,
         response_id=_response_id(params),
         source_id=source_id or _source_id(params, item),
+        native_turn_user=evidence,
+        receipt_state=forwarder_state,
     )
 
 
@@ -9570,6 +9696,8 @@ async def _post_external_item(
     response_id: str,
     message_id: str | None = None,
     source_id: str | None = None,
+    native_turn_user: NativeTurnUserEvidence | None = None,
+    receipt_state: _CodexForwarderState | None = None,
 ) -> bool:
     """
     Post one external conversation item to AP.
@@ -9596,6 +9724,9 @@ async def _post_external_item(
         data["message_id"] = message_id
     if source_id is not None:
         data["source_id"] = _bounded_source_id(source_id)
+
+    if native_turn_user is not None:
+        data["native_turn_user"] = native_turn_user.model_dump()
 
     async def _post() -> httpx.Response | None:
         return await _post_session_event(
@@ -9631,6 +9762,16 @@ async def _post_external_item(
             response.text[:1000],
         )
         return False
+    if native_turn_user is not None and receipt_state is not None:
+        try:
+            acknowledgement = response.json()
+            if (
+                isinstance(acknowledgement, dict)
+                and acknowledgement.get("native_turn_receipt_recorded") is True
+            ):
+                receipt_state.receipt_turn = native_turn_user
+        except ValueError:
+            pass
     return True
 
 
@@ -9644,6 +9785,7 @@ async def _post_status(
     reauth_required: bool = False,
     compaction_model: str | None = None,
     selected_model: str | None = None,
+    native_turn_terminal: NativeTurnTerminalEvidence | None = None,
 ) -> bool:
     """
     Publish a native Codex status edge.
@@ -9674,6 +9816,8 @@ async def _post_status(
     if compaction_model is not None and selected_model is not None:
         data["compaction_model"] = compaction_model
         data["selected_model"] = selected_model
+    if native_turn_terminal is not None:
+        data["native_turn_terminal"] = native_turn_terminal.model_dump()
     async with _conversation_item_delivery_scope(session_id):
         response = await _post_session_event(
             client,
@@ -9689,6 +9833,8 @@ async def _post_turn_status_edge(
     client: httpx.AsyncClient,
     session_id: str,
     edge: _CodexTurnStatusEdge | None,
+    *,
+    native_turn_terminal: NativeTurnTerminalEvidence | None = None,
 ) -> bool:
     """
     Publish one Codex turn lifecycle edge if a valid edge was derived.
@@ -9750,6 +9896,11 @@ async def _post_turn_status_edge(
             reauth_required=reauth_required,
             compaction_model=edge.compaction_model,
             selected_model=edge.selected_model,
+            **(
+                {"native_turn_terminal": native_turn_terminal}
+                if native_turn_terminal is not None
+                else {}
+            ),
         )
 
 

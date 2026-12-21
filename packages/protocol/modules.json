@@ -52,6 +52,7 @@
   "omnigent.protocol.execution_policy",
   "omnigent.protocol.host_labels",
   "omnigent.protocol.limits",
+  "omnigent.protocol.native_turn_receipt",
   "omnigent.protocol.repository_workspace",
   "omnigent.protocol.session_labels",
   "omnigent.protocol.url_redaction",
