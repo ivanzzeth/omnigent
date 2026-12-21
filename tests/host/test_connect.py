@@ -10682,10 +10682,13 @@ async def test_slow_runner_exit_does_not_hold_back_later_launches(
     exit_started = threading.Event()
     release_exit = threading.Event()
     launched = asyncio.Event()
+    proc = Mock(spec=subprocess.Popen)
+    proc.poll.return_value = None
 
     def _slow_exit(_proc: object) -> None:
         exit_started.set()
-        release_exit.wait(5.0)
+        assert release_exit.wait(5.0), "timed out waiting to release the old runner"
+        proc.poll.return_value = 0
 
     async def _instant_launch(
         self_: HostProcess, frame: HostLaunchRunnerFrame
@@ -10698,7 +10701,7 @@ async def test_slow_runner_exit_does_not_hold_back_later_launches(
     monkeypatch.setattr(host, "_stop_runner_proc", _slow_exit)
     monkeypatch.setattr(HostProcess, "_handle_launch", _instant_launch)
     host._runners["runner_old"] = _RunnerHandle(
-        proc=SimpleNamespace(),  # type: ignore[arg-type] — only the patched exit sees it
+        proc=proc,
         log_path=tmp_path / "runner-old.log",
     )
 
@@ -10706,21 +10709,23 @@ async def test_slow_runner_exit_does_not_hold_back_later_launches(
         ws,  # type: ignore[arg-type] — duck-typed ws
         encode_host_frame(HostStopRunnerFrame(request_id="rq_stop", runner_id="runner_old")),
     )
-    assert await asyncio.to_thread(exit_started.wait, 5.0)
-    host._start_frame_task(
-        ws,  # type: ignore[arg-type] — duck-typed ws
-        encode_host_frame(
-            HostLaunchRunnerFrame(request_id="rq_launch", binding_token="tok", workspace="/w")
-        ),
-    )
     try:
+        assert await asyncio.to_thread(exit_started.wait, 5.0)
+        host._start_frame_task(
+            ws,  # type: ignore[arg-type] — duck-typed ws
+            encode_host_frame(
+                HostLaunchRunnerFrame(request_id="rq_launch", binding_token="tok", workspace="/w")
+            ),
+        )
         await asyncio.wait_for(launched.wait(), timeout=2.0)
         assert "runner_old" not in host._runners
+        assert proc.poll() is None
         assert [decode_host_frame(sent).request_id for sent in ws.sent] == ["rq_launch"]
     finally:
         release_exit.set()
-    await _drain_frame_tasks(host)
+        await _drain_frame_tasks(host)
 
+    assert proc.poll() == 0
     stop_result = decode_host_frame(ws.sent[-1])
     assert isinstance(stop_result, HostStopRunnerResultFrame)
     assert (stop_result.request_id, stop_result.status) == ("rq_stop", "stopped")
