@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from omnigent.harness_availability import harness_launch_availability
 from omnigent.server.schemas import ServerStreamEvent
@@ -45,6 +45,7 @@ from ._errors import (
     require_json_object,
     response_body,
 )
+from ._execution_input import ExecutionInputResponse
 from ._http import session_url
 from ._timeouts import _HOST_LAUNCH_READ_TIMEOUT_S, _SSE_TIMEOUT
 from ._types import PaginatedList
@@ -1113,6 +1114,38 @@ class SessionsNamespace:
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
 
+    async def get_execution_input(self, session_id: str) -> ExecutionInputResponse:
+        """Read the current Hosted execution's capability and version 1 input receipt.
+
+        Check ``supported`` before opting into a new input. An absent input or
+        terminal does not prove that an input can be resubmitted or a turn is
+        still running. The caller owns input submission and observation.
+
+        :raises OmnigentError: On a rejected request, unknown schema version,
+            or malformed response.
+        """
+        endpoint = "GET /org/v2/sessions/{session_id}/execution-input"
+        resp = await self._http.get(
+            session_url(
+                self._base, session_id, "execution-input", route_prefix="/org/v2/sessions"
+            ),
+        )
+        raise_for_status(resp.status_code, response_body(resp))
+        body = require_json_object(resp, endpoint)
+        version = body.get("schema_version")
+        if type(version) is not int or version != 1:
+            raise OmnigentError(
+                f"{endpoint} returned an unsupported schema version", resp.status_code
+            )
+        try:
+            return ExecutionInputResponse.model_validate(body)
+        except ValidationError as exc:
+            raise OmnigentError(
+                f"{endpoint} returned an unexpected body "
+                f"({exc.error_count()} validation error(s))",
+                resp.status_code,
+            ) from exc
+
     async def list_items(
         self,
         session_id: str,
@@ -1389,6 +1422,8 @@ class SessionsNamespace:
         self,
         session_id: str,
         event: dict[str, Any],
+        *,
+        turn_receipt_version: Literal[1] | None = None,
     ) -> dict[str, Any]:
         """
         Post an event/input item to a running session.
@@ -1406,12 +1441,21 @@ class SessionsNamespace:
             "content": [{"type": "input_text",
             "text": "Hello"}]}}``. Must contain a ``type`` key;
             ``data`` shape is validated server-side per ``type``.
+        :param turn_receipt_version: Require Hosted turn receipt version 1 for
+            this request. The caller must first confirm support via
+            :meth:`get_execution_input`.
         :raises OmnigentError: If the server returns a non-2xx
             status (404 when the session does not exist).
         """
+        if turn_receipt_version is not None and (
+            type(turn_receipt_version) is not int or turn_receipt_version != 1
+        ):
+            raise ValueError("unsupported turn receipt version")
+        headers = {"Omnigent-Turn-Receipt-Version": "1"} if turn_receipt_version == 1 else None
         resp = await self._http.post(
             session_url(self._base, session_id, "events"),
             json=event,
+            headers=headers,
         )
         raise_for_status(resp.status_code, response_body(resp))
         return require_json_object(resp, "POST /v1/sessions/{session_id}/events")
