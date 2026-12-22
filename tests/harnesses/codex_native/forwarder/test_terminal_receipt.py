@@ -72,6 +72,21 @@ def _command(item_id: str, status: str = "completed") -> _Item:
     }
 
 
+def _change(item_id: str, status: str = "completed") -> _Item:
+    changes = [{"path": "/repo/x.py", "kind": {"type": "add"}, "diff": "hi"}]
+    return {"type": "fileChange", "id": item_id, "changes": changes, "status": status}
+
+
+def _search(item_id: str, query: str = "python") -> _Item:
+    action = {"type": "search", "queries": [query]} if query else {"type": "other"}
+    return {"type": "webSearch", "id": item_id, "query": query, "action": action}
+
+
+def _diff(text: str = "--- a/x") -> dict[str, Any]:
+    params = {"threadId": _THREAD, "turnId": _TURN, "diff": text}
+    return {"method": "turn/diff/updated", "params": params}
+
+
 def _event(edge: str, item: _Item, turn_id: str = _TURN) -> dict[str, Any]:
     params = {"threadId": _THREAD, "turnId": turn_id, "item": item}
     return {"method": f"item/{edge}", "params": params}
@@ -79,7 +94,7 @@ def _event(edge: str, item: _Item, turn_id: str = _TURN) -> dict[str, Any]:
 
 def _live(item: _Item) -> list[dict[str, Any]]:
     started = item
-    if item["type"] in {"mcpToolCall", "commandExecution"}:
+    if item["type"] in {"mcpToolCall", "commandExecution", "fileChange"}:
         started = {**item, "status": "inProgress"}
     return [_event("started", started), _event("completed", item)]
 
@@ -312,10 +327,7 @@ async def test_items_of_an_older_turn_stay_out_of_the_receipt(lab: _Lab) -> None
         pytest.param(
             [*_LIVE[:6], _live(_command("exec-2"))[0], *_LIVE[6:]], id="command-never-finished"
         ),
-        pytest.param(
-            [*_LIVE, *_live({"type": "webSearch", "id": "web-1", "query": "x"})],
-            id="unsupported-item",
-        ),
+        pytest.param(_LIVE + _live(_search("item-7")), id="positional-search-id"),
         pytest.param([*_LIVE, *_live(_user("native-steer", "d" * 32))], id="second-user-input"),
         pytest.param([*_LIVE, *_live(_agent("item-9"))], id="positional-live-id"),
     ],
@@ -325,6 +337,111 @@ async def test_incomplete_live_record_stays_unproven(
 ) -> None:
     await lab.deliver(*live)
     await lab.finish(_POSITIONAL)
+    lab.assert_unproven()
+
+
+# Every ``ThreadItem`` kind of codex 0.174.0 (``codex app-server generate-json-schema``)
+# with the durable sources a turn containing it must list; ``None`` stays unproven.
+_PAIR = ("x-1:call", "x-1:output")
+_CODEX_KINDS: dict[str, tuple[_Item, tuple[str, ...] | None]] = {
+    "userMessage": (_user("x-1", "d" * 32), None),
+    "agentMessage": (_agent("x-1"), ("x-1",)),
+    "plan": ({"text": "1. do it"}, ("x-1",)),
+    "commandExecution": (_command("x-1"), _PAIR),
+    "fileChange": (_change("x-1"), _PAIR),
+    "mcpToolCall": (_tool("x-1"), _PAIR),
+    "webSearch": (_search("x-1"), _PAIR),
+    "imageView": ({"path": "/repo/shot.png"}, _PAIR),
+    "imageGeneration": ({"status": "completed", "result": "", "revisedPrompt": None}, _PAIR),
+    "reasoning": ({"summary": [], "content": []}, ()),
+    "hookPrompt": ({"fragments": [{"text": "go on", "hookRunId": "h"}]}, ()),
+    "sleep": ({"durationMs": 5}, ()),
+    "contextCompaction": ({}, ()),
+    "dynamicToolCall": ({"tool": "t", "arguments": {}, "status": "completed"}, None),
+    "functionCallOutput": ({"name": "t", "output": "done"}, None),
+    "collabAgentToolCall": ({"tool": "wait", "status": "completed", "agentsStates": {}}, None),
+    "subAgentActivity": ({"kind": "started", "agentThreadId": "t2", "agentPath": "/a"}, None),
+    "enteredReviewMode": ({"review": "changes"}, None),
+    "exitedReviewMode": ({"review": "fine"}, None),
+    "somethingNew": ({"status": "completed"}, None),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("positional", [False, True], ids=["native-ids", "rebuilt-thread"])
+@pytest.mark.parametrize("kind", _CODEX_KINDS)
+async def test_every_codex_item_kind_is_decided(lab: _Lab, kind: str, positional: bool) -> None:
+    fields, expected = _CODEX_KINDS[kind]
+    item = {"id": "x-1", "type": kind, **fields}
+    await lab.deliver(*_live(_user()), *_live(item), *_live(_LAST))
+    # A rebuilt thread lists its messages by position and drops its tools.
+    listed = [_user("item-4"), _LAST | {"id": "item-6"}] if positional else [_user(), item, _LAST]
+    if positional and kind == "agentMessage":
+        listed.insert(1, item | {"id": "item-5"})
+    await lab.finish(listed)
+    if expected is None:
+        lab.assert_unproven()
+    else:
+        lab.assert_proven(["native-user", *expected, "msg-b"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "omitted"])
+@pytest.mark.parametrize("status", ["failed", "declined"])
+async def test_refused_edit_is_still_a_finished_item(lab: _Lab, status: str, listed: bool) -> None:
+    edit = _change("x-1", status)
+    await lab.deliver(*_live(_user()), *_live(edit), *_live(_LAST))
+    await lab.finish([_user(), *([edit] if listed else []), _LAST])
+    lab.assert_proven(["native-user", *_PAIR, "msg-b"])
+
+
+@pytest.mark.asyncio
+async def test_unfinished_edit_stays_unproven(lab: _Lab) -> None:
+    edit = _change("x-1", "inProgress")
+    await lab.deliver(*_live(_user()), _live(edit)[0], *_live(_LAST))
+    await lab.finish([_user(), edit, _LAST])
+    lab.assert_unproven()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("positional", [False, True], ids=["native-ids", "rebuilt-thread"])
+async def test_edit_with_its_summary_diff_is_proven(lab: _Lab, positional: bool) -> None:
+    edit = _change("x-1")
+    await lab.deliver(*_live(_user()), *_live(edit), _diff(), *_live(_LAST))
+    listed = [_user(), edit, _LAST]
+    await lab.finish([_user("item-4"), _agent("item-6")] if positional else listed)
+    lab.assert_proven(["native-user", *_PAIR, "msg-b", "turn-diff:call", "turn-diff:output"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("half", ["call", "output"])
+async def test_undelivered_summary_diff_stays_unproven(lab: _Lab, half: str) -> None:
+    lab.reject_items = {f"{_THREAD}:{_TURN}:turn-diff:{half}"}
+    await lab.deliver(*_live(_user()), *_live(_change("x-1")), _diff(), *_live(_LAST))
+    await lab.finish([_user(), _change("x-1"), _LAST])
+    lab.assert_unproven()
+
+
+@pytest.mark.asyncio
+async def test_search_without_a_query_has_no_source(lab: _Lab) -> None:
+    await lab.deliver(*_live(_user()), *_live(_search("x-1", "")), *_live(_LAST))
+    await lab.finish([_user(), _search("x-1", ""), _LAST])
+    lab.assert_proven(["native-user", "msg-b"])
+
+
+@pytest.mark.asyncio
+async def test_unlisted_unknown_item_still_blocks_the_proof(lab: _Lab) -> None:
+    """Codex may omit an item it announced; the live record still saw it."""
+    await lab.deliver(*_live(_user()), *_live({"type": "somethingNew", "id": "x-1"}))
+    await lab.deliver(*_live(_LAST))
+    await lab.finish([_user(), _LAST])
+    lab.assert_unproven()
+
+
+@pytest.mark.asyncio
+async def test_position_listed_tool_never_delivered_stays_unproven(lab: _Lab) -> None:
+    await lab.deliver(*_live(_user()), *_live(_LAST))
+    await lab.finish([_user("item-4"), _change("item-5"), _agent("item-6")])
     lab.assert_unproven()
 
 

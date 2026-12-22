@@ -12,7 +12,7 @@ import re
 import shlex
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -581,6 +581,29 @@ _NO_INHERITED_USAGE: _UsageTotals = (0, 0, 0)
 _RECENT_USAGE_FRAMES_PER_THREAD = 64
 
 
+# How each ``ThreadItem`` kind of codex 0.174.0 takes part in a terminal receipt.
+# A kind outside these sets leaves the turn unproven: ``dynamicToolCall`` and
+# ``functionCallOutput`` have effects no durable record shows, ``collabAgentToolCall``
+# and ``subAgentActivity`` start turns that can outlive this one, review markers
+# never belong to a confirmed user turn, and any other kind is unknown.
+_RECEIPT_MESSAGE_KINDS = frozenset({"agentMessage", "plan"})
+_RECEIPT_TOOL_KINDS = frozenset(
+    {
+        "commandExecution",
+        "fileChange",
+        "imageGeneration",
+        "imageView",
+        "mcpToolCall",
+        "webSearch",
+    }
+)
+# Harmless kinds whose turn has no durable record of them to list.
+_RECEIPT_UNRECORDED_KINDS = frozenset({"contextCompaction", "hookPrompt", "reasoning", "sleep"})
+# These kinds carry no status; their presence in a finished turn is the outcome.
+_RECEIPT_STATUSLESS_KINDS = frozenset({"imageView", "webSearch"})
+_RECEIPT_FINAL_TOOL_STATUSES = frozenset({"completed", "declined", "failed"})
+
+
 @dataclass
 class _NativeReceiptLedger:
     """
@@ -595,16 +618,20 @@ class _NativeReceiptLedger:
     :param sources: Accepted source ids, in delivery order.
     :param open_items: Native ids observed but not yet fully delivered.
     :param delivered_items: Native ids whose durable records were all accepted.
-    :param message_count: Delivered assistant messages.
-    :param provable: ``False`` once the turn did something a receipt cannot cover.
+    :param delivered_kinds: Delivered items per kind; empty messages do not count.
+    :param closing: Accepted sources of the turn's summary diff, which follows every item.
+    :param provable: ``False`` once the live record is known to be incomplete.
+    :param uncovered: ``True`` once the turn did something no receipt can cover.
     """
 
     user: NativeTurnUserEvidence
     sources: list[str] = field(default_factory=list)
     open_items: set[str] = field(default_factory=set)
     delivered_items: set[str] = field(default_factory=set)
-    message_count: int = 0
+    delivered_kinds: Counter[str] = field(default_factory=Counter)
+    closing: list[str] = field(default_factory=list)
     provable: bool = True
+    uncovered: bool = False
 
     def covers(self, params: _JsonObject) -> bool:
         """Return whether a notification belongs to this ledger's turn."""
@@ -616,11 +643,20 @@ class _NativeReceiptLedger:
     def observe(self, params: _JsonObject, item: _JsonObject) -> None:
         """Expect full delivery of an item seen starting or completing."""
         kind, native_id = item.get("type"), item.get("id")
-        if not self.covers(params) or kind == "reasoning" or native_id in self.delivered_items:
+        if (
+            not self.covers(params)
+            or kind in _RECEIPT_UNRECORDED_KINDS
+            or native_id in self.delivered_items
+        ):
             return
         if (
-            kind not in {"agentMessage", "commandExecution", "mcpToolCall"}
+            kind not in _RECEIPT_MESSAGE_KINDS | _RECEIPT_TOOL_KINDS | {"userMessage"}
             or _user_shell_command(item) is not None
+        ):
+            self.uncovered = True
+            return
+        if (
+            kind == "userMessage"  # A second input is not the confirmed one.
             or not isinstance(native_id, str)
             or not native_id
             or _CODEX_RESUME_POSITION_ITEM_ID.fullmatch(native_id)
@@ -640,24 +676,32 @@ class _NativeReceiptLedger:
         if self.covers(params) and isinstance(native_id, str) and native_id in self.open_items:
             self.open_items.remove(native_id)
             self.delivered_items.add(native_id)
-            self.message_count += item.get("type") == "agentMessage" and bool(item.get("text"))
+            kind = str(item.get("type"))
+            if kind not in _RECEIPT_MESSAGE_KINDS or item.get("text"):
+                self.delivered_kinds[kind] += 1
 
-    def proven_sources(self, *, message_count: int, native_ids: set[str]) -> list[str] | None:
+    def proven_sources(
+        self, *, listed_kinds: Counter[str], native_ids: set[str]
+    ) -> list[str] | None:
         """
         Return the turn's sources when nothing contradicts their completeness.
 
-        :param message_count: Assistant messages the finished turn lists.
+        Codex may omit tools from a finished turn, never add one or drop a message.
+
+        :param listed_kinds: Items the finished turn lists, per kind.
         :param native_ids: Native item ids the finished turn still lists.
         :returns: Source ids in delivery order, or ``None`` when unproven.
         """
         if (
             not self.provable
             or self.open_items
-            or self.message_count != message_count
+            or self.uncovered
+            or self.delivered_kinds["agentMessage"] != listed_kinds["agentMessage"]
+            or not listed_kinds <= self.delivered_kinds
             or not native_ids <= self.delivered_items
         ):
             return None
-        return list(self.sources)
+        return [*self.sources, *self.closing]
 
 
 @dataclass
@@ -5814,8 +5858,9 @@ async def _read_native_terminal_evidence(
     """
     Read the real terminal turn; supply all and only its supported durable source IDs.
 
-    A turn listed by position has lost its native ids. Its sources then come
-    from the ids delivered live on this connection, never from the positions.
+    The ids delivered live on this connection come first: they keep the order the
+    server stored. A turn listed by position has lost its native ids, so without
+    a complete live record it stays unproven; positions are never evidence.
     """
     user = forwarder_state.receipt_turn
     state = read_bridge_state(bridge_dir)
@@ -5858,13 +5903,14 @@ async def _read_native_terminal_evidence(
         else:
             outcome = raw_status
         sources: list[str] = []
-        users = messages = 0
+        users = 0
+        listed_kinds: Counter[str] = Counter()
         positional = False
         native_ids: set[str] = set()
         for item in turn["items"]:
             kind, native_id = item.get("type"), item.get("id")
-            if kind == "reasoning":
-                continue  # This existing native item has no durable public mirror.
+            if kind in _RECEIPT_UNRECORDED_KINDS:
+                continue
             if not isinstance(native_id, str) or not native_id:
                 return None
             if _CODEX_RESUME_POSITION_ITEM_ID.fullmatch(native_id):
@@ -5877,37 +5923,36 @@ async def _read_native_terminal_evidence(
                 if users != 1 or sources or item.get("clientId") != user.client_id:
                     return None
                 sources.append(source)
-            elif kind == "agentMessage":
+            elif kind in _RECEIPT_MESSAGE_KINDS:
                 if item.get("text"):
-                    messages += 1
+                    listed_kinds[kind] += 1
                     sources.append(source)
-            elif kind in {"commandExecution", "mcpToolCall"}:
-                if _user_shell_command(item) is not None or item.get("status") not in {
-                    "completed",
-                    "failed",
-                }:
+            elif kind in _RECEIPT_TOOL_KINDS:
+                if _user_shell_command(item) is not None or (
+                    kind not in _RECEIPT_STATUSLESS_KINDS
+                    and item.get("status") not in _RECEIPT_FINAL_TOOL_STATUSES
+                ):
                     return None
-                if _codex_tool_call_from_item(item) is None:
+                listed_kinds[kind] += 1
+                if _codex_tool_call_from_item(item) is not None:
+                    sources.extend((f"{source}:call", f"{source}:output"))
+                elif not _is_unrecorded_web_search(item):
                     return None
-                sources.extend((f"{source}:call", f"{source}:output"))
             else:
                 return None  # Unsupported side effects, child turns, or unknown item shape.
         if users != 1:
             return None
-        if positional:
-            ledger = forwarder_state.receipt_ledger
-            proven = (
-                ledger.proven_sources(message_count=messages, native_ids=native_ids)
-                if ledger is not None and ledger.user == user
-                else None
+        ledger = forwarder_state.receipt_ledger
+        if ledger is None or ledger.user != user or ledger.uncovered:
+            return None
+        proven = ledger.proven_sources(listed_kinds=listed_kinds, native_ids=native_ids)
+        if proven is None and positional:
+            _logger.warning(
+                "Codex turn has no complete live record; leaving it unproven: turn_id=%s",
+                user.turn_id,
             )
-            if proven is None:
-                _logger.warning(
-                    "Codex turn has no complete live record; leaving it unproven: turn_id=%s",
-                    user.turn_id,
-                )
-                return None
-            sources = proven
+            return None
+        sources = proven if proven is not None else [*sources, *ledger.closing]
         return NativeTurnTerminalEvidence(**user.model_dump(), outcome=outcome, source_ids=sources)
     except (KeyError, TypeError, ValueError, TimeoutError, OSError, CodexAppServerResponseError):
         return None
@@ -7902,7 +7947,12 @@ async def _handle_completed_item_inner(
                 ledger.settle(params, item)
         return
     if item_type == "plan":
-        await _post_plan_item(client, session_id, params, item, source_id=source_id)
+        posted = await _post_plan_item(client, session_id, params, item, source_id=source_id)
+        if ledger is not None:
+            if posted:
+                ledger.record(params, source_id)
+            if posted or not item.get("text"):
+                ledger.settle(params, item)
         return
     if _user_shell_command(item) is not None:
         await _post_user_shell_item(
@@ -7934,6 +7984,8 @@ async def _handle_completed_item_inner(
         if posted and ledger is not None:
             ledger.record(params, f"{source_id}:call")
             ledger.record(params, f"{source_id}:output")
+            ledger.settle(params, item)
+        elif ledger is not None and _is_unrecorded_web_search(item):
             ledger.settle(params, item)
 
 
@@ -8083,11 +8135,8 @@ async def _flush_turn_diff(
     call_id = f"codex_turn_diff_{turn_id}"
     thread_id = _thread_id_from_params(params) or "thread"
     source_id = f"{thread_id}:{turn_id}:turn-diff"
-    ledger = forwarder_state.receipt_ledger
-    if ledger is not None and ledger.covers(_params_with_turn_id(params, turn_id)):
-        ledger.provable = False  # The diff record has no native item.
     async with _conversation_item_delivery_scope(session_id):
-        await _post_external_item(
+        posted = await _post_external_item(
             client,
             session_id,
             item_type="function_call",
@@ -8100,7 +8149,7 @@ async def _flush_turn_diff(
             response_id=response_id,
             source_id=f"{source_id}:call",
         )
-        await _post_external_item(
+        posted &= await _post_external_item(
             client,
             session_id,
             item_type="function_call_output",
@@ -8108,6 +8157,12 @@ async def _flush_turn_diff(
             response_id=response_id,
             source_id=f"{source_id}:output",
         )
+    ledger = forwarder_state.receipt_ledger
+    if ledger is not None and ledger.covers(_params_with_turn_id(params, turn_id)):
+        if posted:
+            ledger.closing = [f"{source_id}:call", f"{source_id}:output"]
+        else:
+            ledger.uncovered = True
 
 
 async def _handle_collab_item(
@@ -9729,6 +9784,11 @@ def _web_search_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | N
         arguments={"query": query_list[0]},
         output="\n".join(query_list),
     )
+
+
+def _is_unrecorded_web_search(item: _JsonObject) -> bool:
+    """Return whether a ``webSearch`` names no query, so no durable record shows it."""
+    return item.get("type") == "webSearch" and _codex_tool_call_from_item(item) is None
 
 
 def _image_view_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
