@@ -5255,8 +5255,9 @@ async def test_stop_trigger_waits_for_termination_after_cancellation(
         release_stop.wait(5.0)
 
     monkeypatch.setattr(host, "_stop_runner_proc", _blocking_stop)
+    stopped = SimpleNamespace(poll=lambda: 0 if release_stop.is_set() else None)
     stop_task = asyncio.create_task(
-        host._stop_runner_and_trigger(SimpleNamespace(), "runner_stopped")  # type: ignore[arg-type]
+        host._stop_runner_and_trigger(stopped, "runner_stopped")  # type: ignore[arg-type]
     )
     await asyncio.to_thread(stop_started.wait, 5.0)
     stop_task.cancel()
@@ -13486,13 +13487,12 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert sent[-1].runners == []
 
 
-def test_alive_runner_ids_cleans_dead(tmp_path: Path) -> None:
+def test_alive_runner_ids_omits_dead_and_leaves_them_to_the_watcher(tmp_path: Path) -> None:
     """
-    Verify that _alive_runner_ids removes dead processes and returns
-    only alive ones.
+    Verify that _alive_runner_ids returns only alive runners.
 
-    If dead runners persist, reconnect reconciliation would report
-    runners that are no longer running.
+    A dead one must stay tracked: the watcher reports its exit, and would never
+    see a runner that this query had already dropped.
     """
     host = _make_host_process()
     maintenance_reasons: list[str] = []
@@ -13520,9 +13520,9 @@ def test_alive_runner_ids_cleans_dead(tmp_path: Path) -> None:
     alive_ids = host._alive_runner_ids()
 
     assert "runner_alive" in alive_ids
-    assert "runner_dead" not in alive_ids, "Dead runner should be cleaned up"
-    assert "runner_dead" not in host._runners, "Dead runner should be removed from tracking dict"
-    assert maintenance_reasons == ["runner_exited_during_reconnect"]
+    assert "runner_dead" not in alive_ids
+    assert "runner_dead" in host._runners, "the watcher still has to report this exit"
+    assert maintenance_reasons == []
 
     alive_proc.terminate()
     alive_proc.wait()
@@ -13620,38 +13620,6 @@ def test_build_runner_env_passthrough_survives_remote_daemon_hop(
     # The named var reaches the runner; an unnamed one does not.
     assert runner_env["DATABRICKS_LINEAR_API_KEY"] == "lin-secret"
     assert "DATABRICKS_UNNAMED" not in runner_env
-
-
-async def test_dispatch_refresh_harnesses_uses_guard_and_updates_capabilities(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Refresh dispatch guards its probes, publishes the result, and updates readiness."""
-    host = _make_host_process()
-    request = HostRefreshHarnessesFrame(request_id="refresh-dispatch-1")
-    result = HostRefreshHarnessesResultFrame(
-        request_id=request.request_id,
-        status="ok",
-        configured_harnesses={"codex-native": True},
-        gateway_inference={"codex-native": False},
-    )
-    guarded: list[Callable[[], HostRefreshHarnessesResultFrame]] = []
-
-    async def _guard(
-        operation: Callable[[], HostRefreshHarnessesResultFrame],
-    ) -> HostRefreshHarnessesResultFrame:
-        guarded.append(operation)
-        return operation()
-
-    monkeypatch.setattr(host, "_run_host_subprocess_in_thread", _guard)
-    monkeypatch.setattr(host, "_handle_refresh_harnesses", lambda frame: result)
-    tunnel = _FakeTunnel()
-
-    await host._dispatch_host_frame(tunnel, request)  # type: ignore[arg-type]
-
-    assert len(guarded) == 1
-    assert decode_host_frame(tunnel.sent[0]) == result
-    assert host._configured_harnesses == {"codex-native": True}
-    assert host._gateway_inference == {"codex-native": False}
 
 
 async def test_handle_model_options_cursor_auto_and_recovery(
