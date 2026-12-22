@@ -57,9 +57,12 @@ def run_host(receipt: dict, workspace_root: Path | None) -> None:
         crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
         try:
             asyncio.run(host.run())
-        except HostConnectError:
+        except HostConnectError as exc:
             error = click.ClickException(
-                "host connection rejected; check authorization and service compatibility"
+                "host connection was revoked or has expired; retrying will not help, "
+                "request a new claim code and connect again"
+                if exc.status == 410
+                else "host connection rejected; check authorization and service compatibility"
             )
             error.exit_code = 78
             raise error from None

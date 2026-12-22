@@ -83,8 +83,14 @@ Once enrolled, reconnect without another claim:
 A lost claim reply or interrupted credential write has a saved attempt ID. Retry
 with `--claim-attempt "$ATTEMPT_ID"` and the same server/state directory. This
 recovers the original identity; it does not enroll another computer. `--workspace-root`
-can separately choose the local repository root. Switching profiles does not move
-existing repositories or worktrees.
+can separately choose the local repository root. A link below that root that leads
+outside it is refused as a workspace; other directories are not limited by it.
+Switching profiles does not move existing repositories or worktrees.
+
+Network failures and temporary service errors reconnect automatically. A revoked
+or expired connection is final: the command stops, says so and exits with code 78.
+Ask the organization for a new claim code instead of restarting it. Stopping the
+command also closes its sessions' terminals; allow a few seconds for them to exit.
 
 ## Use the connection SDK
 

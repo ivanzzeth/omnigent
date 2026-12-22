@@ -987,7 +987,14 @@ class HostConnectError(Exception):
 
     The message is the full, user-facing explanation including the
     suggested fix; it is printed verbatim by :func:`run_host_process`.
+
+    :param status: HTTP status of the refusal when the server answered, e.g.
+        ``410``; lets callers that must not print server text pick their own.
     """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _build_runner_env(
@@ -1964,6 +1971,15 @@ class HostProcess:
                 f"`{cli_invocation()} host reset-id` to mint a fresh host id "
                 "for this machine and retry, or ask an administrator to "
                 "remove the existing host registration. " + self._login_fix_hint()
+            )
+        if status == 410:
+            # Unlike 401/403, which a dropped VPN can also produce, only the
+            # service knows a connection is gone; a connected host stops too.
+            return HostConnectError(
+                "Connection ended (HTTP 410): this host's connection was revoked or "
+                "has expired. Retrying will not help; ask the organization for a new "
+                "claim code and enroll again.",
+                status=status,
             )
         # Any other permanent 4xx (e.g. a 400 for a malformed host id, or an
         # edge/proxy rejection): the server's own body is the authoritative

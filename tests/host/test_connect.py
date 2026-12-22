@@ -8271,6 +8271,26 @@ async def test_connected_host_retries_auth_rejection_indefinitely(
     assert spy.call_count == 6
 
 
+async def test_revoked_connection_stops_a_connected_host(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """410 is final even for a live host, after ordinary failures were retried."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    spy = _ConnectSpy(
+        [None, ConnectionRefusedError(), _invalid_status(503), _invalid_status(410, b"gone")]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with pytest.raises(HostConnectError) as excinfo:
+        await _host().run()
+
+    assert spy.call_count == 4
+    assert excinfo.value.status == 410
+    message = str(excinfo.value)
+    assert "revoked or has expired" in message
+    assert "VPN" not in message + capsys.readouterr().err
+
+
 @pytest.mark.parametrize("status", [401, 403])
 async def test_connected_host_auth_rejection_prints_notice_once(
     monkeypatch: pytest.MonkeyPatch,
