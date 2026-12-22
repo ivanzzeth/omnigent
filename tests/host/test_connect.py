@@ -11804,13 +11804,14 @@ async def test_handle_launch_spawn_failure_preserves_previous_runner(
 
 
 async def test_supersede_stop_does_not_block_the_launch(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A SIGTERM-ignoring old runner can't head-of-line block the relaunch.
 
-    The termination round (5s grace, then SIGKILL) runs detached; the
+    The termination round (a grace, then SIGKILL) runs detached; the
     launch handler must return while the stubborn process is still up.
     """
+    monkeypatch.setattr("omnigent.host.connect.RUNNER_STOP_GRACE_S", 5.0)
     host = _make_host_process()
     host._auth_token_factory = lambda: "host-bootstrap-bearer"
     host._auth_token_factory_resolved = True
