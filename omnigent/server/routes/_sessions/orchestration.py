@@ -202,14 +202,6 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
-
-# Shared constants, state, and small dataclasses live in the _sessions.common
-# leaf module; import them here so this module and its re-exporters see the same
-# objects. The mutable caches are shared by reference across the package.
-# Runtime bindings that tests patch on the historical ``sessions`` facade are
-# imported from common as facade-delegating proxies. They stay out of common's
-# ``__all__`` and the facade's explicit re-exports, preserving its real runtime
-# bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
@@ -404,6 +396,20 @@ from omnigent.server.routes._sessions.helpers import (
     cost_display_hidden,
     reconcile_orphaned_running_status,
 )
+
+# Shared constants, state, and small dataclasses live in the _sessions.common
+# leaf module; import them here so this module and its re-exporters see the same
+# objects. The mutable caches are shared by reference across the package.
+# Runtime bindings that tests patch on the historical ``sessions`` facade are
+# imported from common as facade-delegating proxies. They stay out of common's
+# ``__all__`` and the facade's explicit re-exports, preserving its real runtime
+# bindings so a facade-level monkeypatch is honoured in this module too.
+from omnigent.server.routes._sessions.native_usage_run import (
+    admit_usage_report,
+    note_unnamed_report,
+    recorded_baseline,
+    usage_run_from_report,
+)
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
@@ -421,7 +427,6 @@ from omnigent.server.schemas import (
     ElicitationResult,
     ErrorDetail,
     NativeModelOption,
-    NativeUsageBaseline,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -1803,18 +1808,16 @@ def _build_session_response(
     from omnigent.server.scheduled.harness_settings import session_permission_mode
 
     native_usage_baseline = None
-    if harness in ("pi-native", "claude-native") or (
+    if harness in ("pi-native", "claude-native", "codex-native") or (
         _is_codex_native_subagent(conv) and is_side_chat_child(conv.labels)
     ):
         own_usage = conv.session_usage or {}
-        cached = int(own_usage.get("cache_read_input_tokens", 0) or 0)
         # Claude-native stores Claude Code's own billing total, so it is always complete.
         cost_complete = harness == "claude-native" or own_usage.get("native_cost_complete") is True
-        native_usage_baseline = NativeUsageBaseline(
-            cumulative_input_tokens=int(own_usage.get("input_tokens", 0) or 0) + cached,
-            cumulative_output_tokens=int(own_usage.get("output_tokens", 0) or 0),
-            cumulative_cache_read_input_tokens=cached,
-            cumulative_cost_usd=own_usage.get("total_cost_usd") if cost_complete else None,
+        native_usage_baseline = recorded_baseline(own_usage).model_copy(
+            update={
+                "cumulative_cost_usd": own_usage.get("total_cost_usd") if cost_complete else None
+            }
         )
     # Collapse per-user pin keys to the canonical bare key for this viewer, so
     # the snapshot never carries another user's pin key (see _labels_for_viewer).
@@ -2338,6 +2341,10 @@ def _persist_native_cumulative_usage(
       so :func:`compute_llm_cost` prices it at the cache-read rate rather
       than the full input rate. Absent for harnesses that don't report it;
       a token report that omits it keeps the persisted cached count.
+    - ``cumulative_cache_creation_input_tokens`` — the cache writes, likewise
+      *included in* ``cumulative_input_tokens``.
+    - ``usage_run`` — the launch these totals belong to, see
+      :mod:`omnigent.server.routes._sessions.native_usage_run`.
     - ``model`` — LLM model id to price with (e.g. ``"databricks-gpt-5-5"``);
       falls back to the agent spec's model when absent.
     - ``subagent_costs_usd`` — display-only per-child estimates, e.g.
@@ -2369,8 +2376,12 @@ def _persist_native_cumulative_usage(
     cin = _coerce_cumulative_field(data, "cumulative_input_tokens", numeric=False)
     cout = _coerce_cumulative_field(data, "cumulative_output_tokens", numeric=False)
     ccache = _coerce_cumulative_field(data, "cumulative_cache_read_input_tokens", numeric=False)
+    cwrite = _coerce_cumulative_field(
+        data, "cumulative_cache_creation_input_tokens", numeric=False
+    )
     subagent_costs = _subagent_costs_from_report(data)
-    if cost is None and policy_cost is None and cin is None and cout is None:
+    run = usage_run_from_report(data)
+    if cost is None and policy_cost is None and cin is None and cout is None and run is None:
         return None
 
     # Deliberately a FRESH read — never a caller-supplied row. This row is the
@@ -2380,6 +2391,20 @@ def _persist_native_cumulative_usage(
     # overwrite a concurrent report's growth with stale state.
     conv = conversation_store.get_conversation(session_id)
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
+    if run is not None:
+        data = admit_usage_report(current, data, run)
+        cin = data.get("cumulative_input_tokens")
+        cout = data.get("cumulative_output_tokens")
+        ccache = data.get("cumulative_cache_read_input_tokens")
+        cwrite = data.get("cumulative_cache_creation_input_tokens")
+        if cost is None and policy_cost is None and cin is None and cout is None:
+            conversation_store.set_session_usage(session_id, current)
+            return _priced_cost_for_display(current)
+    elif (cin is not None or cout is not None) and conv is not None:
+        root = conv.parent_conversation_id is None
+        note_unnamed_report(
+            current, data, resets=root and _resolve_harness(conv) == "codex-native"
+        )
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
     # cumulative + enforcement costs before the fields below overwrite them.
@@ -2404,6 +2429,10 @@ def _persist_native_cumulative_usage(
     # per-model attribution can add only this report's growth (new - old).
     old_tokens = {key: int(current.get(key, 0) or 0) for key in _MODEL_TOKEN_KEYS}
     if cin is not None:
+        # Cache writes are a part of the reported input, like cache reads.
+        if cwrite is not None:
+            current["cache_creation_input_tokens"] = min(int(cwrite), int(cin))
+        written = min(int(current.get("cache_creation_input_tokens", 0) or 0), int(cin))
         # The reported input total is INCLUSIVE of cached tokens (codex's
         # ``inputTokens`` counts cache reads). Split the cached portion into
         # its own bucket so compute_llm_cost prices it at the cache-read rate;
@@ -2416,8 +2445,8 @@ def _persist_native_cumulative_usage(
             # field keeps the persisted split instead of re-billing earlier
             # cache reads at the full input rate.
             ccache = int(current.get("cache_read_input_tokens", 0) or 0)
-        cached = min(int(ccache), int(cin))
-        if int(ccache) > int(cin):
+        cached = min(int(ccache), int(cin) - written)
+        if int(ccache) > int(cin) - written:
             # Reported or carried cache reads exceed the input total; surface it
             # so operators can spot a malformed or shrunken cumulative report
             # instead of silently clamping.
@@ -2432,7 +2461,7 @@ def _persist_native_cumulative_usage(
         # tell unknown cache reads from a reported zero.
         if cache_known:
             current["cache_read_input_tokens"] = cached
-        current["input_tokens"] = int(cin) - cached
+        current["input_tokens"] = int(cin) - cached - written
     if cout is not None:
         current["output_tokens"] = cout
     if cin is not None or cout is not None:
@@ -2441,6 +2470,7 @@ def _persist_native_cumulative_usage(
         current["total_tokens"] = (
             int(current.get("input_tokens", 0))
             + int(current.get("cache_read_input_tokens", 0))
+            + int(current.get("cache_creation_input_tokens", 0) or 0)
             + int(current.get("output_tokens", 0))
         )
 
@@ -2470,7 +2500,9 @@ def _persist_native_cumulative_usage(
         if needs_model
         else None
     )
+    cost_source: str | None = None
     if cost is not None:
+        cost_source = "runtime"
         # Monotonic: a reported total below the persisted one is ignored.
         current["total_cost_usd"] = max(old_cost, float(cost))
     elif has_tokens:
@@ -2496,10 +2528,26 @@ def _persist_native_cumulative_usage(
                 # cache reads at their own rate; it falls back to the input
                 # rate for cache tokens when the catalog omits a cache price
                 # (e.g. ``databricks-*`` entries today).
+                # Tokens already attributed to another model keep their price:
+                # only this report's growth is charged at the active model's rate.
                 # Monotonic, like the explicit-cost branch: token totals are
                 # also client-SET, so a lowered token report can't drop the
                 # priced cost below the persisted figure.
-                current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                buckets = current.get("by_model")
+                buckets = buckets if isinstance(buckets, dict) else {}
+                if buckets.keys() - {model_name}:
+                    grown = {
+                        key: max(0, int(current.get(key, 0) or 0) - old_tokens[key])
+                        for key in _MODEL_TOKEN_KEYS
+                    }
+                    own = buckets.get(model_name)
+                    if isinstance(own, dict) and "total_cost_usd" not in own:
+                        # This model was unpriced so far; its earlier tokens count too.
+                        grown = {key: grown[key] + int(own.get(key, 0) or 0) for key in grown}
+                    current["total_cost_usd"] = old_cost + compute_llm_cost(grown, pricing)
+                else:
+                    current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                cost_source = getattr(pricing, "source", None) or "unknown"
 
     # ADD this report's growth (new - old) to the active model, not the whole
     # cumulative total, so per-model buckets sum to the flat total across model
@@ -2514,6 +2562,12 @@ def _persist_native_cumulative_usage(
             bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
                 0.0, float(current["total_cost_usd"]) - old_cost
             )
+        if cost_source is not None:
+            # Beside the buckets, which hold only numbers that can be summed.
+            sources = dict(current.get("cost_sources") or {})
+            known = sources.get(model_name, cost_source)
+            sources[model_name] = cost_source if known == cost_source else "mixed"
+            current["cost_sources"] = sources
 
     # Enforcement value (claude-native display/policy split). Stored
     # separately from the displayed ``total_cost_usd`` so the gate can read
@@ -2601,7 +2655,10 @@ async def _persist_external_session_usage(
         "cumulative_input_tokens",
         "cumulative_output_tokens",
     )
-    has_cumulative = any(body.data.get(k) is not None for k in _CUMULATIVE_USAGE_KEYS)
+    # A launch announces itself, and may close, without any usage of its own.
+    has_cumulative = any(
+        body.data.get(k) is not None for k in (*_CUMULATIVE_USAGE_KEYS, "usage_run")
+    )
     if raw_tokens is None and raw_window is None and not has_cumulative:
         raise OmnigentError(
             "external_session_usage requires at least one of "

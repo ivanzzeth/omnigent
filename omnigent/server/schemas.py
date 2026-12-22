@@ -2296,13 +2296,14 @@ class SandboxStatus(BaseModel):
 class NativeUsageBaseline(BaseModel):
     """Own-session cumulative usage for resuming a native usage reporter.
 
-    Excludes spawned sessions. Input includes cache reads, matching the native
+    Excludes spawned sessions. Input includes cache reads and writes, matching the native
     usage event contract rather than the display's separate token buckets.
     """
 
     cumulative_input_tokens: int = Field(default=0, ge=0)
     cumulative_output_tokens: int = Field(default=0, ge=0)
     cumulative_cache_read_input_tokens: int = Field(default=0, ge=0)
+    cumulative_cache_creation_input_tokens: int = Field(default=0, ge=0)
     cumulative_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
@@ -2552,7 +2553,7 @@ class SessionResponse(BaseModel):
         ``include_usage=true``, ``include_items=false``,
         ``include_liveness=false``, and ``refresh_state=false``.
     :param native_usage_baseline: Own cumulative usage baseline for Pi, Claude
-        native and Codex side chats, excluding descendants. Available even when
+        native, Codex and its side chats, excluding descendants. Available even when
         display usage aggregation is skipped; ``None`` for other harnesses or
         older servers.
     :param last_task_error: Error details from the most recently

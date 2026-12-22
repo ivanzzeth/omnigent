@@ -12,7 +12,7 @@ import importlib
 import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from omnigent.onboarding.providers import (
@@ -205,12 +205,16 @@ class ModelPricing:
     :param cache_write_per_token: Price per cache-write (cache-creation)
         input token (typically ~1.25x input), or ``None`` when
         unpublished.
+    :param source: Price table these rates came from: ``"provider"`` for the
+        session provider's configured rates, ``"catalog"`` for the shared model
+        catalog, or ``None`` when not stated.
     """
 
     input_per_token: float
     output_per_token: float
     cache_read_per_token: float | None = None
     cache_write_per_token: float | None = None
+    source: str | None = field(default=None, compare=False)
 
 
 def fetch_model_pricing(model: str) -> ModelPricing | None:
@@ -248,6 +252,7 @@ def fetch_model_pricing(model: str) -> ModelPricing | None:
                 if info.cache_write_price is not None
                 else None
             ),
+            source="catalog",
         )
 
     matches = find_catalog_models(model)
@@ -419,6 +424,7 @@ def fetch_model_pricing_with_provider(
                                 if family.pricing.cache_write_per_million is not None
                                 else None
                             ),
+                            source="provider",
                         )
         except Exception:
             # Provider lookup failed (e.g. malformed config); fall through to
