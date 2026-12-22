@@ -152,6 +152,10 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
         with lock:
             run_host(receipt, workspace_root)
     except ConnectionError as exc:
-        raise click.ClickException(str(exc)) from None
+        error = click.ClickException(str(exc))
+        if connection:
+            # Nothing was asked of the network yet, so starting again cannot help.
+            error.exit_code = 78
+        raise error from None
     except (KeyError, TypeError, ValueError):
         raise click.ClickException("invalid saved connection state") from None

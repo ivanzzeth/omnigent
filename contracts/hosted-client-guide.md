@@ -118,6 +118,84 @@ without that code is retried): the command stops, says so and exits with code 78
 Ask the organization for a new claim code instead of restarting it. Stopping the
 command also closes its sessions' terminals; allow a few seconds for them to exit.
 
+### Run it as a service
+
+Exit code 78 means that starting again cannot help: the connection ended, another
+client holds it, the saved state cannot be used, or the packages are mixed. A service
+manager must not restart after it. Everything else, including an unreachable service,
+is retried by the Host itself or by a restart. Replace each `/ABSOLUTE/...` path,
+`SERVER_URL` and `CONNECTION_ID`; `PATH` must reach `tmux` and `git`.
+
+Linux, `~/.config/systemd/user/omnigent-host.service`:
+
+```ini
+[Unit]
+Description=Omnigent Host
+
+[Service]
+ExecStart=/ABSOLUTE/client-env/bin/omnigent-host connect --server SERVER_URL --state-dir /ABSOLUTE/state --workspace-root /ABSOLUTE/workspaces --connection CONNECTION_ID
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+```
+
+Start it with `systemctl --user daemon-reload` and
+`systemctl --user enable --now omnigent-host`. It stops at logout unless
+`loginctl enable-linger` was run once for the account.
+
+macOS, `~/Library/LaunchAgents/ai.omnigent.host.plist`. launchd cannot exclude one exit
+code, so the small shell line reports 78 as a finished job and passes the stop signal on:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ai.omnigent.host</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>"$@" &amp; child=$!; trap 'kill -TERM $child' TERM; wait $child; code=$?; while kill -0 $child 2&gt;/dev/null; do wait $child; code=$?; done; [ $code -eq 78 ] &amp;&amp; exit 0; exit $code</string>
+    <string>omnigent-host</string>
+    <string>/ABSOLUTE/client-env/bin/omnigent-host</string><string>connect</string>
+    <string>--server</string><string>SERVER_URL</string>
+    <string>--state-dir</string><string>/ABSOLUTE/state</string>
+    <string>--workspace-root</string><string>/ABSOLUTE/workspaces</string>
+    <string>--connection</string><string>CONNECTION_ID</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/ABSOLUTE/state/host.log</string>
+  <key>StandardErrorPath</key><string>/ABSOLUTE/state/host.log</string>
+</dict>
+</plist>
+```
+
+Start it with `launchctl bootstrap gui/$(id -u)` and that file, stop it with
+`launchctl bootout gui/$(id -u)/ai.omnigent.host`.
+
+### Upgrade and go back
+
+1. Note the connection ID and its Host ID from the organization's connection list.
+2. Install all four packages into a new environment. Keep the old one.
+3. Stop the old service and wait until it has exited.
+4. Start the new client with the same `--state-dir`, `--workspace-root` and
+   `--connection`.
+5. Check that the list shows the same connection ID and Host ID online, then run one
+   turn in an existing session. A different ID means that a new claim was made: stop.
+6. To go back, stop the new client, wait until it has exited, and start the old
+   environment with its original command.
+
 ## Use the connection SDK
 
 The installed example calls `HostedConnectionClient.capabilities()` and

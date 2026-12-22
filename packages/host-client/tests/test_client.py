@@ -118,12 +118,12 @@ def test_a_connection_saved_by_an_earlier_client_is_reused_untouched(tmp_path, m
         runs.append(values)
         again = [*args, "--workspace-root", str(tmp_path / "work")]
         second = CliRunner().invoke(cli.main, again)
-        assert second.exit_code != 0 and "already running" in second.output
+        assert second.exit_code == 78 and "already running" in second.output
 
     monkeypatch.setattr(cli, "run_host", run_host)
 
     refused = CliRunner().invoke(cli.main, args)
-    assert refused.exit_code != 0 and "--workspace-root" in refused.output and runs == []
+    assert refused.exit_code == 78 and "--workspace-root" in refused.output and runs == []
     result = CliRunner().invoke(cli.main, [*args, "--workspace-root", str(tmp_path / "work")])
     assert result.exit_code == 0, result.output
     receipt, workspace_root = runs[0]
