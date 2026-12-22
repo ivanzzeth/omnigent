@@ -89,6 +89,17 @@ its organization names, and the Host then prints a line with that directory. A l
 below the root that leads outside it is refused as a workspace.
 Switching profiles does not move existing repositories or worktrees.
 
+Codex sessions need one exact Codex version, because the service only accepts a turn
+as finished when that version proves it. A matching Codex already on the computer is
+used. Otherwise the Host downloads its own copy (about 150 MB, 400 MB on disk) from
+the npm registry to `~/.omnigent/managed-codex`, checks it against a fixed SHA-512 and
+leaves the installed Codex and its sign-in alone. The Host is online meanwhile and
+offers Codex when the copy is ready; a failed download is retried. Set
+`OMNIGENT_CODEX_REGISTRY` to use an npm mirror; the usual proxy variables apply.
+`OMNIGENT_CODEX_PATH` names a Codex to use instead, which must have that version.
+Copies are available for Linux and macOS on x86_64 and arm64; only Linux x86_64 and
+macOS arm64 have been run so far.
+
 Network failures and temporary service errors reconnect automatically. A revoked
 or expired connection is final (HTTP 410 with code `host_connection_ended`; a 410
 without that code is retried): the command stops, says so and exits with code 78.

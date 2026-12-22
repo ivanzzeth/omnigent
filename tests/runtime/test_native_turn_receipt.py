@@ -1,5 +1,6 @@
 """Verify native receipts against persisted items, independently of generic lifecycle."""
 
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -91,6 +92,10 @@ def test_terminal_waits_for_all_exact_persisted_items(tmp_path, monkeypatch):
     assert terminal_hook.call_count == 1
 
 
+# How a program starts on this platform, so that it is not taken for a script.
+_EXECUTABLE = b"\xcf\xfa\xed\xfe" if sys.platform == "darwin" else b"\x7fELF"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["0.173.0", "0.174.0-alpha.1", "0.174.1", None, "0.174.0"])
 async def test_exact_direct_executable_version(tmp_path, monkeypatch, version):
@@ -100,7 +105,7 @@ async def test_exact_direct_executable_version(tmp_path, monkeypatch, version):
     from omnigent.inner import codex_executor
 
     cli = tmp_path / "codex"
-    cli.write_bytes(b"\x7fELFfixture")
+    cli.write_bytes(_EXECUTABLE + b"fixture")
     probe = AsyncMock(return_value=version)
     monkeypatch.setattr(codex_executor, "_codex_cli_version_text", probe)
     identity = await _probe_native_turn_executable(str(cli), [])
@@ -120,12 +125,12 @@ async def test_replaced_executable_during_version_probe(tmp_path, monkeypatch):
     from omnigent.inner import codex_executor
 
     cli = tmp_path / "codex"
-    cli.write_bytes(b"\x7fELFold")
+    cli.write_bytes(_EXECUTABLE + b"old")
 
     async def version(path, *, require_success):
         assert require_success
         replacement = tmp_path / "new"
-        replacement.write_bytes(b"\x7fELFnew")
+        replacement.write_bytes(_EXECUTABLE + b"new")
         replacement.replace(cli)
         return "0.174.0"
 

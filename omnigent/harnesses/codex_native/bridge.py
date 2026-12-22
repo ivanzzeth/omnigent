@@ -191,6 +191,7 @@ class CodexReceiptProcessBinding:
     def is_live(self) -> bool:
         import psutil
 
+        from omnigent.harnesses.codex_native.executable import process_executable
         from omnigent.inner.codex_executor import _codex_binary_identity
 
         try:
@@ -199,7 +200,7 @@ class CodexReceiptProcessBinding:
                 proc.create_time() == self.created_at
                 and proc.is_running()
                 and _codex_binary_identity(self.executable) == self.identity
-                and _codex_binary_identity(f"/proc/{self.pid}/exe") == self.identity
+                and _codex_binary_identity(process_executable(self.pid)) == self.identity
             )
         except (psutil.Error, OSError):
             return False

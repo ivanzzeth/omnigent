@@ -61,6 +61,10 @@ from omnigent.harnesses.codex_native.bridge import (
     write_policy_hook_config,
 )
 from omnigent.harnesses.codex_native.diagnostics import collect_codex_startup_diagnostics
+from omnigent.harnesses.codex_native.executable import (
+    RECEIPT_CODEX_VERSION,
+    is_native_executable,
+)
 from omnigent.harnesses.codex_native.launch_args import (
     _CODEX_VALUE_FLAGS,
     _merge_tables,
@@ -2555,20 +2559,24 @@ async def _probe_native_turn_executable(
     """Identify the actual direct stable Codex executable for the v1 receipt contract."""
     from omnigent.inner.codex_executor import _codex_binary_identity, _codex_cli_version_text
 
+    def without_receipts(reason: str) -> None:
+        # Codex itself still starts; only callers that need a receipt are refused.
+        _logger.info("Codex turns will not have receipts: %s", reason)
+
     if launch_args or not Path(executable).is_absolute():
-        return None
-    try:
-        with Path(executable).open("rb") as handle:
-            if handle.read(4) != b"\x7fELF":
-                return None  # Cannot verify executable wrappers or other process layouts.
-    except OSError:
-        return None
+        return without_receipts("Codex is started through a custom command")
+    if not is_native_executable(executable):
+        return without_receipts(f"{executable} is a script, not the Codex executable itself")
     before = _codex_binary_identity(executable)
     if before is None:
-        return None
+        return without_receipts(f"{executable} cannot be read")
     version = await _codex_cli_version_text(executable, require_success=True)
-    if version != "0.174.0" or _codex_binary_identity(executable) != before:
-        return None
+    if version != RECEIPT_CODEX_VERSION:
+        return without_receipts(
+            f"{executable} is version {version or 'unknown'}, not {RECEIPT_CODEX_VERSION}"
+        )
+    if _codex_binary_identity(executable) != before:
+        return without_receipts(f"{executable} was replaced while it was checked")
     return before
 
 
@@ -2796,8 +2804,14 @@ class CodexNativeAppServer:
                 )
                 if binding.is_live():
                     self.receipt_process = binding
-            except (psutil.Error, OSError):
-                pass
+                else:
+                    _logger.warning(
+                        "Codex turns will not have receipts: the process that "
+                        "started could not be matched to %s",
+                        executable,
+                    )
+            except (psutil.Error, OSError) as error:
+                _logger.warning("Codex turns will not have receipts: %r", error)
         if self.process_owner_lock is not None:
             register_codex_native_process(
                 pid=self.proc.pid,

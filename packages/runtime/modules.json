@@ -91,6 +91,7 @@
     "omnigent.harnesses.codex_native.bridge",
     "omnigent.harnesses.codex_native.diagnostics",
     "omnigent.harnesses.codex_native.elicitation",
+    "omnigent.harnesses.codex_native.executable",
     "omnigent.harnesses.codex_native.forwarder",
     "omnigent.harnesses.codex_native.hook",
     "omnigent.harnesses.codex_native.launch_args",

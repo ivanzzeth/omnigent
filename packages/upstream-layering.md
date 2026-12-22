@@ -100,6 +100,16 @@ requiring it made a clean public checkout depend on an earlier full-product
 build. The complete product retains its original generator and ownership.
 The missing-file counterexample and installed client journey check this boundary.
 
+## The Codex that turn receipts rely on
+
+`harnesses/codex_native/executable.py` owns the one Codex version whose turns can be
+proven finished, how an executable is recognized, and the copy `omnigent-host`
+prepares. The upgrade steps are beside the version. Codex lookup, readiness and
+sign-in now all honor `OMNIGENT_CODEX_PATH`, which the Host sets to its choice.
+`HostProcess` takes the managed copy as an option, so `omnigent host` and local
+sessions keep using any installed Codex. Upgrade checks: `test_executable.py`,
+`test_managed_codex.py`, the receipt tests, and a real journey on Linux and macOS.
+
 ## Explicit native tool startup and event preservation
 
 `harnesses/native_tool_startup.py` adds a launch/session/relay-bound observation

@@ -71,6 +71,7 @@ def capabilities():
 
 
 def run_host(receipt: dict, workspace_root: Path | None) -> None:
+    from omnigent.harnesses.codex_native.executable import ManagedCodex
     from omnigent.host import crash_reporting
     from omnigent.host.connect import HostConnectError, HostProcess
     from omnigent.host.identity import HostIdentity
@@ -85,6 +86,7 @@ def run_host(receipt: dict, workspace_root: Path | None) -> None:
             repository_root=(workspace_root or Path.home() / ".omnigent" / "repositories")
             .expanduser()
             .absolute(),
+            managed_codex=ManagedCodex(),
         )
         crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
         try:

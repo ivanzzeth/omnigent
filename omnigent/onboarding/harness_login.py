@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import urlparse
 
+from omnigent.harness_startup_config import resolve_harness_path
+
 _RPC_TIMEOUT_S = 10.0
 
 
@@ -61,7 +63,7 @@ class CodexLoginSession:
 
     async def start_app_server(self) -> None:
         """Spawn and initialize the underlying Codex app-server."""
-        codex = shutil.which("codex")
+        codex = shutil.which(resolve_harness_path("codex") or "codex")
         if codex is None:
             raise RuntimeError("codex is not installed")
         self._process = await asyncio.create_subprocess_exec(

@@ -11,6 +11,7 @@ from queue import Empty, Queue
 from typing import Any, cast
 
 from omnigent.harness_accounts import HarnessAccount, HarnessAccounts
+from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner import _proc
 from omnigent.onboarding.opencode_auth import _ENV_PROVIDER_VARS, opencode_auth_summary
 
@@ -30,7 +31,7 @@ class _StdioJsonRpc:
         timeout_s: float = _PROBE_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        codex = shutil.which("codex")
+        codex = shutil.which(resolve_harness_path("codex") or "codex")
         if codex is None:
             raise FileNotFoundError("codex is not installed")
         self._deadline = time.monotonic() + timeout_s
@@ -125,7 +126,7 @@ def _codex_account(
     deadline: float,
     cancel_event: threading.Event | None,
 ) -> HarnessAccount | None:
-    if shutil.which("codex") is None:
+    if shutil.which(resolve_harness_path("codex") or "codex") is None:
         return None
     rpc: _StdioJsonRpc | None = None
     try:

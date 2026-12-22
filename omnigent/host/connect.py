@@ -68,6 +68,7 @@ from omnigent.harness_aliases import (
     is_claude_sdk_harness_name,
 )
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
+from omnigent.harnesses.codex_native.executable import CodexUnavailableError, ManagedCodex
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
@@ -351,6 +352,12 @@ HARNESS_LOGIN_COMPLETION_TIMEOUT_S = 15 * 60.0
 # cadence so quick-probe staleness never exceeds a full-refresh window.
 HARNESS_READINESS_QUICK_PROBE_CACHE_TTL_S = 60.0
 _quick_probe_cache: dict[str, float] = {}
+
+_NATIVE_CODEX = frozenset({"codex-native", "native-codex"})
+_CODEX_FIRST_CHECK_S = 10.0
+_CODEX_RECHECK_S = 60.0
+_CODEX_RETRY_BASE_S = 30.0
+_CODEX_RETRY_MAX_S = 600.0
 _quick_probe_cached: dict[str, bool] = {}
 
 
@@ -1419,6 +1426,7 @@ class HostProcess:
         interactive_shells: list[str] | None = None,
         repository_root: Path | None = None,
         server_still_ours: Callable[[], bool] | None = None,
+        managed_codex: ManagedCodex | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1430,6 +1438,8 @@ class HostProcess:
         :param repository_root: Optional local-owner repository root; never read from a frame.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
+        :param managed_codex: Provides native Codex on a host whose callers need
+            its turns proven finished. Without it, any installed Codex is used.
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
@@ -1639,6 +1649,54 @@ class HostProcess:
         self._lifecycle_lock = lifecycle_lock
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lifecycle_lost = asyncio.Event()
+        # Why native Codex cannot run here yet; only a host that manages it says so.
+        self._managed_codex = managed_codex
+        self._codex_problem = None if managed_codex is None else "it is still being checked"
+        self._codex_checked = asyncio.Event()
+        self._codex_became_ready = False
+        self._codex_task: asyncio.Task[None] | None = None
+
+    def _codex_unavailable_reason(self) -> str | None:
+        """Say why this host cannot run native Codex now, when it manages its own."""
+        if self._managed_codex is None or self._codex_problem is not None:
+            return self._codex_problem
+        if not self._managed_codex.unchanged():
+            return "the Codex this host uses was replaced and is being checked again"
+        return None
+
+    async def _prepare_codex_loop(self, codex: ManagedCodex) -> None:
+        """Keep a Codex ready whose turns can be proven finished."""
+        loop = asyncio.get_running_loop()
+
+        def report(message: str) -> None:
+            if message != self._codex_problem:
+                self._codex_problem = message
+                _logger.info("Codex: %s", message)
+                _print_host_status(f"Codex: {message}")
+            loop.call_soon_threadsafe(self._codex_checked.set)
+
+        retry_s = _CODEX_RETRY_BASE_S
+        while True:
+            try:
+                path = await self._run_host_subprocess_in_thread(lambda: codex.select(report))
+            except Exception as error:
+                if not isinstance(error, CodexUnavailableError):
+                    _logger.exception("Could not prepare Codex")
+                report(str(error))
+                await asyncio.sleep(retry_s)
+                retry_s = min(retry_s * 2, _CODEX_RETRY_MAX_S)
+                continue
+            if self._codex_problem is not None or os.environ.get("OMNIGENT_CODEX_PATH") != path:
+                # Runners, sign-in and readiness all resolve Codex from this name.
+                os.environ["OMNIGENT_CODEX_PATH"] = path
+                self._codex_problem = None
+                _invalidate_quick_probe_cache()
+                self._codex_became_ready = True
+                _logger.info("Codex: using %s", path)
+                _print_host_status(f"Codex: ready ({path})")
+            self._codex_checked.set()
+            retry_s = _CODEX_RETRY_BASE_S
+            await asyncio.sleep(_CODEX_RECHECK_S)
 
     def _tracked_runner_pids(self) -> set[int]:
         """Return child PIDs whose exit status still belongs to a process handle.
@@ -2274,6 +2332,14 @@ class HostProcess:
                     error_code=str(exc).partition(":")[0],
                     error_category=ErrorCategory.CONFIG,
                 )
+
+        codex_problem = self._codex_unavailable_reason()
+        if codex_problem is not None and frame.harness in _NATIVE_CODEX:
+            return self._launch_failed(
+                frame,
+                f"Codex is not ready on host {self._identity.name!r}: {codex_problem}",
+                error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
+            )
 
         has_binding = (
             frame.harness is not None
@@ -5335,8 +5401,17 @@ class HostProcess:
         startup: bool,
     ) -> dict[str, HarnessAvailability] | None:
         """Collect harness readiness without letting a probe break the channel."""
+        if startup and self._managed_codex is not None:
+            # Usually an instant check; a download reports itself and is not waited for.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._codex_checked.wait(), _CODEX_FIRST_CHECK_S)
         try:
-            return await self._run_host_subprocess_in_thread(configured_harness_map)
+            configured = await self._run_host_subprocess_in_thread(configured_harness_map)
+            if self._codex_unavailable_reason() is not None:
+                configured.update(
+                    {h: HARNESS_BINARY_MISSING for h in _NATIVE_CODEX if h in configured}
+                )
+            return configured
         except Exception as exc:
             _logger.exception("Host harness readiness probe failed")
             if startup:
@@ -5575,6 +5650,10 @@ class HostProcess:
         self._reaper_task = asyncio.create_task(
             self._orphan_reaper_loop(), name="host-orphan-reaper"
         )
+        if self._managed_codex is not None:
+            self._codex_task = asyncio.create_task(
+                self._prepare_codex_loop(self._managed_codex), name="host-codex"
+            )
         # Bind this daemon's lifetime to its registry record before starting
         # host-owned cleanup. The previous daemon holds this lock until its
         # runners have been terminated, so the delayed startup pass cannot
@@ -5824,6 +5903,12 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._capability_init_task
                 self._capability_init_task = None
+            if self._codex_task is not None and self._managed_codex is not None:
+                self._managed_codex.cancel()
+                self._codex_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._codex_task
+                self._codex_task = None
             if self._zygote_prestart_task is not None:
                 self._zygote_prestart_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -6389,13 +6474,17 @@ class HostProcess:
             generation = self._capability_generation
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            refresh_full = configured is None or now >= next_full
+            refresh_full = configured is None or now >= next_full or self._codex_became_ready
+            self._codex_became_ready = False
             if now >= next_quick:
                 next_quick = now + HARNESS_READINESS_REFRESH_INTERVAL_S
                 if not refresh_full and configured is not None:
                     try:
                         refresh_full = await asyncio.to_thread(
-                            _unavailable_harness_became_ready, configured
+                            _unavailable_harness_became_ready,
+                            configured
+                            if self._codex_unavailable_reason() is None
+                            else {k: v for k, v in configured.items() if k not in _NATIVE_CODEX},
                         )
                     except Exception:
                         _logger.exception("Host harness quick readiness probe failed")

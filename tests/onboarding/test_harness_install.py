@@ -2140,3 +2140,23 @@ def test_missing_harness_cli_lets_a_slow_kimi_through_sub_agent_dispatch(
     assert probe_timeouts == [hi._DEFAULT_CLI_PROBE_TIMEOUT_S]
     # The probe stays inconclusive for callers that need a verified CLI.
     assert hi.harness_cli_installed(hi.KIMI_KEY) is False
+
+
+def test_selected_codex_is_used_for_readiness_and_login(tmp_path, monkeypatch) -> None:
+    """The Codex a session launches also answers whether it is installed and signed in."""
+    selected = tmp_path / "codex"
+    selected.touch(mode=0o755)
+    probed = []
+
+    def _run(argv: list[str], **kwargs: object):
+        probed.append(argv[0])
+        return subprocess.CompletedProcess(argv, 0, stdout="codex-cli 0.174.0", stderr="")
+
+    monkeypatch.setattr(hi, "run_isolated", _run)
+    monkeypatch.setattr(hi.subprocess, "run", _run)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(selected))
+    hi.invalidate_harness_probe_caches()
+    assert hi.harness_cli_installed("openai")
+    assert hi.harness_cli_logged_in("openai")
+    assert set(probed) == {str(selected)}
