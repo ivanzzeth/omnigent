@@ -149,7 +149,15 @@ unproven termination fails closed instead of starting a replacement thread.
 Only a context that provably never had a thread starts a new session.
 Old execution, Runner and cancellation credentials cannot operate the new turn.
 
-The refusal is 409 `{"error": "native_context_unavailable", "reason": "<reason>"}`
+When the computer is disconnected, a create answers 503
+`{"error": {"code": "host_offline", "message": "..."}}`, and a preparation answers 503
+`execution_host_unavailable`. Both mean that no session was created and no input was
+sent. Repeat the exact request once the computer reconnects, or cancel the generation:
+the cancellation is terminal with `already_absent` at once, without the computer.
+If the computer disconnects after a session may exist, the create reports `uncertain`
+instead. An older service answers 400 `invalid_input` and then `uncertain`.
+
+A context refusal is 409 `{"error": "native_context_unavailable", "reason": "<reason>"}`
 (`NativeContextUnavailable` in the contract). An older service omits `reason`:
 
 | `reason` | Meaning and action |
