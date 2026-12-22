@@ -9,6 +9,7 @@ import platform
 import secrets
 import time
 import uuid
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import click
@@ -23,11 +24,42 @@ from omnigent_host_client.client import (
 )
 from omnigent_host_client.state import ConnectionState
 
+# Released together and pinned to each other; see the packages' own metadata.
+_CLIENT_PACKAGES = (
+    "omnigent-host-client",
+    "omnigent-runtime",
+    "omnigent-client",
+    "omnigent-protocol",
+)
+
+
+def _require_one_release() -> None:
+    """Stop before any work when an upgrade replaced only some client packages.
+
+    pip reports such a mix but still installs it and exits zero, and the mismatch
+    would otherwise surface later as an unrelated error in a live connection.
+    """
+    installed = {}
+    for package in _CLIENT_PACKAGES:
+        try:
+            installed[package] = version(package)
+        except PackageNotFoundError:
+            continue  # A source checkout or full product install has no such metadata.
+    if len(set(installed.values())) > 1:
+        found = "\n".join(f"  {package} {value}" for package, value in installed.items())
+        error = click.ClickException(
+            f"client packages from different releases are installed:\n{found}\n"
+            "Install all four from the same release, then try again."
+        )
+        error.exit_code = 78
+        raise error
+
 
 @click.group()
 @click.version_option(VERSION)
 def main():
     """Connect this computer to an explicitly selected hosted service."""
+    _require_one_release()
 
 
 @main.command()

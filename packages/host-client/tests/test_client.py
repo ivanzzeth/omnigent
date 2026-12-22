@@ -164,3 +164,39 @@ def test_ended_connection_is_reported_without_server_text(tmp_path, monkeypatch,
     assert refused.value.exit_code == 78
     assert expected in refused.value.message
     assert "synthetic" not in refused.value.message
+
+
+def _installed(monkeypatch, versions):
+    def version(package):
+        if package not in versions:
+            raise cli.PackageNotFoundError(package)
+        return versions[package]
+
+    monkeypatch.setattr(cli, "version", version)
+
+
+def test_mixed_client_releases_stop_before_any_command(monkeypatch):
+    _installed(
+        monkeypatch,
+        {
+            "omnigent-host-client": "1.0.post2",
+            "omnigent-runtime": "1.0.post1",
+            "omnigent-client": "1.0.post1",
+            "omnigent-protocol": "1.0.post1",
+        },
+    )
+    result = CliRunner().invoke(cli.main, ["capabilities"])
+    assert result.exit_code == 78
+    assert "omnigent-host-client 1.0.post2" in result.output
+    assert "omnigent-runtime 1.0.post1" in result.output
+    assert "claim_api_version" not in result.output
+
+
+@pytest.mark.parametrize(
+    "versions", [dict.fromkeys(cli._CLIENT_PACKAGES, "1.0.post2"), {}], ids=["release", "source"]
+)
+def test_one_release_or_a_source_checkout_starts(monkeypatch, versions):
+    _installed(monkeypatch, versions)
+    result = CliRunner().invoke(cli.main, ["capabilities"])
+    assert result.exit_code == 0
+    assert json.loads(result.output)["client"] == "omnigent-host"
