@@ -1295,6 +1295,134 @@ async def test_launch_refuses_a_directory_replaced_by_an_escaping_link(tmp_path:
     assert host._runners == {}
 
 
+async def test_launch_creates_nothing_through_an_escaping_link(tmp_path: Path) -> None:
+    """A missing leaf is recreated at launch, so the refusal must come before that."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "escape").symlink_to(outside)
+    result = await _rooted_host(root)._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="missing-leaf",
+            binding_token="synthetic-binding",
+            workspace=str(root / "escape" / "new"),
+        )
+    )
+    assert result.status == "failed"
+    assert list(outside.iterdir()) == []
+
+
+async def test_launch_checks_again_after_its_own_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A swap while the launch gathers its environment must not reach the spawn."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    workspace = root / "project"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+
+    def swap(*args: object, **kwargs: object) -> dict[str, str]:
+        workspace.rename(root / "moved")
+        workspace.symlink_to(outside)
+        return _build_runner_env(*args, **kwargs)
+
+    monkeypatch.setattr("omnigent.host.connect._build_runner_env", swap)
+    with patch("omnigent.host.connect.subprocess.Popen") as spawn:
+        result = await _rooted_host(root)._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="swapped",
+                binding_token="synthetic-binding",
+                workspace=str(workspace),
+            )
+        )
+    assert result.status == "failed" and "outside" in (result.error or "")
+    spawn.assert_not_called()
+
+
+def _names_same_entry(path: Path, other: Path) -> bool:
+    return path.exists() and other.exists() and os.path.samefile(path, other)
+
+
+@pytest.mark.parametrize("spelling", ["case", "unicode"])
+def test_root_is_recognized_in_every_spelling_its_filesystem_accepts(
+    tmp_path: Path, spelling: str
+) -> None:
+    """macOS volumes match names without regard to case or Unicode composition."""
+    name, other = {"case": ("Root", "rOOT"), "unicode": ("caf\u00e9", "cafe\u0301")}[spelling]
+    root, outside = tmp_path / name, tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (root / "same").symlink_to(root / "project")
+    (root / "escape").symlink_to(outside)
+    (root / "respelled").symlink_to(tmp_path / other / "project")
+    if not _names_same_entry(root, tmp_path / other):
+        pytest.skip("this filesystem keeps the two spellings apart")
+    for chosen, used in ((root, tmp_path / other), (tmp_path / other, root)):
+        host = _rooted_host(chosen)
+
+        def stat(path: Path, host: HostProcess = host) -> HostStatResultFrame:
+            return host._handle_stat(HostStatFrame(request_id="stat", path=str(path)))
+
+        assert stat(used / "project").exists
+        assert stat(used / "same").exists
+        assert stat(used / "respelled").exists
+        assert stat(used / "escape").status == "failed"
+
+
+def test_root_is_compared_by_identity_not_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rule on any platform: a resolver may return another valid spelling."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (root / "escape").symlink_to(outside)
+    (tmp_path / "ROOT").symlink_to(root)
+    host = _rooted_host(root)
+    real = os.path.realpath
+
+    def respelled(path: object, **kwargs: object) -> str:
+        return real(path, **kwargs).replace(str(root), str(tmp_path / "ROOT"))  # type: ignore[call-overload]
+
+    monkeypatch.setattr("omnigent.host.connect.os.path.realpath", respelled)
+    ok = host._handle_stat(HostStatFrame(request_id="ok", path=str(root / "project")))
+    refused = host._handle_stat(HostStatFrame(request_id="no", path=str(root / "escape")))
+    assert ok.exists
+    assert refused.status == "failed"
+
+
+@pytest.mark.parametrize("inside", [True, False])
+async def test_launch_outside_the_root_is_announced_but_allowed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    inside: bool,
+) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    (root / "project").mkdir(parents=True)
+    elsewhere.mkdir()
+    workspace = root / "project" if inside else elsewhere
+    host = _rooted_host(root)
+    original_popen = subprocess.Popen
+    with (
+        caplog.at_level(logging.WARNING, logger="omnigent.host.connect"),
+        patch(
+            "omnigent.host.connect.subprocess.Popen",
+            side_effect=lambda _args, **_kwargs: original_popen(["sleep", "10"]),
+        ),
+    ):
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="outside", binding_token="synthetic-binding", workspace=str(workspace)
+            )
+        )
+    _cleanup_host(host)
+    assert result.status == "launched", result.error
+    for output in (caplog.text, capsys.readouterr().out):
+        assert ("outside the workspace root" in output) is not inside
+        assert (str(elsewhere) in output) is not inside
+
+
 @pytest.mark.parametrize("rooted", [True, False])
 async def test_launch_hands_the_approved_directory_to_the_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rooted: bool

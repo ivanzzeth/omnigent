@@ -83,8 +83,10 @@ Once enrolled, reconnect without another claim:
 A lost claim reply or interrupted credential write has a saved attempt ID. Retry
 with `--claim-attempt "$ATTEMPT_ID"` and the same server/state directory. This
 recovers the original identity; it does not enroll another computer. `--workspace-root`
-can separately choose the local repository root. A link below that root that leads
-outside it is refused as a workspace; other directories are not limited by it.
+can separately choose the local repository root. It only says where repositories are
+kept and does not limit where sessions may run: a session can use any other directory
+its organization names, and the Host then prints a line with that directory. A link
+below the root that leads outside it is refused as a workspace.
 Switching profiles does not move existing repositories or worktrees.
 
 Network failures and temporary service errors reconnect automatically. A revoked

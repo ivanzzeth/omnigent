@@ -994,22 +994,37 @@ def _refusal_code(body: bytes) -> str | None:
 _WORKSPACE_LEAVES_ROOT = "path links outside this machine's workspace root"
 
 
+def _is_inside(root: Path, path: Path) -> bool:
+    """Whether *path* or one of its parents is the directory *root*.
+
+    Directories are compared by identity: one volume can accept several spellings
+    of the same name, for example another case or Unicode form on macOS.
+    """
+    try:
+        expected = os.stat(root)
+    except OSError:
+        return False
+    for parent in (path, *path.parents):
+        try:
+            if os.path.samestat(os.stat(parent), expected):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _leaves_repository_root(root: Path | None, path: str) -> bool:
     """Whether *path* goes through the owner's root but links to somewhere outside it.
 
-    Ancestors are compared by identity, so an alias of the root itself (such as
-    macOS ``/tmp``) counts as the root. A path that never enters the root is a
-    separate choice this check does not restrict.
+    An alias of the root itself (such as macOS ``/tmp``) counts as the root. A path
+    that never enters the root is a separate choice this check does not restrict.
 
     :param root: Resolved local-owner root, or ``None`` when none was chosen.
     :param path: Absolute path on this machine, e.g. ``"/srv/work/project"``.
     """
     if root is None:
         return False
-    canonical = str(root)
-    lexical = Path(path)
-    enters = any(os.path.realpath(parent) == canonical for parent in (lexical, *lexical.parents))
-    return enters and not Path(os.path.realpath(path)).is_relative_to(root)
+    return _is_inside(root, Path(path)) and not _is_inside(root, Path(os.path.realpath(path)))
 
 
 class HostConnectError(Exception):
@@ -2383,6 +2398,19 @@ class HostProcess:
             ):
                 return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
             env[RUNNER_WORKSPACE_TARGET_ENV_VAR] = target
+            if not await asyncio.to_thread(_is_inside, self._repository_root, Path(target)):
+                _logger.warning(
+                    "Launching session %r in %r, outside the workspace root %r",
+                    frame.session_id or "<unknown>",
+                    target,
+                    str(self._repository_root),
+                )
+                print(
+                    "  ! Session runs outside the workspace root\n"
+                    f"    workspace: {target!r}\n"
+                    f"    workspace root: {str(self._repository_root)!r}",
+                    flush=True,
+                )
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
