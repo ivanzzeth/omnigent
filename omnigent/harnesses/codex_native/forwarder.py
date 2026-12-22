@@ -9960,6 +9960,8 @@ async def _post_status(
     :param compaction_model: Previous model a failed pre-turn compaction ran
         on, so the server can explain that switching models won't help.
     :param selected_model: The thread's selected model for that failure.
+    :param native_turn_terminal: Terminal evidence to commit with the edge. If the
+        server refuses it, the edge is published without it.
     :returns: ``True`` when the server accepted the edge.
     """
     data: _JsonObject = {"status": status}
@@ -9981,6 +9983,28 @@ async def _post_status(
             event_type="external_session_status",
             data=data,
         )
+        if (
+            native_turn_terminal is not None
+            and response is not None
+            and response.status_code == 409
+        ):
+            # The server refuses unverified evidence before it applies any part of
+            # the edge. The turn still ended: without this, the session looks busy
+            # until its caller times out. Report the end and leave it unproven.
+            _logger.warning(
+                "native turn evidence refused; publishing its status unproven: "
+                "session=%s response_id=%s status=%s",
+                session_id,
+                response_id,
+                status,
+            )
+            del data["native_turn_terminal"]
+            response = await _post_session_event(
+                client,
+                session_id,
+                event_type="external_session_status",
+                data=data,
+            )
     _log_failed_session_event_post("external_session_status", response)
     return response is not None and response.status_code < 400
 

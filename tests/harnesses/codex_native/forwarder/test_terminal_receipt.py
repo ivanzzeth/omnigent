@@ -104,6 +104,8 @@ class _Lab:
         self.bridge_dir.mkdir()
         self.statuses: list[dict[str, Any]] = []
         self.reject_items: set[str] = set()
+        self.status_failures: list[int] = []
+        self.status_posts: list[dict[str, Any]] = []
         self.client = httpx.AsyncClient(
             base_url="http://ap.test", transport=httpx.MockTransport(self._serve)
         )
@@ -131,6 +133,9 @@ class _Lab:
             if body.get("type") == "external_conversation_item":
                 return self._persist(body, data)
             if body.get("type") == "external_session_status":
+                self.status_posts.append(data)
+                if data["status"] != "running" and self.status_failures:
+                    return httpx.Response(self.status_failures.pop(0), json={})
                 if "native_turn_terminal" in data:
                     evidence = NativeTurnTerminalEvidence.model_validate(
                         data["native_turn_terminal"]
@@ -365,3 +370,41 @@ async def test_interrupted_partial_reply_stays_unproven(lab: _Lab) -> None:
     await lab.deliver({"method": "item/agentMessage/delta", "params": delta})
     await lab.finish(_POSITIONAL[:3], "interrupted")
     lab.assert_unproven()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_refused_evidence_still_delivers_the_status(lab: _Lab, status: str) -> None:
+    """The server refuses the evidence, not the news that the turn ended."""
+    await lab.deliver(*_LIVE)
+    # An item the server accepted but no longer holds makes the evidence unverifiable.
+    lab.store.get_item = Mock(return_value=None)  # type: ignore[method-assign]
+    await lab.finish(_POSITIONAL, status)
+    lab.assert_unproven()
+    assert lab.ending["status"] == ("idle" if status == "completed" else "failed")
+    assert lab.ending["response_id"] == f"codex_{_TURN}"
+    refused = [post for post in lab.status_posts if "native_turn_terminal" in post]
+    assert refused and lab.status_posts[-1] == {
+        key: value for key, value in refused[-1].items() if key != "native_turn_terminal"
+    }
+
+
+@pytest.mark.asyncio
+async def test_transient_conflict_keeps_the_evidence(lab: _Lab) -> None:
+    """A conflict that clears on retry must not cost the turn its proof."""
+    await lab.deliver(*_LIVE)
+    lab.status_failures = [409]
+    await lab.finish(_POSITIONAL)
+    lab.assert_proven(_SOURCES)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [400, 403, 503])
+async def test_other_refusals_are_not_downgraded(lab: _Lab, code: int) -> None:
+    """Only a refused receipt is dropped; authority and outages keep failing."""
+    await lab.deliver(*_LIVE)
+    lab.status_failures = [code] * 9
+    await lab.finish(_POSITIONAL)
+    lab.terminal_hook.assert_not_called()
+    ending = [post for post in lab.status_posts if post["status"] != "running"]
+    assert ending and all("native_turn_terminal" in post for post in ending)
