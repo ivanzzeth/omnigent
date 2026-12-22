@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnigent-runtime"
-version = "0.24.0.post2"
+version = "0.24.0.post3"
 license = "Apache-2.0"
 description = "Local Host, Runner and native coding-agent execution mechanisms"
 requires-python = ">=3.12"
