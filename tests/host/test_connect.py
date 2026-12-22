@@ -13389,3 +13389,36 @@ async def test_handle_model_options_cursor_auto_and_recovery(
         HostModelOptionsFrame(request_id="retry", harness="cursor-native")
     )
     assert recovered.status == "ok" and recovered.models[0]["id"] == "auto"
+
+
+async def test_restarted_host_proves_the_exit_of_a_runner_it_launched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A new Host process has no handles; the recorded identity still answers."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def spawn(*_args: object) -> tuple[subprocess.Popen[bytes], Path]:
+        spawned.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]))
+        return spawned[-1], tmp_path / "runner.log"
+
+    host = _make_host_process()
+    monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
+    launched = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="launch", binding_token="binding", workspace=str(tmp_path), harness=None
+        )
+    )
+    assert launched.status == "launched" and launched.runner_id is not None, launched
+    query = HostRunnerStatusFrame(request_id="status", runner_id=launched.runner_id)
+    try:
+        # The process outlived its Host: that is never reported as an exit.
+        assert (await _make_host_process()._handle_runner_status(query)).status == "unknown"
+    finally:
+        spawned[0].kill()
+        spawned[0].wait(5)
+    assert (await _make_host_process()._handle_runner_status(query)).status == "dead"
+    never = HostRunnerStatusFrame(request_id="status", runner_id="runner_never_launched")
+    assert (await _make_host_process()._handle_runner_status(never)).status == "unknown"
+    for watcher in list(host._watcher_tasks):
+        watcher.cancel()

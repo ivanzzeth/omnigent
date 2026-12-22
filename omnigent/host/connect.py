@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, SupportsIndex, SupportsInt, TypeVar, cast
+from urllib.parse import quote
 
 import click
 import httpx
@@ -168,7 +169,13 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
-from omnigent.host.runner_exit import RunnerExitRecords, runner_exit_confirmed, runner_exit_status
+from omnigent.host.paths import _local_data_dir
+from omnigent.host.runner_exit import (
+    RunnerExitRecords,
+    RunnerLaunchRecords,
+    runner_exit_confirmed,
+    runner_exit_status,
+)
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
@@ -1388,6 +1395,10 @@ class HostProcess:
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
         self._runner_exits: RunnerExitRecords[_RunnerHandle] = RunnerExitRecords()
+        self._runner_launches = RunnerLaunchRecords(
+            _local_data_dir() / "runner-launches" / quote(identity.host_id, safe="")
+        )
+        self._runner_launches.prune()
         self._worktree_leases: dict[int, WorktreeLease] = {}
         from omnigent.onboarding.provider_config import load_config
 
@@ -2353,10 +2364,15 @@ class HostProcess:
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
         self._invalidate_runner_exit(runner_id)
+
+        def spawn_and_record() -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
+            self._runner_launches.discard(runner_id)
+            spawned, output = self._spawn_runner_proc(env, _session_slug, workspace)
+            self._runner_launches.remember(runner_id, spawned.pid)
+            return spawned, output
+
         with self._host_subprocess_op():
-            spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
-            )
+            spawn = asyncio.ensure_future(asyncio.to_thread(spawn_and_record))
             try:
                 proc, log_path = await asyncio.shield(spawn)
                 # A runner now exists and may connect on its own.
@@ -2815,7 +2831,8 @@ class HostProcess:
         status queries remain independent.
 
         A tracked running process is ``alive`` (booting or serving), an
-        exited original process is ``dead``, including a recently retired handle.
+        exited original process is ``dead``, including a recently retired handle
+        and one whose recorded launch identity is gone after a Host restart.
         Without an original identity or a pending launch it is ``unknown``.
 
         :param frame: The status query frame.
@@ -2825,7 +2842,16 @@ class HostProcess:
             # Shield shared completions from a status request's cancellation.
             await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
         handle = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
-        if handle is None or handle.status_superseded:
+        if handle is None:
+            # A restarted Host has no handle but may still prove the exit.
+            exited = await asyncio.to_thread(self._runner_launches.exited, frame.runner_id)
+            relaunched = (
+                frame.runner_id in self._runners
+                or self._runner_exits.get(frame.runner_id) is not None
+                or frame.runner_id in self._pending_runner_launches
+            )
+            status = "dead" if exited and not relaunched else "unknown"
+        elif handle.status_superseded:
             status = "unknown"
         else:
             # Keep process observation off the control loop and use the same
@@ -4365,8 +4391,6 @@ class HostProcess:
 
     def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
         """Read the bound session bundle using this host's existing credentials."""
-        from urllib.parse import quote
-
         from omnigent.automations_availability import (
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
