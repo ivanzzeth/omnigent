@@ -387,12 +387,31 @@
             "title": "Generation",
             "type": "integer"
           },
+          "harness": {
+            "description": "Canonical harness that starts, resolved from the plan's executor.",
+            "title": "Harness",
+            "type": "string"
+          },
           "host_id": {
             "title": "Host Id",
             "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model that starts. Null means undetermined: the Host or the harness decides it and it is not known before the start.",
+            "title": "Model"
           }
         },
         "required": [
+          "harness",
+          "model",
           "execution_id",
           "generation",
           "binding_digest",
@@ -847,6 +866,11 @@
               }
             ]
           },
+          "harness": {
+            "description": "Canonical harness that starts, resolved from the plan's executor.",
+            "title": "Harness",
+            "type": "string"
+          },
           "head": {
             "anyOf": [
               {
@@ -862,6 +886,18 @@
           "host_id": {
             "title": "Host Id",
             "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model that starts. Null means undetermined: the Host or the harness decides it and it is not known before the start.",
+            "title": "Model"
           },
           "project_id": {
             "anyOf": [
@@ -895,6 +931,8 @@
           }
         },
         "required": [
+          "harness",
+          "model",
           "execution_id",
           "generation",
           "binding_digest",
