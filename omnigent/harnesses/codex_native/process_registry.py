@@ -15,8 +15,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TypedDict
 
+from omnigent._platform import IS_LINUX
 from omnigent.harnesses.codex_native.state import _codex_native_state_root
-from omnigent.inner._proc import process_alive
+from omnigent.inner._proc import process_alive, process_create_time
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
 try:
@@ -35,6 +36,7 @@ _KILL_WAIT_S = 2.0
 # A killed process counts as exited while its last threads still hold its files.
 _OWNER_LOCK_RELEASE_WAIT_S = 3.0
 _POLL_S = 0.02
+_PS_IDENTITY_PREFIX = "ps:"
 
 
 @dataclass(frozen=True)
@@ -338,7 +340,10 @@ def _end_processes(entries: list[CodexNativeProcessEntry]) -> list[CodexNativePr
 
 
 def _exited(entry: CodexNativeProcessEntry) -> bool:
-    return not process_alive(entry.pid) or _process_matches_entry(entry) is False
+    if not process_alive(entry.pid):
+        return True
+    # Without a recorded identity a live process cannot be told from a reused id.
+    return entry.process_start_identity is not None and _process_matches_entry(entry) is False
 
 
 @contextlib.contextmanager
@@ -501,11 +506,18 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _process_matches_entry(entry: CodexNativeProcessEntry) -> bool | None:
-    if entry.process_start_identity is not None:
+    recorded = entry.process_start_identity
+    if recorded is not None and recorded.startswith(_PS_IDENTITY_PREFIX):
+        # An older release wrote what ``ps`` prints: to the second, and in the time
+        # zone and language it ran with. It can confirm the process, never deny it.
+        if not _pid_alive(entry.pid):
+            return False
+        return True if _ps_start_identity(entry.pid) == recorded else None
+    if recorded is not None:
         current_identity = _process_start_identity(entry.pid)
         if current_identity is None:
             return None if _pid_alive(entry.pid) else False
-        return current_identity == entry.process_start_identity
+        return current_identity == recorded
     if not _pid_alive(entry.pid):
         return False
     cmdline = _process_cmdline(entry.pid)
@@ -515,6 +527,10 @@ def _process_matches_entry(entry: CodexNativeProcessEntry) -> bool | None:
 
 
 def _process_start_identity(pid: int) -> str | None:
+    """Return an identity that clock, time zone and language changes leave alone."""
+    if not IS_LINUX:
+        started_at = process_create_time(pid)
+        return None if started_at is None else f"start:{started_at!r}"
     proc_stat = Path("/proc") / str(pid) / "stat"
     with contextlib.suppress(OSError, IndexError):
         raw = proc_stat.read_text(encoding="utf-8")
@@ -523,6 +539,10 @@ def _process_start_identity(pid: int) -> str | None:
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
         if boot_id:
             return f"linux:{boot_id}:{start_ticks}"
+    return None
+
+
+def _ps_start_identity(pid: int) -> str | None:
     try:
         proc = subprocess.run(
             ["ps", "-p", str(pid), "-ww", "-o", "lstart="],
@@ -535,7 +555,7 @@ def _process_start_identity(pid: int) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     started_at = proc.stdout.strip()
-    return f"ps:{started_at}" if proc.returncode == 0 and started_at else None
+    return f"{_PS_IDENTITY_PREFIX}{started_at}" if proc.returncode == 0 and started_at else None
 
 
 def _process_cmdline_has_tag(pid: int, session_tag: str) -> bool:

@@ -12,9 +12,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from omnigent.harnesses.codex_native import app_server
@@ -131,7 +133,8 @@ def test_reconciliation_skips_pid_reuse_without_matching_tag(tmp_path: Path, mon
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
     assert killed == []
-    assert _registry_payload(path) == []
+    # The tag can also be lost by the process itself, so this proves no exit either.
+    assert [entry["pid"] for entry in _registry_payload(path)] == [123]
 
 
 def test_reconciliation_uses_process_start_identity_after_argv0_is_lost(
@@ -489,8 +492,8 @@ def test_reconciliation_drops_dead_pids(tmp_path: Path, monkeypatch) -> None:
         registry_path=path,
     )
     killed: list[tuple[int, signal.Signals]] = []
-    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: False)
     _exit_on_signal(monkeypatch, killed)
+    monkeypatch.setattr(registry, "process_alive", lambda _pid: False)
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
@@ -821,3 +824,80 @@ def test_lock_released_late_by_a_killed_launcher_does_not_hide_its_codex(
         launcher.stdout.close()
         with contextlib.suppress(ProcessLookupError):
             os.kill(codex, signal.SIGKILL)
+
+
+@pytest.fixture
+def sleeper(monkeypatch: pytest.MonkeyPatch) -> Iterator[subprocess.Popen[bytes]]:
+    monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
+    proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    yield proc
+    proc.kill()
+    proc.wait(timeout=5)
+
+
+def test_clock_and_locale_changes_do_not_make_a_live_process_look_ended(
+    sleeper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A laptop travels and its clock is corrected while a session runs."""
+    path = tmp_path / "registry.json"
+    monkeypatch.setenv(RUNNER_ID_ENV_VAR, "runner")
+    registry.register_codex_native_process(
+        pid=sleeper.pid,
+        pgid=sleeper.pid,
+        session_tag="t",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    # psutil derives what create_time() returns from the boot time, which a clock step moves.
+    boot_time = psutil.boot_time()
+    monkeypatch.setattr(psutil._psplatform, "boot_time", lambda: boot_time + 3600)
+    assert not registry.codex_native_processes_ended("runner", registry_path=path)
+    sleeper.kill()
+    sleeper.wait(timeout=5)
+    assert registry.codex_native_processes_ended("runner", registry_path=path)
+
+
+def test_missing_identity_never_proves_an_exit(
+    sleeper: subprocess.Popen[bytes], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Codex's own launcher may drop the tag that was the only other evidence."""
+    path = tmp_path / "registry.json"
+    monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: None)
+    monkeypatch.setenv(RUNNER_ID_ENV_VAR, "runner")
+    registry.register_codex_native_process(
+        pid=sleeper.pid,
+        pgid=sleeper.pid,
+        session_tag="t",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    assert not registry.codex_native_processes_ended("runner", registry_path=path)
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_imprecise_identity_of_an_older_release_never_proves_an_exit(
+    sleeper: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    matches: bool,
+) -> None:
+    path = tmp_path / "registry.json"
+    identity = registry._ps_start_identity(sleeper.pid)
+    assert identity is not None
+    entry = {
+        "pid": sleeper.pid,
+        "pgid": sleeper.pid,
+        "tmux_session_name": None,
+        "session_tag": "old",
+        "process_start_identity": identity if matches else "ps:Thu Jan  1 00:00:00 1970",
+        "runner_id": "runner",
+    }
+    path.write_text(json.dumps([entry]))
+    monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.5)
+    assert not registry.codex_native_processes_ended("runner", registry_path=path)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    # Confirmed means it may be stopped; unconfirmed means it is left alone.
+    assert (sleeper.poll() is not None) is matches
+    assert registry.codex_native_processes_ended("runner", registry_path=path) is matches
