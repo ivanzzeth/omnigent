@@ -7139,9 +7139,8 @@ async def _codex_discover_thread_and_forward(
             _logger.exception("Codex permission initialization failed for %s", session_id)
             return
 
-        if login_required or startup_pending_recorded:
-            # The user signed in (or the TUI otherwise started a thread):
-            # the pre-recorded fail-fast cause no longer applies.
+        if login_required or sign_in_recorded:
+            # The sign-in is done: a turn arriving during Plan setup waits for the state.
             clear_bridge_startup_error(bridge_dir)
         if apply_plan_mode is not None:
             await apply_plan_mode(thread_id)

@@ -4991,6 +4991,108 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
 
 
 @pytest.mark.asyncio
+async def test_message_sent_during_thread_setup_waits_for_the_codex_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A message that arrives between the thread start and the bridge state is delivered.
+
+    Setup can outlast the executor's own wait for the state. Only the still-starting
+    record keeps the message held that long, so it must survive until the state is up.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_app_mod
+    from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
+    from omnigent.inner import codex_native_executor
+    from omnigent.inner.executor import TurnComplete
+    from omnigent.runner.app import _AUTO_CODEX_APP_SERVERS, _codex_discover_thread_and_forward
+
+    thread_id = "019e96aa-abcd-7343-8d3b-6f914d60936b"
+    waits = 0
+    requests: list[tuple[str, dict[str, Any]]] = []
+    turns: list[asyncio.Task[list[Any]]] = []
+
+    async def _slow_thread_start(*_args: object, **_kwargs: object) -> str:
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            raise TimeoutError
+        return thread_id
+
+    async def _send_message() -> list[Any]:
+        executor = codex_native_executor.CodexNativeExecutor(bridge_dir=tmp_path)
+        message = {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+        return [event async for event in executor.run_turn([message], [], "")]
+
+    async def _setup_outlasting_the_executor_wait(_thread_id: str) -> None:
+        turns.append(asyncio.create_task(_send_message()))
+        await asyncio.wait(turns, timeout=0.6)
+        assert requests == []
+
+    async def _no_forwarding(**_kwargs: object) -> None:
+        return None
+
+    class _CodexClient:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        async def connect(self) -> None: ...
+
+        async def close(self) -> None: ...
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            requests.append((method, params))
+            return {"result": {"turn": {"id": "turn_1"}}}
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
+        return real_async_client(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(codex_native_executor, "_LEGACY_BRIDGE_STATE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(codex_app_mod, "CodexAppServerClient", _CodexClient)
+    monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _slow_thread_start)
+    monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _no_forwarding)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client)
+
+    session_id = "7a3c5e9b1d2f4a6c8e0b2d4f6a8c0e1f"
+    app_server = _ClosableStub()
+    _AUTO_CODEX_APP_SERVERS[session_id] = app_server  # type: ignore[assignment]
+    try:
+        await asyncio.wait_for(
+            _codex_discover_thread_and_forward(
+                session_id=session_id,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:1",
+                codex_home=tmp_path / "codex-home",
+                workspace=str(tmp_path / "workspace"),
+                event_client=_ClosableStub(),  # type: ignore[arg-type]
+                routing_summary="provider 'test' (model=gpt-test)",
+                app_server=app_server,  # type: ignore[arg-type]
+                terminal_instance=_ScriptedCodexPane("Loading...\n"),  # type: ignore[arg-type]
+                thread_start_timeout_seconds=120.0,
+                apply_plan_mode=_setup_outlasting_the_executor_wait,
+            ),
+            timeout=10.0,
+        )
+        [turn] = turns
+        events = await asyncio.wait_for(turn, timeout=10.0)
+    finally:
+        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+
+    assert isinstance(events[-1], TurnComplete), events[-1]
+    [(method, params)] = [call for call in requests if call[0].startswith("turn/")]
+    assert method == "turn/start"
+    assert params["threadId"] == thread_id
+    assert params["input"] == [{"type": "text", "text": "hello"}]
+
+
+@pytest.mark.asyncio
 async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on_teardown(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
