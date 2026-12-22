@@ -104,6 +104,24 @@ def test_clean_detached_delete_receipt_recovery_and_restore(managed):
     )
 
 
+def test_restore_without_the_original_record_is_refused(managed):
+    """A branch of the same name is not evidence of the original worktree."""
+    _git(managed.source, "branch", "elsewhere")
+    identity = {**managed.identity, "worktree_id": str(uuid.uuid4())}
+    unknown = ManagedWorktree(managed.root, identity["host_id"], identity)
+    before = _run_git(["worktree", "list", "--porcelain"], cwd=str(managed.source)).stdout
+    request = {
+        "repo_path": str(managed.source),
+        "branch_name": "elsewhere",
+        "base_branch": None,
+        "existing_branch": True,
+    }
+    with pytest.raises(WorktreeError, match="no original record"):
+        unknown.create(**request)
+    after = _run_git(["worktree", "list", "--porcelain"], cwd=str(managed.source)).stdout
+    assert after == before and not unknown.record.exists()
+
+
 @pytest.mark.parametrize("name", ["tracked", "unknown", "cache"])
 def test_dirty_and_ignored_are_preserved(managed, name):
     path = Path(managed.load()["path"])
