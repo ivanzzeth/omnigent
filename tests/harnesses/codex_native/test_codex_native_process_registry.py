@@ -15,6 +15,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY
 
 import psutil
 import pytest
@@ -88,6 +89,8 @@ def test_registry_add_remove_round_trip(tmp_path: Path) -> None:
             "owner_start_identity": None,
             "codex_home": None,
             "members": {},
+            "cwd": None,
+            "created_at": ANY,
         }
     ]
 
@@ -452,6 +455,8 @@ def test_reconciliation_skips_live_sibling_when_owner_lock_is_held(
             "owner_start_identity": None,
             "codex_home": None,
             "members": {},
+            "cwd": None,
+            "created_at": ANY,
         }
     ]
 
@@ -917,7 +922,7 @@ def test_imprecise_identity_of_an_older_release_never_proves_an_exit(
 # own group, then says which processes these are.
 _BUSY_CODEX = """
 import subprocess, sys, time
-own = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
+own = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True, cwd="/")
 deaf = subprocess.Popen([sys.executable, "-c",
     "import signal, time; signal.signal(15, signal.SIG_IGN);"
     "print(1, flush=True); time.sleep(300)"],
@@ -986,7 +991,7 @@ def test_reconcile_ends_the_commands_codex_was_running(
         proc.kill()
         proc.wait()
         if not registry.IS_LINUX:
-            # macOS does not show the environment of /bin/sleep: a known limit.
+            # macOS hides what /bin/sleep belongs to, and it left the workspace: a known limit.
             children = children[1:]
     assert not registry.codex_native_processes_ended("r1", registry_path=path)
     registry.reconcile_codex_native_process_registry(registry_path=path)
@@ -1170,3 +1175,56 @@ def test_damaged_registry_ends_a_codex_that_lost_its_launcher(
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(codex, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("where", ["workspace", "elsewhere"])
+def test_command_that_cannot_be_identified_leaves_the_exit_unproven(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, real_identities: None, where: str
+) -> None:
+    """Codex died first, and its command hides its environment as macOS programs do."""
+    for name in ("workspace", "elsewhere"):
+        (tmp_path / name).mkdir()
+    codex = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys; sys.stdin.readline()\n"
+            "command = subprocess.Popen(['/bin/sleep', '300'], cwd=sys.argv[1],\n"
+            "    start_new_session=True, stdout=2)\n"
+            "print(command.pid, flush=True); sys.stdin.readline()",
+            str(tmp_path / where),
+        ],
+        cwd=tmp_path / "workspace",
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert codex.stdin is not None and codex.stdout is not None
+    path = tmp_path / "registry.json"
+    _of_a_dead_runner(monkeypatch)
+    registry.register_codex_native_process(
+        pid=codex.pid, pgid=codex.pid, session_tag="t", owner_lock_path=None, registry_path=path
+    )
+    codex.stdin.write("\n")
+    codex.stdin.flush()
+    command = int(codex.stdout.readline())
+    codex.kill()
+    codex.wait()
+    codex.stdin.close()
+    codex.stdout.close()
+    if registry.IS_LINUX:
+        monkeypatch.setattr(registry, "_hides_environment", lambda process: process.pid == command)
+    noticed = where == "workspace"
+    try:
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+        assert registry.process_alive(command), "nothing proves it was Codex's"
+        assert registry.codex_native_processes_ended("r1", registry_path=path) is not noticed
+        os.kill(command, signal.SIGKILL)
+        poll_until(lambda: not registry.process_alive(command), timeout_s=5)
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+        assert registry.codex_native_processes_ended("r1", registry_path=path)
+        assert _registry_payload(path) == []
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(command, signal.SIGKILL)

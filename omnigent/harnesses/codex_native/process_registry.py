@@ -65,6 +65,8 @@ class CodexNativeProcessEntry:
         starts carry it, also when a launcher script dropped the tag.
     :param members: Birth identity by pid of what cleanup found running for this
         entry. Codex runs each command in a session of its own, which outlives it.
+    :param cwd: Directory the process was started in, the session's workspace.
+    :param created_at: When the system says the process started.
     """
 
     pid: int
@@ -78,6 +80,8 @@ class CodexNativeProcessEntry:
     owner_start_identity: str | None = None
     codex_home: str | None = None
     members: dict[int, str] = field(default_factory=dict)
+    cwd: str | None = None
+    created_at: float = 0.0
 
 
 class _LauncherIdentity(TypedDict):
@@ -197,6 +201,7 @@ def register_codex_native_process(
         session_tag=session_tag,
         process_start_identity=_process_start_identity(pid),
         owner_lock_path=str(owner_lock_path) if owner_lock_path is not None else None,
+        **_process_origin(pid),
         codex_home=str(codex_home) if codex_home is not None else None,
         **_launcher_identity(),
     )
@@ -441,6 +446,7 @@ def _gone(entry: CodexNativeProcessEntry) -> bool:
         (entry.pid == 0 or _exited(entry))
         and not _running(entry.members)
         and not _live_members(entry)
+        and not _may_have_left_commands(entry)
     )
 
 
@@ -475,6 +481,54 @@ def _live_members(
             found[pid] = identity
         pending.extend(children[pid])
     return found
+
+
+def _may_have_left_commands(entry: CodexNativeProcessEntry) -> bool:
+    """
+    Whether a command may be left that nothing ties to the Codex it lost.
+
+    That takes a Codex which was gone before cleanup could look below it, and a command
+    that hides its environment. It looks like any detached process working in the same
+    workspace, so it is never signalled; the exit just stays unproven while it runs.
+    One that works outside the workspace is not noticed.
+    """
+    if entry.pid == 0 or entry.cwd is None or entry.pid in entry.members or os.name != "posix":
+        return False
+    for process in psutil.process_iter():
+        with contextlib.suppress(psutil.Error, OSError):
+            if (
+                process.uids().real == os.getuid()
+                and process.create_time() >= entry.created_at
+                and os.getsid(process.pid) != 1  # Services of launchd share its session.
+                and _adopts_orphans(process.ppid())
+                and _hides_environment(process)
+                and Path(process.cwd()).is_relative_to(entry.cwd)
+            ):
+                _logger.warning(
+                    "process %s may be a command of the ended Codex %s", process.pid, entry.pid
+                )
+                return True
+    return False
+
+
+def _hides_environment(process: psutil.Process) -> bool:
+    try:
+        return not process.environ()
+    except psutil.AccessDenied:
+        return True
+
+
+class _Origin(TypedDict):
+    cwd: str | None
+    created_at: float
+
+
+def _process_origin(pid: int) -> _Origin:
+    try:
+        process = psutil.Process(pid)
+        return {"cwd": os.path.realpath(process.cwd()), "created_at": process.create_time()}
+    except (psutil.Error, OSError):
+        return {"cwd": None, "created_at": 0.0}
 
 
 def _carries_home(process: psutil.Process, entry: CodexNativeProcessEntry) -> bool:
@@ -661,6 +715,8 @@ def _entry_from_json(item: object) -> CodexNativeProcessEntry | None:
     owner_pid = item.get("owner_pid")
     owner_start_identity = item.get("owner_start_identity")
     codex_home = item.get("codex_home")
+    cwd = item.get("cwd")
+    created_at = item.get("created_at", 0.0)
     members = item.get("members", {})
     try:
         members = {int(member): str(identity) for member, identity in members.items()}
@@ -680,6 +736,8 @@ def _entry_from_json(item: object) -> CodexNativeProcessEntry | None:
         ),
         codex_home=codex_home if isinstance(codex_home, str) else None,
         members=members,
+        cwd=cwd if isinstance(cwd, str) else None,
+        created_at=created_at if isinstance(created_at, int | float) else 0.0,
     )
 
 
