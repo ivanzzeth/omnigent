@@ -6,6 +6,7 @@ import contextlib
 import errno
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -4070,6 +4071,110 @@ def test_populate_codex_skills_from_bundle_links_bundle_skills(tmp_path: Path) -
     linked = codex_home / "skills" / "authoring"
     assert linked.is_symlink() or linked.is_dir()
     assert (linked / "SKILL.md").is_file()
+
+
+def _bundle_turn(
+    root: Path, codex_home: Path, skills: dict[str, str], skills_filter="all"
+) -> Path:
+    """One launch in a reused home: a fresh bundle extraction, gone with its runner."""
+    from omnigent.inner.codex_executor import populate_codex_skills_from_bundle
+
+    for name, text in skills.items():
+        _make_skill_dir(root / "skills", name)
+        (root / "skills" / name / "notes.md").write_text(text)
+    populate_codex_skills_from_bundle(codex_home, root, skills_filter, include_host_skills=False)
+    return root
+
+
+def test_a_restarted_runner_reads_the_skills_of_its_own_bundle(tmp_path: Path) -> None:
+    """The home outlives the runner whose temporary bundle the links point into."""
+    home = tmp_path / "codex_home"
+    skills = home / "skills"
+    first = _bundle_turn(tmp_path / "r1", home, {"kept": "one", "dropped": "one"})
+    own = skills / "own"
+    own.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (skills / "mine").symlink_to(elsewhere)
+    (skills / "mine-broken").symlink_to(tmp_path / "missing")
+    shutil.rmtree(first)
+    assert not (skills / "kept").exists(), "the restart leaves only a dangling link"
+
+    second = _bundle_turn(tmp_path / "r2", home, {"kept": "two", "added": "two"})
+    assert (skills / "kept" / "SKILL.md").is_file()
+    assert (skills / "kept" / "notes.md").read_text() == "two"
+    assert (skills / "added" / "notes.md").read_text() == "two"
+    assert not os.path.lexists(skills / "dropped")
+    # Entries that a launch did not make stay as they are.
+    assert own.is_dir() and (skills / "mine").resolve() == elsewhere.resolve()
+    assert (skills / "mine-broken").is_symlink()
+
+    # The previous runner's bundle may also survive, as after a crash.
+    _bundle_turn(tmp_path / "r3", home, {"kept": "three"})
+    assert second.is_dir()
+    assert (skills / "kept" / "notes.md").read_text() == "three"
+    assert not os.path.lexists(skills / "added")
+
+    _bundle_turn(tmp_path / "r4", home, {"kept": "four"}, "none")
+    assert not os.path.lexists(skills / "kept") and own.is_dir()
+    assert not [p for p in home.iterdir() if p.is_symlink()], "no temporary link is left"
+
+
+def test_a_home_from_before_links_were_recorded_drops_only_dangling_ones(tmp_path: Path) -> None:
+    """Such a home cannot tell whose link it is, but a dangling one offers no skill."""
+    home = tmp_path / "codex_home"
+    skills = home / "skills"
+    skills.mkdir(parents=True)
+    live = tmp_path / "live"
+    live.mkdir()
+    (skills / "live").symlink_to(live)
+    for name in ("kept", "dropped"):
+        (skills / name).symlink_to(tmp_path / "gone" / name)
+
+    _bundle_turn(tmp_path / "r1", home, {"kept": "one"})
+    assert (skills / "kept" / "notes.md").read_text() == "one"
+    assert not os.path.lexists(skills / "dropped")
+    assert (skills / "live").is_symlink()
+
+
+def test_a_skill_never_disappears_while_its_link_is_replaced(tmp_path: Path, monkeypatch) -> None:
+    from omnigent.inner import codex_executor, codex_staging
+
+    home = tmp_path / "codex_home"
+    entry = home / "skills" / "kept" / "SKILL.md"
+    _bundle_turn(tmp_path / "r1", home, {"kept": "one"})
+    link, seen = codex_executor.link_codex_skills_dir, []
+
+    def observed(link_path: Path, skills_dir: Path) -> None:
+        seen.append(entry.is_file())
+        link(link_path, skills_dir)
+        seen.append(entry.is_file())
+
+    monkeypatch.setattr(codex_executor, "link_codex_skills_dir", observed)
+    monkeypatch.setattr(codex_staging, "link_codex_skills_dir", observed)
+    _bundle_turn(tmp_path / "r2", home, {"kept": "two"})
+    assert seen == [True, True] and entry.is_file()
+
+
+def test_a_platform_that_cannot_rename_over_a_link_removes_it_first(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from omnigent.inner import codex_staging
+
+    home = tmp_path / "codex_home"
+    entry = home / "skills" / "kept"
+    _bundle_turn(tmp_path / "r1", home, {"kept": "one"})
+    rename = Path.replace
+
+    def windows_replace(self: Path, target: Path) -> Path:
+        if Path(target) == entry and os.path.lexists(target):
+            raise PermissionError(target)
+        return rename(self, target)
+
+    monkeypatch.setattr(codex_staging.sys, "platform", "win32")
+    monkeypatch.setattr(Path, "replace", windows_replace)
+    _bundle_turn(tmp_path / "r2", home, {"kept": "two"})
+    assert (entry / "notes.md").read_text() == "two"
 
 
 def test_populate_codex_skills_copy_mode_materializes_real_directories(

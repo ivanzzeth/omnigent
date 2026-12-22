@@ -91,8 +91,10 @@ from .codex_staging import (
     CODEX_HOME_PREFIX,
     CODEX_SKILLS_PREFIX,
     codex_home_staging_root,
+    drop_stale_codex_skill_links,
     link_codex_skills_dir,
     prepare_codex_skills_dir,
+    replace_codex_skill_link,
 )
 from .codex_worker import (
     BROKERED_CODEX_ALLOWED_ENV,
@@ -971,16 +973,34 @@ def _populate_codex_skills(
         link is still linked, never copied: copying would materialize
         the link's target, which no sandbox grant covers. Nested directory
         junctions are skipped rather than traversed.
+
+    A linked home may be reused by a later launch with another bundle. Its links
+    then move to the new sources and those of skills no longer selected go away.
+    Real directories are never changed.
     """
+    selected = select_codex_skill_dirs(skills_filter, sources)
+    if not copy_skills:
+        drop_stale_codex_skill_links(
+            target_dir, {name: source.resolve() for name, source in selected.items()}
+        )
     if skills_filter == "none":
         return
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    selected = select_codex_skill_dirs(skills_filter, sources)
 
     for name, skill_dir in selected.items():
         link_path = target_dir / name
-        if link_path.exists() or link_path.is_symlink():
+        if link_path.is_symlink() or link_path.is_junction():
+            source = skill_dir.resolve()
+            if link_path.resolve() != source:
+                try:
+                    replace_codex_skill_link(link_path, source)
+                except OSError as exc:
+                    logger.warning(
+                        "could not update skill link %s to %s (%s)", link_path, source, exc
+                    )
+            continue
+        if link_path.exists():
             continue
         keep_link = _is_linked_skill_dir(skill_dir)
         if not copy_skills or keep_link:

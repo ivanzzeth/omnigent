@@ -182,3 +182,8 @@ The older-duplicate refusal in `server/routes/host_tunnel.py` now also covers a
 machine token without a sandbox provider: that is a user's own enrolled computer,
 which the server never replaces by itself. Server-provisioned sandboxes keep
 replacing their predecessor. The older-duplicate route tests cover both sides.
+
+A native Codex home outlives the runner that unpacked its agent bundle, so
+`inner/codex_staging.py` moves existing skill links to the current bundle and drops
+the ones it recorded for skills that are gone. The seam is the single population
+function in `inner/codex_executor.py`; copied homes and real directories are unchanged.
