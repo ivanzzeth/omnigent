@@ -33,6 +33,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 
+from omnigent._platform import background_probe_env
 from omnigent.errors import OmnigentError
 from omnigent.onboarding.extra_install import extra_install_command
 from omnigent.onboarding.provider_config import load_config, resolve_secret
@@ -78,7 +79,14 @@ def gh_cli_github_token(host: str | None = None) -> str | None:
     if host:
         argv += ["--hostname", host]
     try:
-        completed = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False)
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=background_probe_env(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     token = completed.stdout.strip()
