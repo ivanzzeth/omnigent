@@ -151,6 +151,49 @@ def test_s8_session_continues_after_its_runner_ended(
     assert any(first.marker in text for text in seen), "the conversation must keep its context"
 
 
+@pytest.mark.timeout(600)
+def test_s8_commands_of_a_killed_codex_keep_the_execution_open(
+    lab_factory: Callable[..., Lab],
+) -> None:
+    """Codex died before anyone could look below it, so its command must be found otherwise."""
+    lab = lab_factory()
+    driver = SessionDriver(lab, lab.create_session("codex", launch_args=_UNSANDBOXED), "codex")
+    driver.round_trip()
+    driver.start_tool_turn(300)
+    (runner,) = lab.runner_processes()
+    registry = lab.root / "data" / "codex-native" / "process-registry.json"
+    (entry,) = json.loads(registry.read_text())
+    started = [psutil.Process(pid) for pid in _started_by(entry["pid"])]
+    commands = [process for process in started if process.name() in {"sh", "bash", "zsh", "sleep"}]
+    began = time.monotonic()
+    runner.kill()
+    for process in started:
+        if process not in commands:
+            process.kill()
+
+    def settled() -> str | None:
+        status = _recorded_status(lab, entry["runner_id"])
+        left = [process.name() for process in commands if process.is_running()]
+        assert not (status == "dead" and left), f"{left} still running"
+        if status == "dead":
+            return "ended"
+        return "unproven" if time.monotonic() - began > 20 else None
+
+    outcome = wait_for(settled, timeout=60, what="an answer about the execution")
+    print(f"codex_killed: {outcome} after {time.monotonic() - began:.1f}s")
+    if outcome == "unproven":
+        # macOS hides whose command it is; the user ends it, or it finishes.
+        assert sys.platform == "darwin"
+        for process in commands:
+            process.kill()
+        wait_for(
+            lambda: _recorded_status(lab, entry["runner_id"]) == "dead" or None,
+            timeout=30,
+            what="the execution to end with its command",
+        )
+    driver.round_trip()
+
+
 class _ServiceHost:
     """The lab's client, run by this machine's real service manager under its own label."""
 
