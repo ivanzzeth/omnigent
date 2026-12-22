@@ -126,6 +126,10 @@ manager must not restart after it. Everything else, including an unreachable ser
 is retried by the Host itself or by a restart. Replace each `/ABSOLUTE/...` path,
 `SERVER_URL` and `CONNECTION_ID`; `PATH` must reach `tmux` and `git`.
 
+`OMNIGENT_*` settings of the shell or of an earlier service do not reach a new service
+by themselves. Repeat each one that is in use, such as `OMNIGENT_CONFIG_HOME` and
+`OMNIGENT_DATA_DIR` below; leave them out to use the defaults under `~/.omnigent`.
+
 Linux, `~/.config/systemd/user/omnigent-host.service`:
 
 ```ini
@@ -135,6 +139,13 @@ Description=Omnigent Host
 [Service]
 ExecStart=/ABSOLUTE/client-env/bin/omnigent-host connect --server SERVER_URL --state-dir /ABSOLUTE/state --workspace-root /ABSOLUTE/workspaces --connection CONNECTION_ID
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Only if they are in use already; add any other OMNIGENT_* setting the same way.
+#Environment=OMNIGENT_CONFIG_HOME=/ABSOLUTE/config
+#Environment=OMNIGENT_DATA_DIR=/ABSOLUTE/data
+#Environment=OMNIGENT_HARNESS_TMP_PARENT=/ABSOLUTE/harness-tmp
+#Environment=OMNIGENT_CURSOR_PATH=/ABSOLUTE/cursor-agent
+#Environment=OMNIGENT_RUNNER_ENV_PASSTHROUGH=NAME_ONE,NAME_TWO
+#Environment=OMNIGENT_LOG_LEVEL=INFO
 Restart=on-failure
 RestartSec=10
 RestartPreventExitStatus=78
@@ -147,7 +158,11 @@ WantedBy=default.target
 
 Start it with `systemctl --user daemon-reload` and
 `systemctl --user enable --now omnigent-host`. It stops at logout unless
-`loginctl enable-linger` was run once for the account.
+`loginctl enable-linger` was run once for the account. A service created with
+`systemd-run`, or one with `Restart=no`, does not come back after a crash or a reboot;
+replace it with this unit. `OMNIGENT_RUNNER_ENV_PASSTHROUGH` lists names only: the
+service must have those variables too, secrets preferably from an `EnvironmentFile=`
+that only its owner can read.
 
 macOS, `~/Library/LaunchAgents/ai.omnigent.host.plist`. launchd cannot exclude one exit
 code, so the small shell line reports 78 as a finished job and passes the stop signal on:
@@ -181,16 +196,21 @@ code, so the small shell line reports 78 as a finished job and passes the stop s
 </plist>
 ```
 
-Start it with `launchctl bootstrap gui/$(id -u)` and that file, stop it with
+Settings go into `EnvironmentVariables` as further keys. Start it with
+`launchctl bootstrap gui/$(id -u)` and that file, stop it with
 `launchctl bootout gui/$(id -u)/ai.omnigent.host`.
 
 ### Upgrade and go back
 
-1. Note the connection ID and its Host ID from the organization's connection list.
+1. Note the connection ID and its Host ID from the organization's connection list, and
+   the old service's `--state-dir`, `--workspace-root` and `OMNIGENT_*` settings.
 2. Install all four packages into a new environment. Keep the old one.
-3. Stop the old service and wait until it has exited.
-4. Start the new client with the same `--state-dir`, `--workspace-root` and
-   `--connection`.
+3. Stop the old service and wait until it has exited. Two clients cannot hold one
+   connection; the second one is refused.
+4. Start the new client with the same `--state-dir`, `--workspace-root`, `--connection`
+   and `OMNIGENT_*` settings. Without `--state-dir` it looks in
+   `~/.omnigent/host-connections` and does not find a connection saved elsewhere.
+   With another data or config directory it starts without the earlier local data.
 5. Check that the list shows the same connection ID and Host ID online, then run one
    turn in an existing session. A different ID means that a new claim was made: stop.
 6. To go back, stop the new client, wait until it has exited, and start the old
