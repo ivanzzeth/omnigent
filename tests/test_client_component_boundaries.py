@@ -1,5 +1,6 @@
 """Distribution ownership preserves upstream paths without shipping service implementations."""
 
+import ast
 import tomllib
 from pathlib import Path
 
@@ -180,3 +181,33 @@ def test_release_dependencies_never_order_the_kernel_release():
             if "platform_release" in line and not line.lstrip().startswith("#")
         ]
         assert not declared, manifest
+
+
+def _imported_on_load(source: Path) -> set[str]:
+    """Omnigent modules a file needs as soon as it is imported."""
+    found: set[str] = set()
+    pending: list[ast.AST] = list(ast.parse(source.read_text()).body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module)
+            found.update(f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.If) and "TYPE_CHECKING" not in ast.unparse(node.test):
+            pending += [*node.body, *node.orelse]
+    return {name for name in found if name.startswith("omnigent.")}
+
+
+def test_installed_client_has_every_module_it_imports_on_load() -> None:
+    """A new module missing from the lists breaks only the installed wheels, at launch."""
+    shipped = resolve_modules(ROOT / "packages/runtime", ROOT) | resolve_modules(
+        ROOT / "packages/protocol", ROOT
+    )
+    missing = {
+        (name, needed)
+        for name in shipped
+        for needed in _imported_on_load(ROOT / (name.replace(".", "/") + ".py"))
+        if (ROOT / (needed.replace(".", "/") + ".py")).is_file() and needed not in shipped
+    }
+    assert missing == set()
