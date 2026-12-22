@@ -146,6 +146,23 @@ Hosted management SDK. The full reviewed management contract and checksum are
 [here](hosted-integration-v2.openapi.json); they can be used by standard OpenAPI
 client generators without obtaining the private implementation.
 
+## When a Codex session ends abnormally
+
+Stopping a session normally ends Codex and the command it is running. If the session's
+runner was killed instead, the client ends what is left, and reports the session as
+stopped only after that. Until then the session is shown as still stopping.
+
+Known limits:
+
+- This cleanup also ends background services that the agent started, including ones you
+  share. If the agent started a tmux server, windows you opened in that server close too.
+  Start your own tmux server before the agent does, or use a separate socket (`tmux -L`).
+- On macOS, if Codex itself was killed too, a command it was running may be impossible to
+  attribute. The client leaves that command alone and the session stays unconfirmed until
+  the command exits. End the command yourself, or restart the computer.
+- If such a command works outside the session's workspace, the client does not notice it.
+  The next turn can then change files at the same time as that command.
+
 ## Verification boundary
 
 The opt-in Hosted component test exercises these installed examples and CLI
