@@ -48,6 +48,7 @@ from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
 from omnigent.runner.git_credentials import SessionGitCredentials
+from omnigent.runner.workspace import require_approved
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
@@ -1457,13 +1458,19 @@ class SessionResourceRegistry:
             self._primary_env_specs[session_id] = deepcopy(requested_spec)
             return os_env
 
+    def _launch_workspace(self) -> Path:
+        """Return the runner's workspace while it is still the approved directory."""
+        assert self._runner_workspace is not None
+        require_approved(self._runner_workspace)
+        return self._runner_workspace
+
     def _effective_primary_spec(self, session_id: str, spec: OSEnvSpec) -> OSEnvSpec:
         """Use the same workspace identity for tools and inherited terminals."""
         if self._runner_workspace is not None:
             cwd = (
-                _contained_session_dir(self._runner_workspace, session_id)
+                _contained_session_dir(self._launch_workspace(), session_id)
                 if self._per_session_workspace
-                else str(self._runner_workspace)
+                else str(self._launch_workspace())
             )
         elif spec.cwd is None or spec.cwd in ("", ".", "./"):
             cwd = _session_workspace(session_id)
@@ -1509,11 +1516,11 @@ class SessionResourceRegistry:
         if self._runner_workspace is not None:
             if self._per_session_workspace:
                 # Isolate sessions under the shared workspace.
-                default_cwd = _contained_session_dir(self._runner_workspace, session_id)
+                default_cwd = _contained_session_dir(self._launch_workspace(), session_id)
                 os.makedirs(default_cwd, mode=0o700, exist_ok=True)
                 os.chmod(default_cwd, 0o700)  # ensure mode even if pre-existing
             else:
-                default_cwd = str(self._runner_workspace)
+                default_cwd = str(self._launch_workspace())
         else:
             default_cwd = _session_workspace(session_id)
             # Restrict workspace visibility on shared hosts.
@@ -1598,9 +1605,9 @@ class SessionResourceRegistry:
         # don't share a cwd.
         if self._runner_workspace is not None:
             if self._per_session_workspace:
-                default_cwd = _contained_session_dir(self._runner_workspace, session_id)
+                default_cwd = _contained_session_dir(self._launch_workspace(), session_id)
             else:
-                default_cwd = str(self._runner_workspace)
+                default_cwd = str(self._launch_workspace())
             return str(Path(default_cwd).resolve())
 
         # No runner workspace → fall back to the spec's cwd if it's

@@ -1479,6 +1479,7 @@ def _runner_workspace_from_env() -> Path | None:
     :raises RuntimeError: If the workspace env var is set but empty.
     """
     from omnigent.runner.identity import RUNNER_WORKSPACE_ENV_VAR
+    from omnigent.runner.workspace import approved_workspace
 
     raw = os.environ.get(RUNNER_WORKSPACE_ENV_VAR)
     if raw is None:
@@ -1486,7 +1487,7 @@ def _runner_workspace_from_env() -> Path | None:
     stripped = raw.strip()
     if not stripped:
         raise RuntimeError(f"{RUNNER_WORKSPACE_ENV_VAR} must not be empty")
-    return Path(stripped).expanduser().resolve()
+    return approved_workspace(stripped)
 
 
 def _runner_isolate_session_from_env() -> bool:

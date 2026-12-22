@@ -1518,6 +1518,11 @@ class HarnessProcessManager:
         :param effective_env: The harness subprocess environment.
         :returns: The process handle (real ``Process`` or ``ZygoteHarnessProc``).
         """
+        from omnigent.runner.workspace import require_approved
+
+        # Every harness finds its directory through this variable.
+        if launch_workspace := os.environ.get("OMNIGENT_RUNNER_WORKSPACE"):
+            require_approved(launch_workspace)
         zygote = self._harness_zygote
         if zygote is not None and not self._harness_zygote_disabled:
             try:

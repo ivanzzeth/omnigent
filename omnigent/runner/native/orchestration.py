@@ -123,6 +123,7 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.workspace import approved_workspace, require_approved
 from omnigent.spec.types import AgentSpec
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -1141,6 +1142,7 @@ def _runner_workspace_dir() -> str:
     """
     workspace = os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
     if workspace:
+        require_approved(workspace)
         return workspace
     try:
         return str(Path.cwd())
@@ -1150,26 +1152,6 @@ def _runner_workspace_dir() -> str:
             "OMNIGENT_RUNNER_WORKSPACE is unset and the runner's working "
             "directory no longer exists."
         ) from exc
-
-
-def _require_approved_workspace(raw: str, resolved: Path) -> Path:
-    """
-    Refuse a launch workspace that no longer names the directory the host approved.
-
-    :param raw: Workspace as given to this launch, e.g. ``"/srv/work/project"``.
-        A path other than the runner's own launch workspace is not covered.
-    :param resolved: Directory the terminal would start in.
-    :returns: *resolved*, unchanged.
-    :raises OmnigentError: If a link now points the launch workspace elsewhere.
-    """
-    approved = os.environ.get("OMNIGENT_RUNNER_WORKSPACE_TARGET")
-    launched = os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
-    if approved and raw in {launched, approved} and os.path.realpath(resolved) != approved:
-        raise OmnigentError(
-            "The session workspace now points to a different directory.",
-            code=ErrorCode.WORKSPACE_MISSING,
-        )
-    return resolved
 
 
 def _claude_session_workspace(session_workspace: str | None) -> Path:
@@ -1186,7 +1168,8 @@ def _claude_session_workspace(session_workspace: str | None) -> Path:
         raise OmnigentError(
             "The session workspace is not a directory.", code=ErrorCode.WORKSPACE_MISSING
         )
-    return _require_approved_workspace(raw, workspace) if raw else workspace
+    require_approved(workspace)
+    return workspace
 
 
 def _codex_session_workspace(session_workspace: str | None) -> Path:
@@ -1221,7 +1204,7 @@ def _codex_session_workspace(session_workspace: str | None) -> Path:
         session snapshot nor ``OMNIGENT_RUNNER_WORKSPACE``).
     """
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return _require_approved_workspace(raw, Path(raw.strip()).expanduser().resolve())
+    return approved_workspace(raw)
 
 
 def _pi_session_workspace(session_workspace: str | None) -> Path:
@@ -1232,13 +1215,13 @@ def _pi_session_workspace(session_workspace: str | None) -> Path:
     :returns: Workspace path for the terminal cwd.
     """
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return _require_approved_workspace(raw, Path(raw.strip()).expanduser().resolve())
+    return approved_workspace(raw)
 
 
 def _kiro_session_workspace(session_workspace: str | None) -> Path:
     """Resolve the cwd for a runner-owned Kiro terminal."""
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return _require_approved_workspace(raw, Path(raw.strip()).expanduser().resolve())
+    return approved_workspace(raw)
 
 
 # A runner->server ``GET /v1/sessions/<id>`` launch-config read can time out
