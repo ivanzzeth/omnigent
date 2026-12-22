@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 from packages.component_build import resolve_modules
 from scripts import export_client_protocol
@@ -128,3 +129,28 @@ def test_client_build_does_not_require_product_generated_build_info(monkeypatch)
     )
     runtime = resolve_modules(ROOT / "packages/runtime", ROOT)
     assert "omnigent._build_info" not in runtime
+
+
+@pytest.mark.parametrize(
+    ("sys_platform", "platform_release", "release_installable"),
+    [
+        ("darwin", "22.6.0", False),  # macOS 13
+        ("darwin", "23.6.0", False),  # macOS 14
+        ("darwin", "24.0.0", True),  # macOS 15
+        ("linux", "6.8.0-100-generic", True),
+    ],
+)
+def test_client_install_never_builds_re2_from_source_on_older_macos(
+    sys_platform, platform_release, release_installable
+):
+    """google-re2 1.1.20261208 has no wheel below macOS 15; its sdist needs re2 headers."""
+    lines = (ROOT / "packages/runtime/requirements.txt").read_text().splitlines()
+    environment = {"sys_platform": sys_platform, "platform_release": platform_release}
+    constraints = [
+        requirement.specifier
+        for requirement in map(Requirement, filter(None, lines))
+        if requirement.name == "google-re2"
+        and (requirement.marker is None or requirement.marker.evaluate(environment))
+    ]
+    assert all(spec.contains("1.1.20251105") for spec in constraints)
+    assert all(spec.contains("1.1.20261208") for spec in constraints) is release_installable
