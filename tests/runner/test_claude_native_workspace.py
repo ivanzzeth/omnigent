@@ -87,3 +87,46 @@ def test_workspace_error_has_safe_recovery_message() -> None:
     assert "new session" in payload["message"]
     assert "private path" not in payload["message"]
     assert payload["error_id"] in payload["message"]
+
+
+_RESOLVERS = [
+    orchestration._claude_session_workspace,
+    orchestration._codex_session_workspace,
+    orchestration._pi_session_workspace,
+    orchestration._kiro_session_workspace,
+]
+
+
+@pytest.mark.parametrize("resolve", _RESOLVERS)
+@pytest.mark.parametrize("source", ["session", "environment"])
+def test_terminal_does_not_follow_a_workspace_replaced_after_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolve, source: str
+) -> None:
+    workspace, outside = tmp_path / "project", tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", str(workspace.resolve()))
+    given = str(workspace) if source == "session" else None
+    assert resolve(given) == workspace.resolve()
+
+    workspace.rename(tmp_path / "moved")
+    workspace.symlink_to(outside)
+    with pytest.raises(OmnigentError) as caught:
+        resolve(given)
+    assert caught.value.code == ErrorCode.WORKSPACE_MISSING
+
+
+@pytest.mark.parametrize("resolve", _RESOLVERS)
+def test_other_workspaces_and_unbounded_hosts_keep_following_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolve
+) -> None:
+    real, link = tmp_path / "real", tmp_path / "link"
+    real.mkdir()
+    link.symlink_to(real)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", str(tmp_path.resolve()))
+    assert resolve(str(link)).resolve() == real.resolve()
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(link))
+    monkeypatch.delenv("OMNIGENT_RUNNER_WORKSPACE_TARGET")
+    assert resolve(None).resolve() == real.resolve()

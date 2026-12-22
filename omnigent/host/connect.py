@@ -229,6 +229,7 @@ from omnigent.runner.identity import (
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
+    RUNNER_WORKSPACE_TARGET_ENV_VAR,
     runner_sign_in_is_pending,
     token_bound_runner_id,
 )
@@ -2355,6 +2356,15 @@ class HostProcess:
         # The connected Host owns identity; caller passthrough cannot replace it.
         env[HOST_ID_ENV_VAR] = self._identity.host_id
         env[HOST_NAME_ENV_VAR] = self._identity.name
+        env.pop(RUNNER_WORKSPACE_TARGET_ENV_VAR, None)
+        if self._repository_root is not None:
+            target = await asyncio.to_thread(os.path.realpath, workspace)
+            # Read the target first: a swap in between is then refused right here.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, str(workspace)
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
+            env[RUNNER_WORKSPACE_TARGET_ENV_VAR] = target
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(

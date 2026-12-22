@@ -1295,6 +1295,40 @@ async def test_launch_refuses_a_directory_replaced_by_an_escaping_link(tmp_path:
     assert host._runners == {}
 
 
+@pytest.mark.parametrize("rooted", [True, False])
+async def test_launch_hands_the_approved_directory_to_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rooted: bool
+) -> None:
+    """The runner needs the approved target because its terminals start later."""
+    project, link = tmp_path / "project", tmp_path / "link"
+    project.mkdir()
+    link.symlink_to(project)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", "/inherited")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OMNIGENT_RUNNER_WORKSPACE_TARGET")
+    host = _rooted_host(tmp_path) if rooted else _make_host_process()
+    workspace = project if rooted else link
+    spawned: list[dict[str, str]] = []
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], *, env: dict[str, str], **_kwargs: object) -> object:
+        """Capture the runner environment and start a no-op process instead."""
+        spawned.append(env)
+        return original_popen(["sleep", "10"], stdout=subprocess.DEVNULL)
+
+    with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="target", binding_token="synthetic-binding", workspace=str(workspace)
+            )
+        )
+    _cleanup_host(host)
+    assert result.status == "launched", result.error
+    assert len(spawned) == 1
+    assert spawned[0]["OMNIGENT_RUNNER_WORKSPACE"] == str(workspace)
+    expected = os.path.realpath(project) if rooted else None
+    assert spawned[0].get("OMNIGENT_RUNNER_WORKSPACE_TARGET") == expected
+
+
 async def test_handle_launch_refuses_when_workspace_parent_missing(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
