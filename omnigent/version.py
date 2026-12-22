@@ -14,7 +14,7 @@ the two in sync, so releases are cut by bumping pyproject alone (via
 
 from importlib.metadata import PackageNotFoundError, version
 
-VERSION = "0.24.0.post4"
+VERSION = "0.24.0.post5"
 
 # Released together and pinned to each other; see the packages' own metadata.
 _CLIENT_PACKAGES = (

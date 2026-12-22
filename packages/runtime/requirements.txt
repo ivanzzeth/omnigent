@@ -1,5 +1,5 @@
-omnigent-protocol==0.24.0.post4
-omnigent-client==0.24.0.post4
+omnigent-protocol==0.24.0.post5
+omnigent-client==0.24.0.post5
 pyyaml>=6.0,<7
 json5>=0.10,<1
 openai>=1.0,<2.45
