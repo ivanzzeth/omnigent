@@ -195,6 +195,7 @@ from omnigent.server.routes._sessions.common import (
     _RETRY_SESSION_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
+    _STOP_FORWARD_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
     _intentional_stop_sessions,
@@ -269,6 +270,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerStopTimeout,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -2373,13 +2375,15 @@ def register_events_routes(
             interrupt_delivered = False
             if runner_client is not None:
                 try:
-                    interrupt_resp = await runner_client.post(
-                        f"/v1/sessions/{target_session_id}/events",
-                        json=interrupt_payload,
-                        timeout=5.0,
-                    )
+                    # As for a stop: only this bounds the wait on a frozen runner.
+                    async with asyncio.timeout(_STOP_FORWARD_TIMEOUT_S):
+                        interrupt_resp = await runner_client.post(
+                            f"/v1/sessions/{target_session_id}/events",
+                            json=interrupt_payload,
+                            timeout=_STOP_FORWARD_TIMEOUT_S,
+                        )
                     interrupt_delivered = interrupt_resp.status_code < 400
-                except (httpx.HTTPError, ConnectionError):
+                except (httpx.HTTPError, ConnectionError, TimeoutError):
                     # WSTunnelTransport raises bare ConnectionError on tunnel close.
                     _logger.exception(
                         "Interrupt forward failed for %r",
@@ -2425,6 +2429,12 @@ def register_events_routes(
             # of closing the dialog as if it succeeded.
             try:
                 stop_delivered = await _stop_session_via_runner(session_id, runner_router)
+            except _RunnerStopTimeout:
+                # The runner is stuck. Its host can still end it below.
+                if not await _owns_host_runner(conv, conversation_store):
+                    _interrupt_fenced_sessions.discard(session_id)
+                    raise
+                stop_delivered = False
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.

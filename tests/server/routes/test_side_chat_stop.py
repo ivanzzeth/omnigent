@@ -1,5 +1,6 @@
 """Side chats release their own resources on a shared runner."""
 
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -10,6 +11,7 @@ from omnigent.entities import NewConversationItem
 from omnigent.entities.conversation import MessageData
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions
+from omnigent.server.routes._sessions import helpers
 from omnigent.server.routes._sessions.helpers import _HostRunnerStopAttempt
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -189,3 +191,70 @@ async def test_stop_the_host_is_still_working_on_is_not_reported_as_failed(
     else:
         assert response.status_code == 503, response.text
         assert response.json()["error"]["code"] == code
+
+
+@pytest.mark.parametrize(
+    ("event", "owned", "code"),
+    [
+        ("stop_session", True, "session_stopping"),
+        ("stop_session", False, "runner_unavailable"),
+        ("interrupt", True, None),
+    ],
+)
+async def test_a_frozen_runner_cannot_hold_a_stop_open(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    event: str,
+    owned: bool,
+    code: str | None,
+) -> None:
+    """A frozen runner keeps its tunnel but never answers; its host still ends it."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_id = generate_agent_id()
+    SqlAlchemyAgentStore(db_uri).create(agent_id, name="test", bundle_location="test:///bundle")
+    row = store.create_conversation(agent_id=agent_id)
+    host_id = "1234567890abcdef1234567890abcdef"
+    store.set_runner_id(row.id, "runner-own")
+    if owned:
+        store.set_host_id(row.id, host_id, workspace="/workspace")
+    host_stops: list[str] = []
+
+    async def stop(
+        _session_id: str,
+        _host_id: str,
+        runner_id: str,
+        *_args: object,
+        attempt: _HostRunnerStopAttempt,
+        **_kwargs: object,
+    ) -> bool:
+        host_stops.append(runner_id)
+        attempt.dispatched = True
+        return False
+
+    class _Frozen(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            # Like the tunnel transport, which does not apply the request's timeout.
+            await asyncio.Event().wait()
+            raise AssertionError(request)
+
+    monkeypatch.setattr(routes_events, "_STOP_FORWARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(helpers, "_STOP_FORWARD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", stop)
+    monkeypatch.setattr(
+        routes_events, "_query_host_runner_status", AsyncMock(return_value="alive")
+    )
+    registry = Mock(get=Mock(return_value=Mock()))
+    monkeypatch.setattr(client._transport.app.state, "host_registry", registry)  # type: ignore[attr-defined]
+    async with httpx.AsyncClient(transport=_Frozen(), base_url="http://runner") as runner_client:
+        monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner_client))
+        async with asyncio.timeout(10):
+            response = await client.post(f"/v1/sessions/{row.id}/events", json={"type": event})
+    if code is None:
+        assert response.status_code == 202, response.text
+    else:
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == code
+    assert host_stops == (["runner-own"] if event == "stop_session" and owned else [])
+    # Output of the turn that is still running must not be dropped.
+    assert row.id not in routes_events._interrupt_fenced_sessions

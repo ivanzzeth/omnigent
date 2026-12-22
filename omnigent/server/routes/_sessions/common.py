@@ -988,6 +988,9 @@ _RUNNER_SESSION_INIT_TIMEOUT_S = 10.0
 
 _STOP_RUNNER_RESULT_TIMEOUT_S = 10.0
 
+# Seconds a runner gets to answer a forwarded interrupt or stop.
+_STOP_FORWARD_TIMEOUT_S = 5.0
+
 
 # Derived from the fork_history capability axis (see harness_capabilities). A
 # harness declaring fork_history=REBUILD rebuilds its resumable session file
@@ -1290,6 +1293,7 @@ __all__ = [
     "_SHARED_DISCOVERY_KEY",
     "_SLASH_COMMAND_TYPE",
     "_SNAPSHOT_RUNNER_TIMEOUT_S",
+    "_STOP_FORWARD_TIMEOUT_S",
     "_STOP_RUNNER_RESULT_TIMEOUT_S",
     "_STOP_SESSION_TYPE",
     "_SUBAGENT_FORWARD_RECONNECT_WAIT_S",
