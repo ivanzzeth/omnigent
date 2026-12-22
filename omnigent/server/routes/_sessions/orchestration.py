@@ -10515,7 +10515,14 @@ async def _ask_host_about_lost_runner(
     runner_client: httpx.AsyncClient,
     runner_id: str,
 ) -> Literal[
-    "gone", "unconfirmed", "reconnected", "server_shutdown", "live_elsewhere", "rebound", "settled"
+    "gone",
+    "unconfirmed",
+    "reconnected",
+    "server_shutdown",
+    "live_elsewhere",
+    "rebound",
+    "intentional_stop",
+    "settled",
 ]:
     """
     Ask the host about a runner whose turn is about to fail, then recheck the turn.
@@ -10554,6 +10561,14 @@ async def _ask_host_about_lost_runner(
         session_id, conversation_store, runner_id
     ):
         return "rebound"
+    if (
+        before[2] != runner_id
+        and _intentional_stop_sessions.get(session_id) == runner_id
+        and _session_status_cache.get(session_id) == before[0]
+    ):
+        # The offline sweep leaves a stop to a relay that is still running: this one.
+        _intentional_stop_sessions.pop(session_id, None)
+        return "intentional_stop"
     if turn() != before:
         return "settled"
     return "gone" if gone else "unconfirmed"

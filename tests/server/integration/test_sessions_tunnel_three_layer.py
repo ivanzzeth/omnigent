@@ -3241,6 +3241,7 @@ async def test_root_reconnect_requires_host_opt_in_before_suppressing_legacy_rec
         ("sub_agent", "runner_disconnected"),
         ("runner_back_while_asking", None),
         ("rebound_while_asking", None),
+        ("stopped_while_asking", None),
     ],
 )
 async def test_online_host_tells_a_client_restart_from_a_lost_network(
@@ -3326,6 +3327,9 @@ async def test_online_host_tells_a_client_restart_from_a_lost_network(
             elif answer == "rebound_while_asking":
                 store.replace_runner_id(session_id, "runner-of-the-next-turn")
                 status = "dead"
+            elif answer == "stopped_while_asking":
+                sessions_module._intentional_stop_sessions[session_id] = runner_id
+                status = "dead"
             elif answer == "sub_agent":
                 status = "dead"
             future = host_conn.pending_runner_status.pop(frame.request_id, None)
@@ -3374,8 +3378,14 @@ async def test_online_host_tells_a_client_restart_from_a_lost_network(
         await asyncio.wait_for(asked.wait(), timeout=budget(5.0))
         await asyncio.sleep(grace * 3)
         assert recorded() is None
-        assert sessions_module._session_status_cache.get(session_id) != "failed"
+        if answer == "stopped_while_asking":
+            # Nothing else settles a stop that arrives this late; it must not stay running.
+            assert sessions_module._session_status_cache.get(session_id) == "idle"
+            assert session_id not in sessions_module._intentional_stop_sessions
+        else:
+            assert sessions_module._session_status_cache.get(session_id) != "failed"
     finally:
+        sessions_module._intentional_stop_sessions.pop(session_id, None)
         for task in (host_task, relay_task):
             if task is not None:
                 task.cancel()
