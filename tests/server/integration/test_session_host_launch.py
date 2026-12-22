@@ -1858,7 +1858,13 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
         await comm.send_input({"type": "websocket.disconnect", "code": 1001})
         await comm.wait(timeout=budget(5.0))
     monkeypatch.setattr(sessions, "_stop_session_via_runner", AsyncMock(return_value=True))
-    host_stop = AsyncMock(return_value=False)
+
+    async def refuse(*_args: object, attempt: Any, **_kwargs: object) -> bool:
+        # A host that does not know the runner refuses the stop.
+        attempt.dispatched = attempt.rejected = True
+        return False
+
+    host_stop = AsyncMock(side_effect=refuse)
     status_query = AsyncMock(return_value=runner_status)
     monkeypatch.setattr(routes_events, "_stop_host_runner_intentionally", host_stop)
     monkeypatch.setattr(routes_events, "_query_host_runner_status", status_query)

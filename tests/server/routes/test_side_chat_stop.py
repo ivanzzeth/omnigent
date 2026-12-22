@@ -130,6 +130,8 @@ async def test_side_chat_close_surfaces_runner_failure(
         )
 
         assert response.status_code == 503, response.text
+        if failure != "stop":
+            assert "stop the parent session" in response.json()["error"]["message"]
         assert methods == (["POST"] if failure == "stop" else ["POST", "DELETE"])
         publish = Mock(wraps=session_stream.publish)
         monkeypatch.setattr(session_stream, "publish", publish)
@@ -152,6 +154,11 @@ async def test_side_chat_close_surfaces_runner_failure(
     [
         (True, False, "alive", "session_stopping"),
         (True, False, "dead", None),
+        # The runner is gone, but not yet all that it started.
+        (True, False, "unknown", "session_stopping"),
+        (False, False, "unknown", "runner_unavailable"),
+        # The host knows no such runner.
+        (True, True, "unknown", None),
         # The host never took the stop, refused it, or cannot be asked.
         (False, False, "alive", "runner_unavailable"),
         (True, True, "alive", "runner_unavailable"),
