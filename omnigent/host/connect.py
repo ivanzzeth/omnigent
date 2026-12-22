@@ -972,6 +972,27 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 _UPGRADE_BODY_MAX_CHARS = 300
 
 
+_WORKSPACE_LEAVES_ROOT = "path links outside this machine's workspace root"
+
+
+def _leaves_repository_root(root: Path | None, path: str) -> bool:
+    """Whether *path* goes through the owner's root but links to somewhere outside it.
+
+    Ancestors are compared by identity, so an alias of the root itself (such as
+    macOS ``/tmp``) counts as the root. A path that never enters the root is a
+    separate choice this check does not restrict.
+
+    :param root: Resolved local-owner root, or ``None`` when none was chosen.
+    :param path: Absolute path on this machine, e.g. ``"/srv/work/project"``.
+    """
+    if root is None:
+        return False
+    canonical = str(root)
+    lexical = Path(path)
+    enters = any(os.path.realpath(parent) == canonical for parent in (lexical, *lexical.parents))
+    return enters and not Path(os.path.realpath(path)).is_relative_to(root)
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -2136,6 +2157,11 @@ class HostProcess:
                     harness=frame.harness,
                 ),
             )
+            # Again at launch: a directory may have become a link since the create.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, frame.workspace
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
             try:
                 lease = acquire_workspace(
                     self._repository_root, self._identity.host_id, frame.workspace
@@ -3203,6 +3229,13 @@ class HostProcess:
                 status="failed",
                 exists=False,
                 error=f"realpath failed: {exc.strerror or str(exc)}",
+            )
+        if _leaves_repository_root(self._repository_root, expanded):
+            return HostStatResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                exists=False,
+                error=_WORKSPACE_LEAVES_ROOT,
             )
         from stat import S_ISDIR, S_ISREG
 

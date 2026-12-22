@@ -1237,6 +1237,64 @@ async def test_recovery_launch_requires_restored_workspace(tmp_path: Path) -> No
     assert not workspace.exists()
 
 
+def _rooted_host(root: Path) -> HostProcess:
+    return HostProcess(
+        HostIdentity(host_id="host_rooted", name="rooted"),
+        "http://127.0.0.1:1",
+        interactive_shells=["bash"],
+        repository_root=root,
+    )
+
+
+@pytest.mark.parametrize("through", ["real", "alias"])
+def test_stat_refuses_links_that_leave_the_owner_root(tmp_path: Path, through: str) -> None:
+    """A link inside the owner's root cannot name a directory outside it.
+
+    The root itself may be an alias (macOS ``/tmp``), and a link that stays inside is
+    just another name. Directories outside the root were never this root's business.
+    """
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (tmp_path / "alias").symlink_to(root)
+    (root / "same").symlink_to(root / "project")
+    (root / "escape").symlink_to(outside)
+    (tmp_path / "elsewhere").symlink_to(outside)
+    base = root if through == "real" else tmp_path / "alias"
+    host = _rooted_host(base)
+
+    def stat(path: Path) -> HostStatResultFrame:
+        return host._handle_stat(HostStatFrame(request_id="stat", path=str(path)))
+
+    assert stat(base / "project").canonical_path == os.path.realpath(root / "project")
+    assert stat(base / "same").canonical_path == os.path.realpath(root / "project")
+    assert stat(tmp_path / "elsewhere").canonical_path == os.path.realpath(outside)
+    for path in (base / "escape", tmp_path / "alias/escape", root / "escape"):
+        refused = stat(path)
+        assert (refused.status, refused.exists, refused.canonical_path) == ("failed", False, None)
+
+
+async def test_launch_refuses_a_directory_replaced_by_an_escaping_link(tmp_path: Path) -> None:
+    """The path was real when validated; the launch must not follow what replaced it."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    workspace = root / "project"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+    host = _rooted_host(root)
+    workspace.rmdir()
+    workspace.symlink_to(outside)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="replaced", binding_token="synthetic-binding", workspace=str(workspace)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "outside" in (result.error or "")
+    assert host._runners == {}
+
+
 async def test_handle_launch_refuses_when_workspace_parent_missing(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
