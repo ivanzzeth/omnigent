@@ -3224,3 +3224,230 @@ async def test_root_reconnect_requires_host_opt_in_before_suppressing_legacy_rec
                 session_id, recovery, replace(recovery, phase=phase)
             )
             assert not await probe(_RUNNER_ID, session_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorder", ["disconnect_timer", "relay"])
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("dead", "runner_interrupted"),
+        ("unknown", "runner_interrupted"),
+        ("alive", "runner_disconnected"),
+        ("sign_in_pending", "runner_disconnected"),
+        ("silent", "runner_disconnected"),
+        ("send_fails", "runner_disconnected"),
+        ("answered_by_replaced_connection", "runner_disconnected"),
+        ("sub_agent", "runner_disconnected"),
+        ("runner_back_while_asking", None),
+        ("rebound_while_asking", None),
+    ],
+)
+async def test_online_host_tells_a_client_restart_from_a_lost_network(
+    tunnel_three_layer_stack: _TunnelStack,
+    monkeypatch: pytest.MonkeyPatch,
+    recorder: str,
+    answer: str,
+    expected: str | None,
+) -> None:
+    """A client back before the lease expires still gets its lost turn named correctly.
+
+    Only the host's own word that the runner is gone makes a turn interrupted.
+    Anything less leaves it a disconnect, and a turn that moved on while the host
+    was asked is not failed at all.
+    """
+    from omnigent.host.frames import HostHelloFrame, HostRunnerStatusFrame, decode_host_frame
+    from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    ap_app = tunnel_three_layer_stack.ap_app
+    grace = 0.2
+    monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", grace)
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", grace)
+    monkeypatch.setattr(orchestration, "_RELAY_RETRY_INTERVAL_S", 0.05)
+    monkeypatch.setattr(sessions_module, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.3)
+    _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
+    store = get_conversation_store()
+    host_id = "0123456789abcdef0123456789abcdef"
+    runner_id = f"runner-restart-{recorder}-{answer}"
+    parent = store.create_conversation(runner_id=runner_id)
+    store.set_host_id(parent.id, host_id, workspace="/tmp/client-restart")
+    session_id = parent.id
+    if answer == "sub_agent":
+        session_id = store.create_conversation(
+            runner_id=runner_id, kind="sub_agent", parent_conversation_id=parent.id
+        ).id
+    store.set_session_live_status(session_id, "running")
+
+    def connect_host() -> Any:
+        return ap_app.state.host_registry.register(
+            host_id,
+            AsyncMock(),
+            HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="host"),
+            owner=None,
+        )
+
+    communicator = await _connect_runner_tunnel(ap_app, runner_id)
+    await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+    host_conn = connect_host()
+    if answer == "send_fails":
+
+        def refuse(*_args: Any) -> None:
+            raise ConnectionError("host connection is closing")
+
+        monkeypatch.setattr(ap_app.state.host_registry, "send_text", refuse)
+    sessions_module._session_status_cache[session_id] = "running"
+    reconnect: ApplicationCommunicator | None = None
+    asked = asyncio.Event()
+
+    async def answer_host() -> None:
+        nonlocal reconnect
+        while (payload := await host_conn.outbound_queue.get()) is not None:
+            frame = decode_host_frame(payload.data)
+            if not isinstance(frame, HostRunnerStatusFrame):
+                continue
+            assert frame.runner_id == runner_id
+            asked.set()
+            status = answer
+            if answer == "silent":
+                continue
+            if answer == "answered_by_replaced_connection":
+                connect_host()
+                status = "dead"
+            elif answer == "runner_back_while_asking":
+                if reconnect is None:
+                    reconnect = await _connect_runner_tunnel(ap_app, runner_id)
+                    await _send_hello_and_wait(
+                        reconnect, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME]
+                    )
+                status = "dead"
+            elif answer == "rebound_while_asking":
+                store.replace_runner_id(session_id, "runner-of-the-next-turn")
+                status = "dead"
+            elif answer == "sub_agent":
+                status = "dead"
+            future = host_conn.pending_runner_status.pop(frame.request_id, None)
+            if future is not None and not future.done():
+                future.set_result({"status": status})
+
+    host_task = asyncio.create_task(answer_host())
+    relay_task: asyncio.Task[None] | None = None
+    if recorder == "relay":
+        client = httpx.AsyncClient(
+            transport=WSTunnelTransport(ap_app.state.tunnel_registry, runner_id),
+            base_url="http://runner",
+        )
+
+    def recorded() -> str | None:
+        conv = store.get_conversation(session_id)
+        error = sessions_module._last_task_error_from_labels(conv.labels) if conv else None
+        return error["code"] if error else None
+
+    try:
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=budget(2.0))
+        if recorder == "relay":
+            # The relay reaches its own deadline first in production; prove it alone.
+            timer = next(
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+            )
+            timer.cancel()
+            relay_task = asyncio.create_task(
+                orchestration._relay_runner_stream(
+                    session_id, client, store, asyncio.Event(), runner_id=runner_id
+                )
+            )
+        if expected is not None:
+
+            async def failed() -> None:
+                while recorded() is None:
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(failed(), timeout=budget(5.0))
+            assert recorded() == expected
+            assert sessions_module._session_status_cache.get(session_id) == "failed"
+            return
+        await asyncio.wait_for(asked.wait(), timeout=budget(5.0))
+        await asyncio.sleep(grace * 3)
+        assert recorded() is None
+        assert sessions_module._session_status_cache.get(session_id) != "failed"
+    finally:
+        for task in (host_task, relay_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        sessions_module._session_status_cache.pop(session_id, None)
+        ap_app.state.host_registry.deregister(host_id)
+        if reconnect is not None:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reconnect.send_input({"type": "websocket.disconnect", "code": 1000})
+                await reconnect.wait(timeout=budget(2.0))
+
+
+@pytest.mark.asyncio
+async def test_a_silent_host_does_not_delay_other_disconnects(
+    tunnel_three_layer_stack: _TunnelStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One host that never answers holds up only its own runner's turn."""
+    from omnigent.host.frames import HostHelloFrame, HostRunnerStatusFrame, decode_host_frame
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_module
+
+    ap_app = tunnel_three_layer_stack.ap_app
+    monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", 0.1)
+    # Far beyond the test's budget: a shared wait would fail it.
+    monkeypatch.setattr(sessions_module, "_HOST_RUNNER_STATUS_TIMEOUT_S", 600.0)
+    _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
+    store = get_conversation_store()
+    sessions: list[str] = []
+    hosts: list[Any] = []
+    for index, host_id in enumerate(("a" * 32, "b" * 32)):
+        runner_id = f"runner-silent-{index}"
+        conv = store.create_conversation(runner_id=runner_id)
+        store.set_host_id(conv.id, host_id, workspace="/tmp/silent-host")
+        hosts.append(
+            ap_app.state.host_registry.register(
+                host_id,
+                AsyncMock(),
+                HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name=host_id[:4]),
+                owner=None,
+            )
+        )
+        sessions.append(conv.id)
+        communicator = await _connect_runner_tunnel(ap_app, runner_id)
+        await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+        sessions_module._session_status_cache[conv.id] = "running"
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=budget(2.0))
+    try:
+
+        async def ask(conn: Any) -> HostRunnerStatusFrame:
+            while True:
+                frame = decode_host_frame((await conn.outbound_queue.get()).data)
+                if isinstance(frame, HostRunnerStatusFrame):
+                    return frame
+
+        await asyncio.wait_for(ask(hosts[0]), timeout=budget(5.0))
+        frame = await asyncio.wait_for(ask(hosts[1]), timeout=budget(5.0))
+        hosts[1].pending_runner_status[frame.request_id].set_result({"status": "dead"})
+
+        async def second_failed() -> None:
+            while sessions_module._session_status_cache.get(sessions[1]) != "failed":
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(second_failed(), timeout=budget(5.0))
+        assert sessions_module._session_status_cache.get(sessions[0]) == "running"
+    finally:
+        for task in asyncio.all_tasks():
+            if task.get_name().startswith("runner-disconnect-grace-runner-silent-"):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        for session_id, host_id in zip(sessions, ("a" * 32, "b" * 32), strict=True):
+            sessions_module._session_status_cache.pop(session_id, None)
+            ap_app.state.host_registry.deregister(host_id)

@@ -10054,6 +10054,30 @@ def set_relay_host_offline_probe(probe: Callable[[str, str], Awaitable[bool]] | 
     _relay_turn_held_for_host = probe
 
 
+# Set at app startup: whether the host confirms that a lost relay's runner is gone.
+_relay_runner_gone: Callable[[str, str], Awaitable[bool]] | None = None
+
+
+def set_relay_runner_gone_probe(probe: Callable[[str, str], Awaitable[bool]] | None) -> None:
+    """
+    Register how a relay learns that its runner exited rather than lost its network.
+
+    :param probe: Called with ``(runner_id, session_id)``; ``None`` clears it.
+    :returns: None.
+    """
+    global _relay_runner_gone
+    _relay_runner_gone = probe
+
+
+RUNNER_INTERRUPTED_ERROR = ErrorDetail(
+    code="runner_interrupted",
+    message=(
+        "The host restarted during this turn, so the turn was interrupted. "
+        "Send a new message to continue."
+    ),
+)
+
+
 async def _host_row_offline(
     host_store: HostStore | None, host_id: str, *, updated_since: float | None = None
 ) -> bool | None:
@@ -10485,6 +10509,56 @@ async def _relay_session_rebound(
     return bound_runner_id is not None and bound_runner_id != runner_id
 
 
+async def _ask_host_about_lost_runner(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_client: httpx.AsyncClient,
+    runner_id: str,
+) -> Literal[
+    "gone", "unconfirmed", "reconnected", "server_shutdown", "live_elsewhere", "rebound", "settled"
+]:
+    """
+    Ask the host about a runner whose turn is about to fail, then recheck the turn.
+
+    The answer can take seconds, so everything that would have kept the turn from
+    failing is checked again afterwards; only the turn that lost its runner may fail.
+
+    :param session_id: Session/conversation identifier.
+    :param conversation_store: Store used to read runner metadata.
+    :param runner_client: Client bound to the lost runner.
+    :param runner_id: The lost runner, e.g. ``"runner_abc123"``.
+    :returns: ``"gone"`` when the host confirms the exit, ``"unconfirmed"`` when it
+        does not, else why this turn must not be failed here.
+    """
+    wait = getattr(getattr(runner_client, "_transport", None), "wait_for_runner", None)
+
+    def turn() -> tuple[str | None, str | None, str | None]:
+        return (
+            _session_status_cache.get(session_id),
+            _session_active_response_cache.get(session_id),
+            _intentional_stop_sessions.get(session_id),
+        )
+
+    # A registered runner failed its stream for another reason; it did not come back.
+    was_absent = wait is not None and not await wait(0)
+    already_rebound = await _relay_session_rebound(session_id, conversation_store, runner_id)
+    before = turn()
+    gone = _relay_runner_gone is not None and await _relay_runner_gone(runner_id, session_id)
+    if shutdown_state.server_shutting_down():
+        return "server_shutdown"
+    if was_absent and wait is not None and await wait(0):
+        return "reconnected"
+    if await _relay_runner_live_elsewhere(session_id, conversation_store):
+        return "live_elsewhere"
+    if not already_rebound and await _relay_session_rebound(
+        session_id, conversation_store, runner_id
+    ):
+        return "rebound"
+    if turn() != before:
+        return "settled"
+    return "gone" if gone else "unconfirmed"
+
+
 async def _relay_runner_stream(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -10657,6 +10731,20 @@ async def _relay_runner_stream(
                 decision = "failed_mid_turn"
             else:
                 decision = "idle_no_failure"
+            runner_gone = False
+            if (
+                decision == "failed_mid_turn"
+                and _relay_runner_gone is not None
+                and outage_runner_id is not None
+            ):
+                answer = await _ask_host_about_lost_runner(
+                    session_id, conversation_store, runner_client, outage_runner_id
+                )
+                if answer == "reconnected":
+                    continue
+                runner_gone = answer == "gone"
+                if answer not in ("gone", "unconfirmed"):
+                    decision = answer
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
             _logger.warning(
@@ -10721,8 +10809,9 @@ async def _relay_runner_stream(
                     outage_runner_id,
                     extra={"session_id": session_id},
                 )
-            elif decision == "held_host_offline":
-                # The disconnect task holds the turn; the reconnect restarts the relay.
+            elif decision in ("held_host_offline", "settled"):
+                # The disconnect task holds the turn and the reconnect restarts the relay,
+                # or a stop or crash report settled the turn while its host was asked.
                 pass
             elif decision == "idle_no_failure":
                 # No evidence of an interrupted turn. Liveness drives the
@@ -10736,9 +10825,13 @@ async def _relay_runner_stream(
             else:
                 # Publish a failed status so the client's SSE stream sees a
                 # clean error event instead of silent truncation (#1114).
-                disconnect_error = ErrorDetail(
-                    code="runner_disconnected",
-                    message="Runner disconnected unexpectedly.",
+                disconnect_error = (
+                    RUNNER_INTERRUPTED_ERROR
+                    if runner_gone
+                    else ErrorDetail(
+                        code="runner_disconnected",
+                        message="Runner disconnected unexpectedly.",
+                    )
                 )
                 turn_id = _session_active_response_cache.get(session_id)
                 _publish_status(

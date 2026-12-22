@@ -297,13 +297,20 @@ when the context exits.
   means the stored binding named another runner both when the transport was
   lost and at the decision: the session had moved on a replica that could not
   cancel this relay, so the lost runner no longer owns its turn. A move during
-  the outage still fails the turn. `held_host_offline` means the session's
+  the outage still fails the turn, except one that happens while the host is
+  asked about the runner (below). `held_host_offline` means the session's
   user-run host went offline too; the disconnect sweep holds the turn
   (`runner_disconnect_held_host_offline` / `runner_disconnect_hold_ended`) and
   the reconnect restarts the relay. When the host returns without the runner,
   the hold ends `host_back_without_runner`. On the host's replica, the
   interrupted turn is settled as `runner_interrupted` before the server
-  relaunches its runner; the interrupted input is not redelivered. The
+  relaunches its runner; the interrupted input is not redelivered. A host that
+  is online when the window closes is asked whether it still has the runner.
+  A top-level turn is settled as `runner_interrupted` only when it answers
+  `dead` or `unknown`: the client restarted and took the runner along. Any
+  other answer, or none, leaves `runner_disconnected`, as do sub-agents, which
+  need that code to be restored on their parent's next runner. `settled` means
+  a stop or crash report settled the turn while the host was asked. The
   `runner_disconnected` row carries the same two attributes. `outage_s` is the
   time since the current grace window opened; a reconnect that dropped again
   within the window does not reset it, so it includes that brief connected
