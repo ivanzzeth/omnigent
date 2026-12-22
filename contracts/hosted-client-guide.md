@@ -194,7 +194,9 @@ Start it with `launchctl bootstrap gui/$(id -u)` and that file, stop it with
 5. Check that the list shows the same connection ID and Host ID online, then run one
    turn in an existing session. A different ID means that a new claim was made: stop.
 6. To go back, stop the new client, wait until it has exited, and start the old
-   environment with its original command.
+   environment with its original command. Clients up to 0.24.0.post2 cannot read an
+   agent's bundled skills after the first turn of a resumed Codex session, so that
+   limitation returns until the new client runs again.
 
 ## Use the connection SDK
 

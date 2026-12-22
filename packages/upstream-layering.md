@@ -187,3 +187,5 @@ A native Codex home outlives the runner that unpacked its agent bundle, so
 `inner/codex_staging.py` moves existing skill links to the current bundle and drops
 the ones it recorded for skills that are gone. The seam is the single population
 function in `inner/codex_executor.py`; copied homes and real directories are unchanged.
+The Windows path (remove, then rename) is covered by a simulated test only and has not
+been run on Windows.
