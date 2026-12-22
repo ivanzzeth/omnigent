@@ -6162,6 +6162,7 @@ async def _auto_create_codex_terminal(
     )
     # Codex snapshots MCP tools when loading a thread. Refresh the relay left
     # by a previous launch before app-server startup or thread/resume discovers it.
+    # Keep notification asynchronous: the lazy MCP server may not exist yet.
     if ensure_comment_relay is not None:
         await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
     mcp_overrides = codex_mcp_config_overrides(bridge_dir)
@@ -6291,11 +6292,6 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         turn_routing=launch_config.turn_routing,
     )
-    # Codex can list tools during startup or resume, before the first turn.
-    # Keep notification asynchronous: its lazy MCP server may not exist yet.
-    if ensure_comment_relay is not None:
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
-
     app_server.listen_url = codex_ws_url
     await app_server.start()
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
