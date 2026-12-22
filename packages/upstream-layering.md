@@ -62,7 +62,7 @@ Machine onboarding touches the original Host and Runner lifecycle:
 
 | Files | Purpose | Compatibility evidence |
 | --- | --- | --- |
-| `host/connect.py` (refused upgrade) | HTTP 410 is the service's explicit end of one connection, so a connected Host stops; 401, 403, network errors and 5xx keep their original retry | Host reconnect tests cover both sides; the client CLI prints its own text, never the service body |
+| `host/connect.py` (refused upgrade) | HTTP 410 with code `host_connection_ended` is the service's explicit end of one connection, so a connected Host stops; 401, 403, network errors and 5xx keep their original retry | Host reconnect tests cover both sides; the client CLI prints its own text, never the service body |
 | `host/connect.py` (owner root) | With an explicit owner root, `host.stat` and launch refuse a path that enters the root and links outside it; without a root nothing changes | Real symlinks, an aliased root, unrelated paths and a directory replaced after validation |
 | `host/connect.py`, `runner/identity.py`, `runner/workspace.py` and its callers (approved directory) | Terminals, harnesses, tools and preparation start after the launch check, so each takes its directory from one function that compares it with the one approved then; without an owner root nothing changes | Every caller with a directory replaced after launch, other workspaces and no root |
 | `runner/_entry.py`, `host/connect.py` (shutdown budget) | A Host exit leaves runners enough time to close their own terminals and native servers before the hard exit | Watchdog and runner cleanup tests with a slow teardown |

@@ -977,6 +977,20 @@ _RUNNERS_SHUTDOWN_TIMEOUT_S = 20.0
 _UPGRADE_BODY_MAX_CHARS = 300
 
 
+# The service's own statement that this host's connection is over for good.
+_HOST_CONNECTION_ENDED_CODE = "host_connection_ended"
+
+
+def _refusal_code(body: bytes) -> str | None:
+    """Return the service's machine-readable ``code`` from a refused upgrade, if any."""
+    try:
+        refusal = json.loads(body)
+    except ValueError:
+        return None
+    code = refusal.get("code") if isinstance(refusal, dict) else None
+    return code if isinstance(code, str) else None
+
+
 _WORKSPACE_LEAVES_ROOT = "path links outside this machine's workspace root"
 
 
@@ -1892,6 +1906,10 @@ class HostProcess:
         body = " ".join(raw_body.decode("utf-8", "replace").split())
         if len(body) > _UPGRADE_BODY_MAX_CHARS:
             body = body[:_UPGRADE_BODY_MAX_CHARS] + "…"
+        if exc.response.status_code == 410 and (
+            _refusal_code(raw_body) != _HOST_CONNECTION_ENDED_CODE
+        ):
+            return None
         return self._classify_http_status(exc.response.status_code, body)
 
     def _classify_http_status(self, status: int, body: str = "") -> HostConnectError | None:
@@ -1999,8 +2017,8 @@ class HostProcess:
                 "remove the existing host registration. " + self._login_fix_hint()
             )
         if status == 410:
-            # Unlike 401/403, which a dropped VPN can also produce, only the
-            # service knows a connection is gone; a connected host stops too.
+            # The caller has matched the service's own code, which a proxy in
+            # front of it cannot produce; a connected host stops too.
             return HostConnectError(
                 "Connection ended (HTTP 410): this host's connection was revoked or "
                 "has expired. Retrying will not help; ask the organization for a new "

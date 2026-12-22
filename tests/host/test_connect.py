@@ -8400,7 +8400,13 @@ async def test_revoked_connection_stops_a_connected_host(
     """410 is final even for a live host, after ordinary failures were retried."""
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
     spy = _ConnectSpy(
-        [None, ConnectionRefusedError(), _invalid_status(503), _invalid_status(410, b"gone")]
+        [
+            None,
+            ConnectionRefusedError(),
+            _invalid_status(503),
+            _invalid_status(410, b'{"code": "host_connection_ended", "detail": "ended"}'),
+            asyncio.CancelledError(),
+        ]
     )
     _patch_connect(monkeypatch, spy)
 
@@ -8412,6 +8418,38 @@ async def test_revoked_connection_stops_a_connected_host(
     message = str(excinfo.value)
     assert "revoked or has expired" in message
     assert "VPN" not in message + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"gone",
+        b'{"code": "other"}',
+        b'["host_connection_ended"]',
+        b'{"detail": "host_connection_ended"}',
+        b"<html>host_connection_ended</html>",
+    ],
+)
+async def test_unidentified_410_is_retried(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
+    """An intermediary may answer 410; only the service's own code ends a connection."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    refused = _invalid_status(410, body)
+    spy = _ConnectSpy([None, refused, refused, None, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+    await _host().run()
+    assert spy.call_count == 5
+
+
+async def test_ended_code_is_read_from_the_whole_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The text shown to a person is shortened; the machine-readable code is not."""
+    body = json.dumps({"detail": "x" * 1000, "code": "host_connection_ended"}).encode()
+    _patch_connect(
+        monkeypatch, _ConnectSpy([None, _invalid_status(410, body), asyncio.CancelledError()])
+    )
+    with pytest.raises(HostConnectError) as excinfo:
+        await _host().run()
+    assert excinfo.value.status == 410
 
 
 @pytest.mark.parametrize("status", [401, 403])
