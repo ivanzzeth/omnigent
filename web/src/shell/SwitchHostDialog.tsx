@@ -39,6 +39,7 @@ import {
   getSessionSlim,
   launchManagedHost,
   launchRunner,
+  isStillStopping,
   stopSession,
   updateSession,
 } from "@/lib/sessionsApi";
@@ -300,6 +301,7 @@ function SupportedSwitchHostDialog({
         try {
           await stopSession(sessionId);
         } catch (e) {
+          if (isStillStopping(e)) throw new Error(`${e.message} Then try again.`, { cause: e });
           const detail = e instanceof Error ? e.message : "Couldn't stop the old session.";
           throw new Error(
             `${detail} Check the current host and stop the session there, then try again.`,

@@ -63,6 +63,12 @@ class ZygoteUnavailable(RuntimeError):
     """
 
 
+# A runner stops its harnesses itself; one that is killed first leaves them to the
+# host's cleanup, and cannot be proven ended until then. A loaded machine needs time. The
+# server may stop waiting for the acknowledgement earlier; it then asks again.
+RUNNER_STOP_GRACE_S = 15.0
+
+
 class ZygoteRunnerProc:
     """A ``subprocess.Popen``-shaped handle for a zygote-forked runner.
 
@@ -86,8 +92,6 @@ class ZygoteRunnerProc:
         )
         self.returncode: int | None = None
         self._physical_exit_observed = False
-        #: Set before an escalated stop: the runner had no chance to clean up.
-        self.force_killed = False
         self._poll_lock = threading.Lock()
         try:
             self._process: psutil.Process | None = psutil.Process(pid)
@@ -159,10 +163,9 @@ class ZygoteRunnerProc:
 
     def kill(self) -> None:
         """Send ``SIGKILL`` to the runner (best-effort)."""
-        self.force_killed = True
         self._signal(getattr(signal, "SIGKILL", signal.SIGTERM))
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float) -> None:
         """Terminate without waiting for forkserver IPC, then escalate after *timeout*.
 
         The captured process identity protects against PID reuse. Only the
@@ -173,13 +176,15 @@ class ZygoteRunnerProc:
             self._physical_exit_observed = True
             return
         try:
-            for send_signal in (process.terminate, process.kill):
+            for send_signal, grace in (
+                (process.terminate, timeout),
+                (process.kill, min(timeout, 5.0)),
+            ):
                 if not process.is_running() or not _proc.process_alive(self.pid):
                     self._physical_exit_observed = True
                     return
-                self.force_killed = send_signal == process.kill
                 send_signal()
-                deadline = time.monotonic() + timeout
+                deadline = time.monotonic() + grace
                 while process.is_running() and _proc.process_alive(self.pid):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

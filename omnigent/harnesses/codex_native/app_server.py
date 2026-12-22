@@ -80,6 +80,7 @@ from omnigent.harnesses.codex_native.launch_args import (
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
     acquire_codex_native_process_owner_lock,
+    announce_codex_native_process,
     codex_native_process_alive_for_state_dir,
     codex_native_session_tag_cmdline_arg,
     reconcile_codex_native_process_registry,
@@ -1817,6 +1818,7 @@ async def _start_codex_model_discovery_process(
     # an entry the next reconcile can reap.
     owner_lock = acquire_codex_native_process_owner_lock()
     try:
+        await asyncio.to_thread(announce_codex_native_process, session_tag=registry_tag)
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
@@ -1828,6 +1830,7 @@ async def _start_codex_model_discovery_process(
             **_proc.spawn_kwargs(),
         )
     except BaseException:
+        unregister_codex_native_process(registry_tag)
         if owner_lock is not None:
             owner_lock.close()
         raise
@@ -2761,6 +2764,9 @@ class CodexNativeAppServer:
         receipt_identity = await _probe_native_turn_executable(executable, launch_args)
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
+            await asyncio.to_thread(
+                announce_codex_native_process, session_tag=self.process_registry_tag
+            )
             self.proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -2772,6 +2778,7 @@ class CodexNativeAppServer:
                 **_proc.spawn_kwargs(),
             )
         except BaseException:
+            unregister_codex_native_process(self.process_registry_tag)
             if self.process_owner_lock is not None:
                 self.process_owner_lock.close()
                 self.process_owner_lock = None
@@ -2992,7 +2999,7 @@ class CodexNativeAppServer:
                     ap_auth_headers=self.ap_auth_headers or {},
                 )
         if self.reconcile_process_registry:
-            reconcile_codex_native_process_registry()
+            await asyncio.to_thread(reconcile_codex_native_process_registry)
         # Off the loop: sqlite reads plus, only when a lease is found, one
         # machine-wide ps scan.
         await asyncio.to_thread(

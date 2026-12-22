@@ -13,8 +13,11 @@ import uuid
 from collections.abc import Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from omnigent.harnesses.codex_native.state import _codex_native_state_root
+from omnigent.inner._proc import process_alive
+from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
 try:
     import fcntl
@@ -25,6 +28,13 @@ _logger = logging.getLogger(__name__)
 _REGISTRY_FILE = "process-registry.json"
 _OWNER_LOCK_DIR = "process-owners"
 _TAG_ARG_PREFIX = "omnigent_crash_teardown_tag="
+# The grace a normal close gives Codex. It drains a running turn on SIGTERM and only
+# then exits, which can take as long as the turn does.
+_REAP_GRACE_S = 5.0
+_KILL_WAIT_S = 2.0
+# A killed process counts as exited while its last threads still hold its files.
+_OWNER_LOCK_RELEASE_WAIT_S = 3.0
+_POLL_S = 0.02
 
 
 @dataclass(frozen=True)
@@ -32,7 +42,7 @@ class CodexNativeProcessEntry:
     """
     One crash-reapable native Codex subprocess registry entry.
 
-    :param pid: Child process id.
+    :param pid: Child process id, or ``0`` while the launch is only announced.
     :param pgid: Child process group id.
     :param tmux_session_name: Optional tmux session name owned by the child.
     :param session_tag: Unique tag also embedded in the child command line.
@@ -42,6 +52,9 @@ class CodexNativeProcessEntry:
     :param owner_lock_path: Lock file held by the parent while it owns
         the child. If the lock is still held during reconciliation, the
         child is a live sibling and must not be reaped.
+    :param runner_id: Runner that launched the child, when one did.
+    :param owner_pid: The launching process.
+    :param owner_start_identity: Birth identity of the launching process.
     """
 
     pid: int
@@ -50,6 +63,15 @@ class CodexNativeProcessEntry:
     session_tag: str
     process_start_identity: str | None = None
     owner_lock_path: str | None = None
+    runner_id: str | None = None
+    owner_pid: int | None = None
+    owner_start_identity: str | None = None
+
+
+class _LauncherIdentity(TypedDict):
+    runner_id: str | None
+    owner_pid: int
+    owner_start_identity: str | None
 
 
 @dataclass
@@ -161,14 +183,69 @@ def register_codex_native_process(
         session_tag=session_tag,
         process_start_identity=_process_start_identity(pid),
         owner_lock_path=str(owner_lock_path) if owner_lock_path is not None else None,
+        **_launcher_identity(),
     )
     path = registry_path or codex_native_process_registry_path()
+    with contextlib.suppress(OSError):  # Already logged; the announcement still stands.
+        _put_entry(path, entry)
+
+
+def announce_codex_native_process(*, session_tag: str, registry_path: Path | None = None) -> None:
+    """
+    Record that a native Codex process is about to start.
+
+    Until :func:`register_codex_native_process` replaces it, nobody can tell
+    whether the process exists, so its runner is not proven ended.
+
+    :param session_tag: Unique per-process registry tag.
+    :param registry_path: Test override for the registry file path.
+    :raises OSError: If it cannot be recorded; the process must not start then.
+    """
+    entry = CodexNativeProcessEntry(
+        pid=0, pgid=0, tmux_session_name=None, session_tag=session_tag, **_launcher_identity()
+    )
+    _put_entry(registry_path or codex_native_process_registry_path(), entry)
+
+
+def _launcher_identity() -> _LauncherIdentity:
+    pid = os.getpid()
+    return {
+        "runner_id": os.environ.get(RUNNER_ID_ENV_VAR) or None,
+        "owner_pid": pid,
+        "owner_start_identity": _process_start_identity(pid),
+    }
+
+
+def _put_entry(path: Path, entry: CodexNativeProcessEntry) -> None:
     with _registry_lock(path):
         entries = [
-            existing for existing in _read_registry(path) if existing.session_tag != session_tag
+            existing
+            for existing in _read_registry(path)
+            if existing.session_tag != entry.session_tag
         ]
         entries.append(entry)
-        _write_registry(path, entries)
+        _write_registry(path, entries, strict=True)
+
+
+def codex_native_processes_ended(runner_id: str, *, registry_path: Path | None = None) -> bool:
+    """
+    Whether every Codex process a finished runner registered is confirmed gone.
+
+    :param runner_id: The runner, which must have exited already.
+    :param registry_path: Test override for the registry file path.
+    :returns: ``False`` also when the registry cannot be trusted.
+    """
+    path = registry_path or codex_native_process_registry_path()
+    try:
+        entries = [_entry_from_json(item) for item in json.loads(path.read_text("utf-8"))]
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    return all(
+        entry is not None and (entry.runner_id != runner_id or (entry.pid > 0 and _exited(entry)))
+        for entry in entries
+    )
 
 
 def unregister_codex_native_process(
@@ -199,27 +276,69 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
     spawn. Older entries without that identity retain the command-line tag
     fallback.
 
+    An entry leaves the registry only once its process is confirmed gone.
+    Passes exclude each other; the registry itself stays available meanwhile.
+
     :param registry_path: Test override for the registry file path.
     :returns: None.
     """
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
-        survivors: list[CodexNativeProcessEntry] = []
-        for entry in _read_registry(path):
-            if _owner_lock_held(entry.owner_lock_path):
-                survivors.append(entry)
-                continue
-            matches_entry = _process_matches_entry(entry)
-            if matches_entry is None:
-                survivors.append(entry)
-                continue
-            if not matches_entry:
-                continue
-            if not _terminate_process_group(entry):
-                survivors.append(entry)
-                continue
+    with _registry_lock(path.with_name("process-reaper")):
+        with _registry_lock(path):
+            entries = _read_registry(path)
+        orphans = [entry for entry in entries if entry.pid > 0 and not _still_owned(entry)]
+        ended = _end_processes(orphans)
+        if not ended:
+            return
+        for entry in ended:
             _reap_tmux_session(entry.tmux_session_name)
-        _write_registry(path, survivors)
+        tags = {entry.session_tag for entry in ended}
+        with _registry_lock(path):
+            _write_registry(
+                path, [entry for entry in _read_registry(path) if entry.session_tag not in tags]
+            )
+
+
+def _still_owned(entry: CodexNativeProcessEntry) -> bool:
+    """Whether the launcher holds its lock, allowing for one that was just killed."""
+    deadline = time.monotonic() + _OWNER_LOCK_RELEASE_WAIT_S
+    while _owner_lock_held(entry.owner_lock_path):
+        if not _launcher_exited(entry) or time.monotonic() >= deadline:
+            return True
+        time.sleep(_POLL_S)
+    return False
+
+
+def _launcher_exited(entry: CodexNativeProcessEntry) -> bool:
+    if entry.owner_pid is None or entry.owner_start_identity is None:
+        return False
+    if not process_alive(entry.owner_pid):
+        return True
+    current = _process_start_identity(entry.owner_pid)
+    return current is not None and current != entry.owner_start_identity
+
+
+def _end_processes(entries: list[CodexNativeProcessEntry]) -> list[CodexNativeProcessEntry]:
+    """Stop registered processes and return the entries confirmed gone."""
+    for send_signal, wait_s in (
+        (signal.SIGTERM, _REAP_GRACE_S),
+        (getattr(signal, "SIGKILL", signal.SIGTERM), _KILL_WAIT_S),
+    ):
+        signalled = [
+            entry
+            for entry in entries
+            if not _exited(entry)
+            and _process_matches_entry(entry)
+            and _signal_process_group(entry, send_signal)
+        ]
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline and not all(map(_exited, signalled)):
+            time.sleep(_POLL_S)
+    return [entry for entry in entries if _exited(entry)]
+
+
+def _exited(entry: CodexNativeProcessEntry) -> bool:
+    return not process_alive(entry.pid) or _process_matches_entry(entry) is False
 
 
 @contextlib.contextmanager
@@ -284,7 +403,9 @@ def _read_registry(path: Path) -> list[CodexNativeProcessEntry]:
     return entries
 
 
-def _write_registry(path: Path, entries: list[CodexNativeProcessEntry]) -> None:
+def _write_registry(
+    path: Path, entries: list[CodexNativeProcessEntry], *, strict: bool = False
+) -> None:
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         payload = []
@@ -298,6 +419,8 @@ def _write_registry(path: Path, entries: list[CodexNativeProcessEntry]) -> None:
         os.replace(tmp, path)
     except OSError:
         _logger.warning("codex-native process registry write failed", exc_info=True)
+        if strict:
+            raise
 
 
 def _entry_from_json(item: object) -> CodexNativeProcessEntry | None:
@@ -309,9 +432,9 @@ def _entry_from_json(item: object) -> CodexNativeProcessEntry | None:
     process_start_identity = item.get("process_start_identity")
     tmux_session_name = item.get("tmux_session_name")
     owner_lock_path = item.get("owner_lock_path")
-    if not isinstance(pid, int) or pid <= 0:
+    if not isinstance(pid, int) or pid < 0:
         return None
-    if not isinstance(pgid, int) or pgid <= 0:
+    if not isinstance(pgid, int) or pgid < 0 or (pgid == 0) != (pid == 0):
         return None
     if not isinstance(session_tag, str) or not session_tag:
         return None
@@ -321,6 +444,9 @@ def _entry_from_json(item: object) -> CodexNativeProcessEntry | None:
         tmux_session_name = None
     if owner_lock_path is not None and not isinstance(owner_lock_path, str):
         owner_lock_path = None
+    runner_id = item.get("runner_id")
+    owner_pid = item.get("owner_pid")
+    owner_start_identity = item.get("owner_start_identity")
     return CodexNativeProcessEntry(
         pid=pid,
         pgid=pgid,
@@ -328,6 +454,11 @@ def _entry_from_json(item: object) -> CodexNativeProcessEntry | None:
         session_tag=session_tag,
         process_start_identity=process_start_identity,
         owner_lock_path=owner_lock_path,
+        runner_id=runner_id if isinstance(runner_id, str) else None,
+        owner_pid=owner_pid if isinstance(owner_pid, int) else None,
+        owner_start_identity=(
+            owner_start_identity if isinstance(owner_start_identity, str) else None
+        ),
     )
 
 
@@ -434,11 +565,11 @@ def _process_cmdline(pid: int) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
-def _terminate_process_group(entry: CodexNativeProcessEntry) -> bool:
+def _signal_process_group(entry: CodexNativeProcessEntry, send_signal: int) -> bool:
     if not _process_group_matches_entry(entry):
         return False
     try:
-        os.killpg(entry.pgid, signal.SIGTERM)
+        os.killpg(entry.pgid, send_signal)
     except ProcessLookupError:
         return True
     except (PermissionError, OSError):

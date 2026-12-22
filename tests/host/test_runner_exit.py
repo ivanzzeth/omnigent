@@ -71,13 +71,13 @@ def test_this_system_names_its_boot_and_machine() -> None:
 
 def test_launch_record_proves_only_the_recorded_process_exit(launched) -> None:
     records, process = launched
-    assert records.exited("runner") is False
+    assert records.status("runner") != "dead"
     process.kill()
     process.wait(5)
-    assert records.exited("runner") is True
-    assert records.exited("another") is False
+    assert records.status("runner") == "dead"
+    assert records.status("another") != "dead"
     records.discard("runner")
-    assert records.exited("runner") is False
+    assert records.status("runner") != "dead"
 
 
 def test_reused_pid_is_not_the_recorded_process(launched) -> None:
@@ -85,7 +85,7 @@ def test_reused_pid_is_not_the_recorded_process(launched) -> None:
     path = records._path("runner")
     saved = json.loads(path.read_text())
     path.write_text(json.dumps({**saved, "started_at": saved["started_at"] - 100}))
-    assert records.exited("runner") is True
+    assert records.status("runner") == "dead"
 
 
 @pytest.mark.parametrize(
@@ -107,7 +107,7 @@ def test_reboot_proves_exit_only_with_a_complete_identity(
     records, _process = launched
     for name, value in changed.items():
         monkeypatch.setattr(runner_exit, name, lambda value=value: value)
-    assert records.exited("runner") is exited
+    assert (records.status("runner") == "dead") is exited
 
 
 @pytest.mark.parametrize("missing", ["_boot_id", "current_pid_namespace"])
@@ -117,14 +117,14 @@ def test_incomplete_identity_is_never_recorded(
     monkeypatch.setattr(runner_exit, missing, lambda: None)
     records = RunnerLaunchRecords(tmp_path / "launches")
     records.remember("runner", os.getpid())
-    assert not (tmp_path / "launches").exists() and records.exited("runner") is False
+    assert not (tmp_path / "launches").exists() and records.status("runner") != "dead"
 
 
 @pytest.mark.parametrize("content", ["", "[]", "{}", '{"pid": 1}'])
 def test_unreadable_launch_record_stays_unknown(tmp_path: Path, content: str) -> None:
     records = RunnerLaunchRecords(tmp_path)
     records._path("runner").write_text(content)
-    assert records.exited("runner") is False
+    assert records.status("runner") != "dead"
 
 
 def test_failed_observation_of_a_recorded_process_stays_unknown(
@@ -132,13 +132,17 @@ def test_failed_observation_of_a_recorded_process_stays_unknown(
 ) -> None:
     records, _process = launched
     monkeypatch.setattr(runner_exit.psutil, "Process", Mock(side_effect=psutil.AccessDenied(1)))
-    assert records.exited("runner") is False
+    assert records.status("runner") != "dead"
 
 
 def test_old_launch_records_are_pruned(launched) -> None:
-    records, _process = launched
+    records, process = launched
     records.prune()
     assert records._path("runner").exists()
     os.utime(records._path("runner"), (0, 0))
+    records.prune()
+    assert records._path("runner").exists(), "a restarted Host may still have to stop it"
+    process.kill()
+    process.wait(5)
     records.prune()
     assert not records._path("runner").exists()

@@ -73,7 +73,7 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { apiErrorFromResponse, isStillStopping, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
@@ -1746,7 +1746,8 @@ export function useBulkStopSessions() {
       const succeeded: string[] = [];
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "fulfilled") succeeded.push(ids[i]);
+        const result = results[i];
+        if (result.status === "fulfilled" || isStillStopping(result.reason)) succeeded.push(ids[i]);
         else failed.push(ids[i]);
       }
       if (failed.length > 0) {

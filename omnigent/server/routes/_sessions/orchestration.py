@@ -899,6 +899,7 @@ async def _stop_host_runner_intentionally(
     conversation_store: ConversationStore,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -969,7 +970,7 @@ async def _stop_host_runner_intentionally(
                     await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
 
         acknowledged = False
-        attempt = _HostRunnerStopAttempt()
+        attempt = attempt or _HostRunnerStopAttempt()
         try:
             acknowledged = await _facade._stop_session_host_runner(
                 session_id, host_id, runner_id, host_registry, attempt=attempt

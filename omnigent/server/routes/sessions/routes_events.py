@@ -226,6 +226,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client,
     _get_runner_client_for_resource_access,
     _handle_external_session_todos,
+    _HostRunnerStopAttempt,
     _is_codex_native_subagent,
     _is_devin_native_subagent,
     _launch_runner_on_host,
@@ -2469,6 +2470,7 @@ def register_events_routes(
             # bound to it, so a sub-agent riding an ancestor's runner leaves it up.
             if stop_conv is not None and stop_conv.host_id and stop_conv.runner_id and owns_runner:
                 stop_host_registry = getattr(request.app.state, "host_registry", None)
+                stop_attempt = _HostRunnerStopAttempt()
                 host_stopped = await _stop_host_runner_intentionally(
                     session_id,
                     stop_conv.host_id,
@@ -2478,6 +2480,7 @@ def register_events_routes(
                     host_session_recoverer=getattr(
                         request.app.state, "host_session_recoverer", None
                     ),
+                    attempt=stop_attempt,
                 )
                 if not host_stopped:
                     host_conn = (
@@ -2492,6 +2495,17 @@ def register_events_routes(
                         if host_conn is not None and stop_host_registry is not None
                         else None
                     )
+                    if (
+                        runner_status == "alive"
+                        and stop_attempt.dispatched
+                        and not stop_attempt.rejected
+                    ):
+                        # The host took the stop and ends the runner once it has
+                        # closed its harnesses, or its grace runs out.
+                        raise OmnigentError(
+                            "The session is still stopping. This can take a few more seconds.",
+                            code=ErrorCode.SESSION_STOPPING,
+                        )
                     if runner_status not in {"dead", "unknown"}:
                         raise OmnigentError(
                             "Couldn't confirm the session's runner stopped. Please try again.",

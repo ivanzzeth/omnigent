@@ -173,11 +173,16 @@ from omnigent.host.paths import _local_data_dir
 from omnigent.host.runner_exit import (
     RunnerExitRecords,
     RunnerLaunchRecords,
+    execution_ended,
     runner_exit_confirmed,
     runner_exit_status,
-    runner_was_killed,
 )
-from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.runner_zygote import (
+    RUNNER_STOP_GRACE_S,
+    ZygoteManager,
+    ZygoteRunnerProc,
+    ZygoteUnavailable,
+)
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
@@ -974,9 +979,8 @@ _RETRYABLE_UPGRADE_STATUSES: frozenset[int] = frozenset({408, 429})
 # kills a live host with running sessions.
 _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 
-# Total time the runners get to close their terminals and native servers when the
-# host exits on its own, before they are killed.
-_RUNNERS_SHUTDOWN_TIMEOUT_S = 20.0
+# How long a runner may take to disappear after it was killed.
+_RUNNER_KILL_WAIT_S = 5.0
 
 # Max chars of a rejected-upgrade response body surfaced in the operator-facing
 # error. The server's own refusals (_refuse_upgrade) are short plain text, but
@@ -2516,7 +2520,7 @@ class HostProcess:
         # The pops run under the _runner_lifecycle_lock the frame
         # dispatcher holds (mirroring _handle_stop, so the watcher reads
         # the exit as intentional); the SIGTERM/SIGKILL round itself is
-        # detached so a stop that waits out its 5s grace cannot
+        # detached so a stop that waits out its grace cannot
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
@@ -2798,6 +2802,22 @@ class HostProcess:
         :param handle: The handle from :meth:`_claim_runner_for_stop`.
         :returns: Result frame with status.
         """
+        stopping = self._runner_exits.get(frame.runner_id) if handle is None else None
+        if stopping is not None:
+            # An earlier stop is on it, or it exited; signalling again would cut it short.
+            deadline = time.monotonic() + RUNNER_STOP_GRACE_S + _RUNNER_KILL_WAIT_S
+            while time.monotonic() < deadline:
+                if await asyncio.to_thread(runner_exit_confirmed, stopping.proc):
+                    return HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
+                await asyncio.sleep(0.05)
+        elif handle is None:
+            # A runner can outlive the host that launched it and keep working.
+            if frame.runner_id not in self._runners and await asyncio.to_thread(
+                self._runner_launches.stop, frame.runner_id, timeout=RUNNER_STOP_GRACE_S
+            ):
+                _logger.info("Stopped runner %s of an earlier host", frame.runner_id)
+                self._trigger_maintenance("runner_stopped")
+                return HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
         if handle is None:
             return HostStopRunnerResultFrame(
                 request_id=frame.request_id,
@@ -2808,7 +2828,7 @@ class HostProcess:
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        await self._stop_runner_and_trigger(handle.proc, "runner_stopped", frame.runner_id)
+        await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
@@ -2840,7 +2860,7 @@ class HostProcess:
 
         async def _stop_and_log() -> None:
             try:
-                await self._stop_runner_and_trigger(handle.proc, "runner_superseded", runner_id)
+                await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -2863,20 +2883,9 @@ class HostProcess:
         self,
         proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
         reason: str,
-        runner_id: str | None = None,
     ) -> None:
         """Finish runner termination before triggering host maintenance."""
-
-        def stop() -> None:
-            if runner_id is None:
-                self._stop_runner_proc(proc)
-                return
-            # Recorded first: this Host may itself end before the runner does.
-            self._runner_launches.mark_killed(runner_id, proc.pid, True)
-            self._stop_runner_proc(proc)
-            self._record_clean_exit(runner_id, proc)
-
-        stop_task = asyncio.create_task(asyncio.to_thread(stop))
+        stop_task = asyncio.create_task(asyncio.to_thread(self._stop_runner_proc, proc))
         try:
             await asyncio.shield(stop_task)
         except asyncio.CancelledError:
@@ -2888,13 +2897,6 @@ class HostProcess:
                 self._release_worktree_lease(proc)
                 self._trigger_maintenance(reason)
 
-    def _record_clean_exit(
-        self, runner_id: str, proc: subprocess.Popen[bytes] | ZygoteRunnerProc
-    ) -> None:
-        """Let a runner that ended by itself prove its exit after a Host restart."""
-        if runner_exit_confirmed(proc) and not runner_was_killed(proc):
-            self._runner_launches.mark_killed(runner_id, proc.pid, False)
-
     @staticmethod
     def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
         """Terminate a runner: SIGTERM, brief wait, then SIGKILL. Blocking.
@@ -2905,13 +2907,13 @@ class HostProcess:
         :param proc: The runner process handle (Popen or zygote shim).
         """
         if isinstance(proc, ZygoteRunnerProc):
-            proc.stop()
+            proc.stop(RUNNER_STOP_GRACE_S)
             return
         if proc.poll() is not None:
             return
         proc.terminate()
         try:
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=RUNNER_STOP_GRACE_S)
         except subprocess.TimeoutExpired:
             proc.kill()
             # Bounded: a bare wait() would hang if the handle can't observe the
@@ -2953,8 +2955,9 @@ class HostProcess:
 
         A tracked running process is ``alive`` (booting or serving), an
         exited original process is ``dead``, including a recently retired handle
-        and one whose recorded launch identity is gone after a Host restart.
-        A killed one is ``unknown``: its harness may have outlived it.
+        and one whose recorded launch identity is gone after a Host restart, once
+        everything it registered is gone too. Until then it is ``unknown``, and
+        cleanup is requested without waiting for it.
         Without an original identity or a pending launch it is ``unknown``.
 
         :param frame: The status query frame.
@@ -2965,23 +2968,26 @@ class HostProcess:
             await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
         handle = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
         if handle is None:
-            # A restarted Host has no handle but may still prove the exit.
-            exited = await asyncio.to_thread(self._runner_launches.exited, frame.runner_id)
+            # A restarted Host has no handle but may still know the runner.
+            recorded = await asyncio.to_thread(self._runner_launches.status, frame.runner_id)
             relaunched = (
                 frame.runner_id in self._runners
                 or self._runner_exits.get(frame.runner_id) is not None
                 or frame.runner_id in self._pending_runner_launches
             )
-            status = "dead" if exited and not relaunched else "unknown"
+            # It has no tunnel to this Host's launch, so a live one is not "coming".
+            status = "unknown" if relaunched or recorded == "alive" else recorded
         elif handle.status_superseded:
             status = "unknown"
         else:
             # Keep process observation off the control loop and use the same
             # physical-exit primitive as worktree lease release.
             status = await asyncio.to_thread(runner_exit_status, handle.proc)
-            if status == "dead" and runner_was_killed(handle.proc):
+            if status == "dead" and not await asyncio.to_thread(
+                execution_ended, frame.runner_id, handle.proc.pid
+            ):
                 # The server takes "dead" as proof that the execution ended.
-                status = "unknown"
+                status = "leftover"
             if (
                 status == "alive"
                 and not handle.stop_requested
@@ -3000,6 +3006,9 @@ class HostProcess:
                 or self._pending_runner_launches.get(frame.runner_id)
             ):
                 status = "unknown"
+        if status == "leftover":
+            self._trigger_maintenance("runner_status")
+            status = "unknown"
         return HostRunnerStatusResultFrame(
             request_id=frame.request_id,
             status=status,
@@ -3040,10 +3049,6 @@ class HostProcess:
             # an intentional termination, not a crash to report.
             return
         self._runners.pop(runner_id)
-        if runner_was_killed(handle.proc):
-            await asyncio.to_thread(
-                self._runner_launches.mark_killed, runner_id, handle.proc.pid, True
-            )
         self._runner_exits.remember(runner_id, handle)
         self._release_worktree_lease(handle.proc)
         self._trigger_maintenance("runner_exited")
@@ -5891,17 +5896,17 @@ class HostProcess:
         for runner_id, handle in self._runners.items():
             if handle.proc.poll() is None:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
-                self._runner_launches.mark_killed(runner_id, handle.proc.pid, True)
                 handle.proc.terminate()
         # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
-        deadline = time.monotonic() + _RUNNERS_SHUTDOWN_TIMEOUT_S
+        # launchd kills this process 20 seconds after asking it to exit, its default;
+        # systemd's is 90. The rest of the shutdown needs what remains of it.
+        deadline = time.monotonic() + RUNNER_STOP_GRACE_S
         for handle in self._runners.values():
             try:
                 handle.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
         for runner_id, handle in self._runners.items():
-            self._record_clean_exit(runner_id, handle.proc)
             self._runner_exits.remember(runner_id, handle)
             self._release_worktree_lease(handle.proc)
         self._runners.clear()
