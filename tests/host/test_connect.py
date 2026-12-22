@@ -10992,6 +10992,7 @@ async def test_slow_runner_exit_does_not_hold_back_later_launches(
     release_exit = threading.Event()
     launched = asyncio.Event()
     proc = Mock(spec=subprocess.Popen)
+    proc.pid = 1
     proc.poll.return_value = None
 
     def _slow_exit(_proc: object) -> None:

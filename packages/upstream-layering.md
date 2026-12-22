@@ -142,7 +142,11 @@ entries using the existing TTL cache dependency. `host/connect.py` records handl
 at stop, supersession, watcher retirement and cleanup, and invalidates them on a
 new launch. Status and worktree release share the original physical-exit check:
 Popen poll or zygote captured-process observation, never a new PID lookup. A stop
-ACK alone is not proof. Missing, evicted or post-restart records are unknown.
+ACK alone is not proof, and a killed runner is unknown because its harness may have
+outlived it. `RunnerLaunchRecords` keeps each launch identity on disk so an evicted
+handle or a restarted Host can still prove an exit; a forced stop is recorded there
+before the signal is sent and cleared only when the runner ended by itself. A reboot
+of the same machine proves the exit either way. Missing records are unknown.
 There is no new wire field, persistent execution ledger or upstream baseline.
 
 On upstream updates, rerun `tests/host/test_runner_exit.py`, the stop/status,

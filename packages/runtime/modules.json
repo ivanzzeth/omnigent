@@ -102,6 +102,7 @@
     "omnigent.harnesses.codex_native.state",
     "omnigent.harnesses.codex_native.stderr_diagnostics",
     "omnigent.harnesses.codex_native.timeouts",
+    "omnigent.harnesses.codex_native.usage_run",
     "omnigent.harnesses.cursor_native.__init__",
     "omnigent.harnesses.cursor_native.background_shells",
     "omnigent.harnesses.cursor_native.bridge",

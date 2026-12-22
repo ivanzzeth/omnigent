@@ -610,8 +610,9 @@ class HostRunnerStatusResultFrame:
         * ``"dead"`` — the host has this runner but its process has
           exited. It will never connect; relaunch now.
         * ``"unknown"`` — the host has no record of this runner (it was
-          stopped, or a fresh post-restart host never spawned it).
-          Relaunch now.
+          stopped, or a fresh post-restart host never spawned it), or it
+          had to kill the runner, whose harness may still be running.
+          Relaunch now, but this is no proof that the execution ended.
     """
 
     request_id: str

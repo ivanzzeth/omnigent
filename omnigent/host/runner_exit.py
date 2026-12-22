@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import logging
+import signal
 import subprocess
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from time import monotonic
@@ -66,6 +68,20 @@ def runner_exit_status(
         return "unknown"
 
 
+def runner_was_killed(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> bool:
+    """Whether the runner ended without running its own harness cleanup.
+
+    Native harnesses run in sessions of their own and survive their runner, so
+    the exit of a killed runner proves nothing about them.
+    """
+    forked = isinstance(proc, ZygoteRunnerProc)
+    # The exit code of a forked runner arrives later, from its forkserver.
+    code = proc.returncode if forked else proc.poll()
+    if code is None:
+        return forked and proc.force_killed
+    return code == -getattr(signal, "SIGKILL", signal.SIGTERM)
+
+
 @lru_cache(maxsize=1)
 def _boot_id() -> str | None:
     """Return this boot's kernel identity, or None when the system names none."""
@@ -108,6 +124,8 @@ class _Launch:
     boot_id: str
     machine_id: str | None
     pid_ns: str
+    # The runner may have ended without cleaning up its harness.
+    killed: bool = False
 
 
 class RunnerLaunchRecords:
@@ -137,6 +155,23 @@ class RunnerLaunchRecords:
         except (OSError, TypeError, ValueError):
             _logger.warning("Could not record the launch of runner %s", runner_id, exc_info=True)
 
+    def mark_killed(self, runner_id: str, pid: int, killed: bool) -> None:
+        """Keep a forced stop on record after the in-memory handle is gone.
+
+        ``pid`` protects a newer launch that reuses this runner ID.
+        """
+        path = self._path(runner_id)
+        try:
+            launch = _Launch(**json.loads(path.read_text(encoding="utf-8")))
+            if launch.pid == pid and launch.killed != killed:
+                _write(path, asdict(replace(launch, killed=killed)))
+        except FileNotFoundError:
+            return  # Never recorded, so it can prove nothing either.
+        except (OSError, TypeError, ValueError):
+            _logger.warning("Could not update the launch of runner %s", runner_id, exc_info=True)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
     def discard(self, runner_id: str) -> None:
         """Forget an identity before its runner ID is launched again."""
         self._path(runner_id).unlink(missing_ok=True)
@@ -162,7 +197,7 @@ class RunnerLaunchRecords:
                 # Another live machine sharing this directory also has another
                 # boot. Only a new boot of the same machine ended its processes.
                 return launch.machine_id is not None and launch.machine_id == _machine_id()
-            if launch.pid_ns != current_pid_namespace():
+            if launch.killed or launch.pid_ns != current_pid_namespace():
                 return False
             process = psutil.Process(launch.pid)
             if process.status() == psutil.STATUS_ZOMBIE:
