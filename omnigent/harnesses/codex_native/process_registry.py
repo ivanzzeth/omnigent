@@ -263,14 +263,13 @@ def codex_native_processes_ended(runner_id: str, *, registry_path: Path | None =
     """
     path = registry_path or codex_native_process_registry_path()
     try:
-        entries = [_entry_from_json(item) for item in json.loads(path.read_text("utf-8"))]
+        entries, intact = _parse_registry(path.read_bytes())
     except FileNotFoundError:
-        return True
-    except (OSError, ValueError, TypeError):
+        entries, intact = [], True
+    except OSError:
         return False
-    return all(
-        entry is not None and (entry.runner_id != runner_id or (entry.pid > 0 and _gone(entry)))
-        for entry in entries
+    return (intact and not _damaged_registry(path).exists()) and all(
+        (entry.runner_id != runner_id or (entry.pid > 0 and _gone(entry))) for entry in entries
     )
 
 
@@ -289,7 +288,7 @@ def unregister_codex_native_process(
     if not session_tag:
         return
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path):
+    with _registry_lock(path), contextlib.suppress(OSError):
         entries = [entry for entry in _read_registry(path) if entry.session_tag != session_tag]
         _write_registry(path, entries)
 
@@ -311,7 +310,10 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
     :returns: None.
     """
     path = registry_path or codex_native_process_registry_path()
-    with _registry_lock(path.with_name("process-reaper")):
+    with (
+        _registry_lock(path.with_name("process-reaper")),
+        contextlib.suppress(OSError),  # Already logged; an unreadable registry stays.
+    ):
         with _registry_lock(path):
             entries = _read_registry(path)
         orphans = [
@@ -329,6 +331,7 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
             for entry in orphans
         ]
         ended = _end_processes(path, orphans)
+        _recover_damaged_registry(path, entries)
         if not ended:
             return
         for entry in ended:
@@ -528,26 +531,89 @@ def _registry_lock(path: Path) -> Generator[None, None, None]:
 
 
 def _read_registry(path: Path) -> list[CodexNativeProcessEntry]:
+    """
+    Read the entries, with the registry lock held.
+
+    A damaged registry is kept aside rather than overwritten, since what it lost may
+    still be running; until :func:`_recover_damaged_registry` no exit is proven.
+
+    :raises OSError: If the registry cannot be read, so it must not be replaced.
+    """
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
     except FileNotFoundError:
         return []
     except OSError:
         _logger.warning("codex-native process registry read failed", exc_info=True)
-        return []
+        raise
+    entries, intact = _parse_registry(raw)
+    if not intact:
+        _logger.warning("codex-native process registry is damaged; keeping it aside")
+        os.replace(path, _damaged_registry(path))
+        os.utime(_damaged_registry(path))
+        _write_registry(path, entries, strict=True)
+    return entries
+
+
+def _parse_registry(raw: bytes) -> tuple[list[CodexNativeProcessEntry], bool]:
+    """Return the entries that can be read, and whether those are all of them."""
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError:
-        _logger.warning("codex-native process registry JSON is malformed; ignoring")
-        return []
+    except ValueError:
+        return [], False
     if not isinstance(payload, list):
-        return []
-    entries: list[CodexNativeProcessEntry] = []
-    for item in payload:
-        entry = _entry_from_json(item)
-        if entry is not None:
-            entries.append(entry)
-    return entries
+        return [], False
+    entries = [_entry_from_json(item) for item in payload]
+    return [entry for entry in entries if entry is not None], None not in entries
+
+
+def _damaged_registry(path: Path) -> Path:
+    return path.with_name(f"{path.stem}.damaged{path.suffix}")
+
+
+def _recover_damaged_registry(path: Path, entries: list[CodexNativeProcessEntry]) -> None:
+    """
+    Trust the registry again once nothing the damaged one may have named is left.
+
+    A Codex without a launcher is ended; one that still has it is waited for. Whatever
+    started since is in the current registry.
+    """
+    damaged = _damaged_registry(path)
+    try:
+        damaged_at = damaged.stat().st_mtime
+    except FileNotFoundError:
+        return
+    if time.time() - damaged_at < _ANNOUNCED_SETTLE_S:
+        return
+    known = {entry.codex_home and os.path.realpath(entry.codex_home) for entry in entries}
+    parents: defaultdict[str, set[int]] = defaultdict(set)
+    homes: dict[int, str] = {}
+    for process in psutil.process_iter():
+        with contextlib.suppress(psutil.Error, OSError):
+            home = os.path.realpath(process.environ().get("CODEX_HOME") or "/")
+            if home not in known and Path(home).is_relative_to(os.path.realpath(path.parent)):
+                homes[process.pid] = home
+                parents[home].add(process.ppid())
+    lost = []
+    for home, pids in parents.items():
+        if not all(map(_adopts_orphans, pids - homes.keys())):
+            return
+        lost.append(
+            CodexNativeProcessEntry(
+                pid=0, pgid=0, tmux_session_name=None, session_tag=home, codex_home=home
+            )
+        )
+    if len(_end_processes(path, lost)) == len(lost):
+        os.replace(damaged, path.with_name(f"{path.stem}.recovered{path.suffix}"))
+        _logger.warning("codex-native process registry recovered: nothing it lost is running")
+
+
+def _adopts_orphans(pid: int) -> bool:
+    """Whether *pid* is what processes get as a parent when their own exits."""
+    try:
+        return pid <= 1 or psutil.Process(pid).name() == "systemd"
+    except psutil.Error:
+        return False
 
 
 def _write_registry(

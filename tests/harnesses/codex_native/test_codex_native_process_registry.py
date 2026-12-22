@@ -1084,3 +1084,89 @@ def test_reconcile_keeps_an_announcement_while_its_launcher_lives(
     )
     registry.reconcile_codex_native_process_registry(registry_path=path)
     assert [item["session_tag"] for item in json.loads(path.read_text())] == ["t"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "",
+        '[{"pid": 1',
+        "{}",
+        '[{"pid": "x"}, {"pid": 0, "pgid": 0, "session_tag": "kept"}]',
+    ],
+)
+def test_damaged_registry_is_kept_and_proves_nothing_until_recovered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, real_identities: None, damage: str
+) -> None:
+    path = tmp_path / "registry.json"
+    path.write_text(damage)
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+    # A new launch goes on, without passing the damage off as an empty registry.
+    registry.announce_codex_native_process(session_tag="new", registry_path=path)
+    kept = ["kept"] if "kept" in damage else []
+    assert [item["session_tag"] for item in _registry_payload(path)] == [*kept, "new"]
+    assert (tmp_path / "registry.damaged.json").read_text() == damage
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+    registry.unregister_codex_native_process("new", registry_path=path)
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+
+    monkeypatch.setattr(registry, "_ANNOUNCED_SETTLE_S", 0.0)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert registry.codex_native_processes_ended("r1", registry_path=path)
+    assert (tmp_path / "registry.recovered.json").read_text() == damage
+
+
+def test_unreadable_registry_is_not_replaced(tmp_path: Path) -> None:
+    path = tmp_path / "registry.json"
+    path.mkdir()
+    with pytest.raises(OSError):
+        registry.announce_codex_native_process(session_tag="new", registry_path=path)
+    registry.unregister_codex_native_process("new", registry_path=path)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert path.is_dir()
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+
+
+def test_damaged_registry_waits_for_a_codex_it_may_have_named(
+    busy_codex: tuple[subprocess.Popen[str], list[int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """This test launched it and still runs, like the runner of another session."""
+    proc, children, _home = busy_codex
+    path = tmp_path / "registry.json"
+    path.write_text("damaged")
+    monkeypatch.setattr(registry, "_ANNOUNCED_SETTLE_S", 0.0)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert all(map(registry.process_alive, (proc.pid, *children)))
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+
+
+def test_damaged_registry_ends_a_codex_that_lost_its_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, real_identities: None
+) -> None:
+    home = tmp_path / "session" / "codex-home"
+    home.mkdir(parents=True)
+    launcher = (
+        "import subprocess, sys; codex = subprocess.Popen([sys.executable, '-c',"
+        " 'import time; time.sleep(300)'], start_new_session=True, stdout=2); print(codex.pid)"
+    )
+    codex = int(
+        subprocess.run(
+            [sys.executable, "-c", launcher],
+            env={**os.environ, "CODEX_HOME": str(home)},
+            stdout=subprocess.PIPE,
+            check=True,
+        ).stdout
+    )
+    path = tmp_path / "registry.json"
+    path.write_text("damaged")
+    monkeypatch.setattr(registry, "_ANNOUNCED_SETTLE_S", 0.0)
+    monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.5)
+    try:
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+        assert not registry.process_alive(codex)
+        assert registry.codex_native_processes_ended("r1", registry_path=path)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(codex, signal.SIGKILL)
