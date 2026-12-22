@@ -20,7 +20,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
-from omnigent.runner.transports.ws_tunnel.serve import _serve_tunnel_once
+from omnigent.runner.transports.ws_tunnel.serve import _serve_tunnel_once, serve_tunnel
 
 
 @pytest.mark.parametrize("tunnel_events", [False, True])
@@ -114,3 +114,56 @@ async def test_peer_close_cancels_pending_recovery(shutdown_signal: bool) -> Non
             timeout=2,
         )
     assert recovery_cancelled.is_set()
+
+
+@pytest.mark.parametrize("shutdown_signal", [False, True])
+async def test_stop_during_disconnect_cleanup_ends_the_tunnel(shutdown_signal: bool) -> None:
+    """A stop that lands while a refused connection is cleaned up must not be lost.
+
+    Stopping a session closes its tunnel and signals its runner at the same
+    moment. A runner that keeps reconnecting instead never cleans up its harness
+    and is killed, which leaves the harness running.
+    """
+    connections = 0
+    recovering = asyncio.Event()
+
+    async def recover() -> None:
+        recovering.set()
+        try:
+            await asyncio.Future()
+        finally:
+            tunnel.cancel()
+
+    async def app(_scope: Any, _receive: Any, _send: Any) -> None:
+        raise AssertionError("No application request is expected")
+
+    async def peer(ws: ServerConnection) -> None:
+        nonlocal connections
+        connections += 1
+        assert isinstance(decode_frame(await ws.recv()), HelloFrame)
+        if connections == 1:
+            await ws.close()
+            return
+        await recovering.wait()
+        await ws.close(code=1008)
+
+    async with serve(peer, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        tunnel = asyncio.create_task(
+            serve_tunnel(
+                app,
+                server_url=f"http://127.0.0.1:{port}",
+                runner_id="runner-stopped",
+                runner_version="0.1.0",
+                on_reconnect=recover,
+                shutdown_event=asyncio.Event() if shutdown_signal else None,
+            )
+        )
+        try:
+            done, _pending = await asyncio.wait({tunnel}, timeout=5)
+            assert done, "the tunnel kept reconnecting after it was stopped"
+            assert tunnel.cancelled()
+        finally:
+            tunnel.cancel()
+            await asyncio.gather(tunnel, return_exceptions=True)
+    assert connections == 2

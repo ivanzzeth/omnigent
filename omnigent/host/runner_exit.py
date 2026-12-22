@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 from collections.abc import Callable
 from time import monotonic
@@ -47,3 +48,17 @@ def runner_exit_status(
         return "alive" if proc.poll() is None else "dead"
     except OSError:
         return "unknown"
+
+
+def runner_was_killed(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> bool:
+    """Whether the runner ended without running its own harness cleanup.
+
+    Native harnesses run in sessions of their own and survive their runner, so
+    the exit of a killed runner proves nothing about them.
+    """
+    forked = isinstance(proc, ZygoteRunnerProc)
+    # The exit code of a forked runner arrives later, from its forkserver.
+    code = proc.returncode if forked else proc.poll()
+    if code is None:
+        return forked and proc.force_killed
+    return code == -getattr(signal, "SIGKILL", signal.SIGTERM)

@@ -168,7 +168,12 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
-from omnigent.host.runner_exit import RunnerExitRecords, runner_exit_confirmed, runner_exit_status
+from omnigent.host.runner_exit import (
+    RunnerExitRecords,
+    runner_exit_confirmed,
+    runner_exit_status,
+    runner_was_killed,
+)
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
@@ -2816,6 +2821,7 @@ class HostProcess:
 
         A tracked running process is ``alive`` (booting or serving), an
         exited original process is ``dead``, including a recently retired handle.
+        A killed one is ``unknown``: its harness may have outlived it.
         Without an original identity or a pending launch it is ``unknown``.
 
         :param frame: The status query frame.
@@ -2831,6 +2837,9 @@ class HostProcess:
             # Keep process observation off the control loop and use the same
             # physical-exit primitive as worktree lease release.
             status = await asyncio.to_thread(runner_exit_status, handle.proc)
+            if status == "dead" and runner_was_killed(handle.proc):
+                # The server takes "dead" as proof that the execution ended.
+                status = "unknown"
             if (
                 status == "alive"
                 and not handle.stop_requested

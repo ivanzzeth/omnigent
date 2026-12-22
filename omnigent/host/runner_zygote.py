@@ -86,6 +86,8 @@ class ZygoteRunnerProc:
         )
         self.returncode: int | None = None
         self._physical_exit_observed = False
+        #: Set before an escalated stop: the runner had no chance to clean up.
+        self.force_killed = False
         self._poll_lock = threading.Lock()
         try:
             self._process: psutil.Process | None = psutil.Process(pid)
@@ -157,6 +159,7 @@ class ZygoteRunnerProc:
 
     def kill(self) -> None:
         """Send ``SIGKILL`` to the runner (best-effort)."""
+        self.force_killed = True
         self._signal(getattr(signal, "SIGKILL", signal.SIGTERM))
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -174,6 +177,7 @@ class ZygoteRunnerProc:
                 if not process.is_running() or not _proc.process_alive(self.pid):
                     self._physical_exit_observed = True
                     return
+                self.force_killed = send_signal == process.kill
                 send_signal()
                 deadline = time.monotonic() + timeout
                 while process.is_running() and _proc.process_alive(self.pid):
