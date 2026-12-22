@@ -94,6 +94,39 @@ Use the native provider configuration and permissions appropriate for your task;
 credentials are operator/Host configuration, never part of the plan. The service's
 native inference configuration must resolve the same provider reference.
 
+## Use a project's checkout outside an execution
+
+Two operations take the registered integration client's HTTP Basic credentials and
+the `executions:run` scope. `$PROJECT_ID` is the ID the service returned for the
+project, not the source's own reference.
+
+```bash
+curl --fail-with-body --user "$CLIENT_ID:$CLIENT_SECRET" \
+  --header 'Content-Type: application/json' \
+  --data '{"connection_id": "'"$CONNECTION_ID"'", "expected_connection_revision": 1,
+           "url": "https://git.example.com/team/repository.git"}' \
+  "$HOSTED_URL/org/v2/orgs/$ORG_ID/projects/$PROJECT_ID/repository-preparation"
+```
+
+`repository-preparation` clones or fetches the main checkout and returns `host_id`,
+`workspace` and `head`. Executions of the project on that Host branch from it.
+Existing files are never reset. Git uses the authentication the Host's owner already
+has; a URL containing credentials is refused. Repeat the identical request after any
+503, including `execution_preparation_unconfirmed`, which may mean that the first
+clone is still running. A 409 is a definite answer.
+
+`worktree-operations` inspects (`inspect: true`) or removes a worktree that an
+execution plan named, also after the project was deactivated. Send the plan's
+`repository_id` and `worktree_id` and the prepared `workspace` as `path`. The answer is
+200 with a `status`:
+
+- `receipt`: the only proof of the state or of the removal. `recovery_ref` keeps the
+  removed worktree's last commit.
+- `waiting_host`: the Host is offline and was not asked.
+- `failed`: nothing was removed; `reason` says why, for example `dirty` or `occupied`.
+- `outcome_unknown`: repeat with the same `operation_id`, which returns a removal that
+  already happened.
+
 ## Installed SDK example
 
 The backend supplies `HOSTED_URL`, `ORG_ID`, the execution token, and the frozen
