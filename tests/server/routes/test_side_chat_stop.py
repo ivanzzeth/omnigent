@@ -1,6 +1,7 @@
 """Side chats release their own resources on a shared runner."""
 
 import asyncio
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -86,6 +87,13 @@ async def test_close_side_chat_preserves_shared_runner_and_transcript(
         )
 
 
+@pytest.fixture(autouse=True)
+def _forget_stop_intent() -> Iterator[None]:
+    """A stop the host is still working on keeps its intent, which outlives the test."""
+    yield
+    sessions._intentional_stop_sessions.clear()
+
+
 @pytest.mark.parametrize("failure", ["stop", "cleanup", "disconnect"])
 async def test_side_chat_close_surfaces_runner_failure(
     client: httpx.AsyncClient,
@@ -165,7 +173,7 @@ async def test_stop_the_host_is_still_working_on_is_not_reported_as_failed(
     SqlAlchemyAgentStore(db_uri).create(agent_id, name="test", bundle_location="test:///bundle")
     row = store.create_conversation(agent_id=agent_id)
     host_id = "1234567890abcdef1234567890abcdef"
-    store.set_runner_id(row.id, "runner-own")
+    store.set_runner_id(row.id, "runner-stopping")
     store.set_host_id(row.id, host_id, workspace="/workspace")
 
     async def stop(*_args: object, attempt: _HostRunnerStopAttempt, **_kwargs: object) -> bool:
@@ -215,7 +223,7 @@ async def test_a_frozen_runner_cannot_hold_a_stop_open(
     SqlAlchemyAgentStore(db_uri).create(agent_id, name="test", bundle_location="test:///bundle")
     row = store.create_conversation(agent_id=agent_id)
     host_id = "1234567890abcdef1234567890abcdef"
-    store.set_runner_id(row.id, "runner-own")
+    store.set_runner_id(row.id, "runner-frozen")
     if owned:
         store.set_host_id(row.id, host_id, workspace="/workspace")
     host_stops: list[str] = []
@@ -255,6 +263,6 @@ async def test_a_frozen_runner_cannot_hold_a_stop_open(
     else:
         assert response.status_code == 503, response.text
         assert response.json()["error"]["code"] == code
-    assert host_stops == (["runner-own"] if event == "stop_session" and owned else [])
+    assert host_stops == (["runner-frozen"] if event == "stop_session" and owned else [])
     # Output of the turn that is still running must not be dropped.
     assert row.id not in routes_events._interrupt_fenced_sessions
