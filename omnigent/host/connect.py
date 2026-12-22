@@ -174,7 +174,12 @@ from omnigent.host.runner_exit import (
     runner_exit_status,
     runner_was_killed,
 )
-from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.runner_zygote import (
+    RUNNER_STOP_GRACE_S,
+    ZygoteManager,
+    ZygoteRunnerProc,
+    ZygoteUnavailable,
+)
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
@@ -2402,7 +2407,7 @@ class HostProcess:
         # The pops run under the _runner_lifecycle_lock the frame
         # dispatcher holds (mirroring _handle_stop, so the watcher reads
         # the exit as intentional); the SIGTERM/SIGKILL round itself is
-        # detached so a stop that waits out its 5s grace cannot
+        # detached so a stop that waits out its grace cannot
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
@@ -2773,13 +2778,13 @@ class HostProcess:
         :param proc: The runner process handle (Popen or zygote shim).
         """
         if isinstance(proc, ZygoteRunnerProc):
-            proc.stop()
+            proc.stop(RUNNER_STOP_GRACE_S)
             return
         if proc.poll() is not None:
             return
         proc.terminate()
         try:
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=RUNNER_STOP_GRACE_S)
         except subprocess.TimeoutExpired:
             proc.kill()
             # Bounded: a bare wait() would hang if the handle can't observe the

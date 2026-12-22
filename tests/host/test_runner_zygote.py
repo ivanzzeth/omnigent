@@ -638,8 +638,11 @@ def test_stop_forked_runner_does_not_wait_for_control_lock(
 
 
 @pytest.mark.parametrize("ignore_term", [False, True])
-def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(ignore_term: bool) -> None:
+def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(
+    monkeypatch: pytest.MonkeyPatch, ignore_term: bool
+) -> None:
     """The OS wait must handle zombies and escalate a runner ignoring TERM."""
+    monkeypatch.setattr("omnigent.host.connect.RUNNER_STOP_GRACE_S", 3.0)
     child = subprocess.Popen(
         [
             sys.executable,
@@ -673,9 +676,11 @@ def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(ignore_t
 @pytest.mark.parametrize("forked", [False, True], ids=["direct", "forked"])
 @pytest.mark.parametrize("stubborn", [False, True], ids=["slow-cleanup", "killed"])
 async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
-    tmp_path: Path, forked: bool, stubborn: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, forked: bool, stubborn: bool
 ) -> None:
     """Killing a runner proves nothing about the harness it never cleaned up."""
+    if stubborn:
+        monkeypatch.setattr("omnigent.host.connect.RUNNER_STOP_GRACE_S", 1.0)
     # The harness has its own session, as native harnesses do.
     child = subprocess.Popen(
         [
@@ -685,7 +690,7 @@ async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
             "harness = subprocess.Popen(['sleep', '60'], start_new_session=True)\n"
             "def stop(*_args):\n"
             "    if sys.argv[1] == 'True': return\n"
-            "    time.sleep(2); harness.kill(); harness.wait(); sys.exit(0)\n"
+            "    time.sleep(6); harness.kill(); harness.wait(); sys.exit(0)\n"
             "signal.signal(signal.SIGTERM, stop)\n"
             "print(harness.pid, flush=True)\n"
             "while True: time.sleep(1)\n",
