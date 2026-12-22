@@ -34,6 +34,8 @@ _OWNER_LOCK_DIR = "process-owners"
 _TAG_ARG_PREFIX = "omnigent_crash_teardown_tag="
 # What a command gets to clean up after itself, such as git removing its lock.
 _REAP_GRACE_S = 5.0
+# Longer than a forked child needs to become Codex once its launcher was killed.
+_ANNOUNCED_SETTLE_S = 1.0
 _KILL_WAIT_S = 2.0
 # A killed process counts as exited while its last threads still hold its files.
 _OWNER_LOCK_RELEASE_WAIT_S = 3.0
@@ -301,7 +303,8 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
     fallback.
 
     An entry leaves the registry only once its process, and all that process
-    started, are confirmed gone.
+    started, are confirmed gone. One that was only announced leaves it when its
+    launcher is gone and no process of its session exists.
     Passes exclude each other; the registry itself stays available meanwhile.
 
     :param registry_path: Test override for the registry file path.
@@ -311,7 +314,13 @@ def reconcile_codex_native_process_registry(*, registry_path: Path | None = None
     with _registry_lock(path.with_name("process-reaper")):
         with _registry_lock(path):
             entries = _read_registry(path)
-        orphans = [entry for entry in entries if entry.pid > 0 and not _still_owned(entry)]
+        orphans = [
+            entry
+            for entry in entries
+            if (not _still_owned(entry) if entry.pid > 0 else _launcher_exited(entry))
+        ]
+        if any(entry.pid == 0 for entry in orphans):
+            time.sleep(_ANNOUNCED_SETTLE_S)
         orphan_tags = {entry.session_tag for entry in orphans}
         in_use = {entry.codex_home for entry in entries if entry.session_tag not in orphan_tags}
         # A newer process of the same session carries the same home; leave it alone.

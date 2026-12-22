@@ -1025,3 +1025,62 @@ def test_interrupted_cleanup_still_knows_the_commands(
     registry.reconcile_codex_native_process_registry(registry_path=path)
     assert not any(map(registry.process_alive, children))
     assert registry.codex_native_processes_ended("r1", registry_path=path)
+
+
+def test_reconcile_leaves_a_newer_codex_of_the_same_session_alone(
+    busy_codex: tuple[subprocess.Popen[str], list[int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    proc, children, home = busy_codex
+    path = tmp_path / "registry.json"
+    lock = tmp_path / "owner.lock"
+    with lock.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        registry.register_codex_native_process(
+            pid=proc.pid,
+            pgid=proc.pid,
+            session_tag="new",
+            owner_lock_path=lock,
+            codex_home=home,
+            registry_path=path,
+        )
+        _of_a_dead_runner(monkeypatch)
+        registry.announce_codex_native_process(
+            session_tag="old", codex_home=home, registry_path=path
+        )
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert all(map(registry.process_alive, (proc.pid, *children)))
+    assert [item["session_tag"] for item in json.loads(path.read_text())] == ["new"]
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_reconcile_settles_a_launch_that_was_only_announced(
+    busy_codex: tuple[subprocess.Popen[str], list[int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    started: bool,
+) -> None:
+    """The runner was killed between announcing Codex and recording its pid."""
+    proc, children, home = busy_codex
+    path = tmp_path / "registry.json"
+    monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.5)
+    _of_a_dead_runner(monkeypatch)
+    registry.announce_codex_native_process(
+        session_tag="t", codex_home=home if started else tmp_path / "other", registry_path=path
+    )
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert registry.codex_native_processes_ended("r1", registry_path=path)
+    assert [registry.process_alive(pid) for pid in (proc.pid, *children)] == [not started] * 3
+
+
+def test_reconcile_keeps_an_announcement_while_its_launcher_lives(
+    tmp_path: Path, real_identities: None
+) -> None:
+    path = tmp_path / "registry.json"
+    registry.announce_codex_native_process(
+        session_tag="t", codex_home=tmp_path / "home", registry_path=path
+    )
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert [item["session_tag"] for item in json.loads(path.read_text())] == ["t"]
