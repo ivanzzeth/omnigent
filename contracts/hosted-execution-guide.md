@@ -156,8 +156,8 @@ The refusal is 409 `{"error": "native_context_unavailable", "reason": "<reason>"
 | --- | --- |
 | `native_context_missing` | The conversation is lost and cannot be resumed. Use a new context only if the user accepts losing it. |
 | `previous_execution_unproven` | The previous execution is not proven ended yet. Retry later with backoff. |
-| `conflict` | The configuration or ownership differs from this context. Repeating does not help. |
-| `uncertain` | The outcome of a create is unknown. Repeat only the exact request; do not assume that nothing started. |
+| `conflict` | This execution has no create on record, and its configuration or ownership differs from this context. Nothing started; repeating does not help. |
+| `uncertain` | A create of this execution is on record, but its outcome is unknown or this request differs from it; or an earlier create in the context is unresolved. A session may exist and may have received input. Repeat only the exact original request; do not report it as refused. |
 
 For source-bound inputs, a compatible service adds
 `input_window: {"after_item_id": string | null}` to the dictionary returned by

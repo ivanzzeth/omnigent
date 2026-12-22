@@ -1264,7 +1264,7 @@
             "type": "string"
           },
           "reason": {
-            "description": "native_context_missing: the conversation is lost and cannot be resumed. previous_execution_unproven: the previous execution is not proven ended yet; retry later. conflict: the configuration or ownership differs from the context. uncertain: the outcome of a create is unknown; do not assume that nothing started.",
+            "description": "native_context_missing: the conversation is lost and cannot be resumed. previous_execution_unproven: the previous execution is not proven ended yet; retry later. conflict: this execution has no create on record and its configuration or ownership differs from the context, so nothing started. uncertain: a create of this execution is on record, but its outcome is unknown or this request differs from it, or an earlier create in the context is unresolved; do not assume that nothing started.",
             "enum": [
               "native_context_missing",
               "previous_execution_unproven",
