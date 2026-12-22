@@ -6030,8 +6030,15 @@
         "type": "object"
       },
       "NativeUsageBaseline": {
-        "description": "Own-session cumulative usage for resuming a native usage reporter.\n\nExcludes spawned sessions. Input includes cache reads, matching the native\nusage event contract rather than the display's separate token buckets.",
+        "description": "Own-session cumulative usage for resuming a native usage reporter.\n\nExcludes spawned sessions. Input includes cache reads and writes, matching the native\nusage event contract rather than the display's separate token buckets.",
         "properties": {
+          "cumulative_cache_creation_input_tokens": {
+            "default": 0,
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Cumulative Cache Creation Input Tokens",
+            "type": "integer"
+          },
           "cumulative_cache_read_input_tokens": {
             "default": 0,
             "format": "int64",
@@ -13695,7 +13702,7 @@
                 "type": "null"
               }
             ],
-            "description": "Own cumulative usage baseline for Pi, Claude native and Codex side chats, excluding descendants. Available even when display usage aggregation is skipped; `None` for other harnesses or older servers."
+            "description": "Own cumulative usage baseline for Pi, Claude native, Codex and its side chats, excluding descendants. Available even when display usage aggregation is skipped; `None` for other harnesses or older servers."
           },
           "parent_session_id": {
             "anyOf": [

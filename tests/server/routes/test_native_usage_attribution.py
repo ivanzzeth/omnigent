@@ -466,6 +466,28 @@ def test_explicit_zero_cache_count_replaces_persisted_split(
     assert usage["input_tokens"] == 120_000
 
 
+def test_unreported_cache_count_is_not_recorded_as_zero(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="codex-cache-unreported", agent_id=_AGENT_ID)
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: None,
+    )
+    _persist_native_cumulative_usage(
+        conv.id,
+        {"cumulative_input_tokens": 100, "cumulative_output_tokens": 7, "model": "gpt-5.6"},
+        store,
+    )
+    usage = _usage(store, conv.id)
+    for recorded in (usage, usage["by_model"]["gpt-5.6"]):
+        assert "cache_read_input_tokens" not in recorded
+        assert (recorded["input_tokens"], recorded["output_tokens"]) == (100, 7)
+        assert recorded["total_tokens"] == 107
+
+
 def test_carried_cache_count_is_clamped_to_a_lowered_input_total(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,

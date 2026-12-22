@@ -120,3 +120,47 @@ def test_managed_mint_invalidate_discards_cached_token(
     assert factory() == "minted-2"
     assert factory.invalidate() is True
     assert factory.invalidate() is False  # nothing cached to discard
+
+
+@pytest.mark.parametrize("challenge", ['Bearer error="insufficient_scope"', None])
+def test_refused_request_does_not_cost_a_valid_credential(
+    monkeypatch: pytest.MonkeyPatch, challenge: str | None
+) -> None:
+    """A valid credential refused for one request still serves the next one.
+
+    A cancelled run may not mint again, so dropping its credential because the
+    server refused one unrelated callback would lose its last usage report.
+    Without the RFC 6750 challenge, 403 still means an expired bearer.
+    """
+    mints: list[int] = []
+
+    def mint(*args: object, **kwargs: object) -> tuple[str, float]:
+        mints.append(1)
+        if len(mints) > 1:
+            request = httpx.Request("POST", "https://example.invalid/mint")
+            raise httpx.HTTPStatusError(
+                "403", request=request, response=httpx.Response(403, request=request)
+            )
+        return "minted", 9e9
+
+    def server(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == "Bearer minted"
+        if request.url.path == "/usage":
+            return httpx.Response(202)
+        return httpx.Response(403, headers={"WWW-Authenticate": challenge} if challenge else {})
+
+    monkeypatch.setattr(_entry, "_mint_managed_owner_token", mint)
+    factory = _entry._ManagedMintTokenFactory(
+        "https://example.invalid/v1/runners/r/token", "https://example.invalid", "binding"
+    )
+    auth = _entry._RunnerDatabricksAuth(factory, "https://example.invalid")
+    with httpx.Client(
+        transport=httpx.MockTransport(server), auth=auth, base_url="https://example.invalid"
+    ) as client:
+        assert client.post("/refused").status_code == 403
+        if challenge is None:
+            with pytest.raises(httpx.RequestError):
+                client.post("/usage")
+        else:
+            assert client.post("/usage").status_code == 202
+            assert len(mints) == 1
