@@ -629,6 +629,25 @@
             ],
             "title": "Cache Read Input Tokens"
           },
+          "cost_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "runtime",
+                  "provider",
+                  "catalog",
+                  "mixed",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Origin of the cost: runtime when the runtime reported it, provider for the session provider's configured rates, catalog for the shared model catalog, mixed for several of these, unknown when it was not recorded. The table's version is not recorded. Null without a cost.",
+            "title": "Cost Source"
+          },
           "input_tokens": {
             "anyOf": [
               {
@@ -940,12 +959,12 @@
         "properties": {
           "complete": {
             "default": false,
-            "description": "True only when no later usage can be missing. Runtimes currently send no final-usage marker, so this is false.",
+            "description": "True only when the runtime explicitly closed its usage with every request accounted for. A runtime that was killed, interrupted mid-request, compacted its context, used sub-agents or does not support this leaves it false. Short title requests that the runtime or Omnigent makes outside the session's thread are never counted, in any receipt.",
             "title": "Complete",
             "type": "boolean"
           },
           "generation_only": {
-            "description": "True when the session began with this generation and kept one runtime, so models counts this generation alone. Otherwise the counter may include earlier generations or have restarted; neither it nor a difference of receipts is this generation's usage.",
+            "description": "True when the session began with this generation and kept one runtime, so models counts this generation alone.",
             "title": "Generation Only",
             "type": "boolean"
           },
@@ -962,6 +981,7 @@
             "title": "Includes Subagents"
           },
           "models": {
+            "description": "Empty with a null start_models when the counter was interrupted, so the total is unknown; empty otherwise when nothing was used. Usage lost before this generation took over stays missing from both sides.",
             "items": {
               "$ref": "#/components/schemas/ExecutionModelUsage"
             },
@@ -978,6 +998,21 @@
             "default": "session_cumulative",
             "title": "Scope",
             "type": "string"
+          },
+          "start_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ExecutionModelUsage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same counters when this generation took the session over. models minus start_models is exactly what this generation is known to have used, and its whole usage when complete is true. A model missing here started at zero; a null number on either side makes that difference unknown. Null when the counter is not proven unbroken since then: no difference may be computed.",
+            "title": "Start Models"
           }
         },
         "required": [

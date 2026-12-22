@@ -179,11 +179,19 @@ generation against input and restart. Runner callbacks use a separate short-live
 session-bound credential, revalidated against the original source; it cannot
 create another session or replace source revocation with a user login.
 The attempt receipt may include `usage`, the session's cumulative usage per model.
-It is this generation's own usage only when `generation_only` is true. Do not subtract
-two receipts of one session: a resumed runtime can restart its counter. A null value
-means that no data was recorded, never zero. Repeat the cancel request to collect usage that arrives
-late; `status` and `terminal` do not depend on it. Treat the amount as a lower bound
-while `complete` is false. Older servers omit `usage`.
+Subtract `start_models` from `models`, per model, to get what this generation used. When
+`start_models` is null the counter is not proven unbroken, so the amount is unknown: do not
+estimate it and do not subtract two receipts instead. A model missing from `start_models`
+started at zero. A null number means that no data was recorded, never zero, and makes that
+difference unknown. An older server omits `start_models`; use `models` alone only when
+`generation_only` is true.
+
+Treat the amount as a lower bound while `complete` is false. It becomes true only when the
+runtime closed its own usage, never after a delay, and stays false for a killed runner, an
+interrupted request, a compaction or sub-agents. Repeat the cancel request to collect usage
+that arrives late; `status` and `terminal` do not depend on it. Title requests made outside
+the session's thread are never included. `cost_source` names the origin of a cost, not the
+version of its price table. Older servers omit `usage`.
 
 Stopping the local harness or receiving a cancellation receipt does not prove
 that a remote MCP server stopped its running operation or reversed side effects.
