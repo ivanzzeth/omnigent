@@ -1108,6 +1108,19 @@
         "title": "ExistingWorkspace",
         "type": "object"
       },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
       "InputWindow": {
         "additionalProperties": false,
         "properties": {
@@ -1825,6 +1838,289 @@
         "title": "SourceProjectResponse",
         "type": "object"
       },
+      "SourceRepository": {
+        "description": "Facts observed on the Host.",
+        "properties": {
+          "head": {
+            "description": "Commit checked out there. Existing files are never reset.",
+            "title": "Head",
+            "type": "string"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Main checkout chosen by the Host. Executions of this project on this Host branch their worktrees from it.",
+            "title": "Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "workspace",
+          "head"
+        ],
+        "title": "SourceRepository",
+        "type": "object"
+      },
+      "SourceRepositoryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "expected_connection_revision": {
+            "minimum": 1.0,
+            "title": "Expected Connection Revision",
+            "type": "integer"
+          },
+          "url": {
+            "description": "Credential-free HTTPS or git@host:path. The Host uses its owner's own Git authentication; none is sent or stored here.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection_id",
+          "expected_connection_revision",
+          "url"
+        ],
+        "title": "SourceRepositoryRequest",
+        "type": "object"
+      },
+      "SourceWorktreeIdentity": {
+        "description": "Identity recorded on the Host. An ID that is not a UUID appears as the UUID derived from it.",
+        "properties": {
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "org_id": {
+            "format": "uuid",
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "worktree_id": {
+            "format": "uuid",
+            "title": "Worktree Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "host_id",
+          "org_id",
+          "project_id",
+          "repository_id",
+          "worktree_id"
+        ],
+        "title": "SourceWorktreeIdentity",
+        "type": "object"
+      },
+      "SourceWorktreeReceipt": {
+        "properties": {
+          "disk_exists": {
+            "title": "Disk Exists",
+            "type": "boolean"
+          },
+          "git_registered": {
+            "title": "Git Registered",
+            "type": "boolean"
+          },
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/SourceWorktreeIdentity"
+          },
+          "operation_id": {
+            "format": "uuid",
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "recovery_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Git ref that keeps a removed worktree's commit.",
+            "title": "Recovery Ref"
+          },
+          "state": {
+            "description": "clean, dirty or removed.",
+            "title": "State",
+            "type": "string"
+          },
+          "workspace_clean": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when ignored files are the only content outside commits.",
+            "title": "Workspace Clean"
+          }
+        },
+        "required": [
+          "identity",
+          "operation_id",
+          "path",
+          "state",
+          "disk_exists",
+          "git_registered"
+        ],
+        "title": "SourceWorktreeReceipt",
+        "type": "object"
+      },
+      "SourceWorktreeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "expected_connection_revision": {
+            "minimum": 1.0,
+            "title": "Expected Connection Revision",
+            "type": "integer"
+          },
+          "inspect": {
+            "description": "True only reads. False removes the worktree if it is clean and idle.",
+            "title": "Inspect",
+            "type": "boolean"
+          },
+          "operation_id": {
+            "description": "Keep it when repeating: the Host then returns the recorded removal.",
+            "format": "uuid",
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Directory from the preparation receipt. The Host refuses one it did not record for this worktree.",
+            "maxLength": 2048,
+            "minLength": 2,
+            "pattern": "^/[^\\x00]*$",
+            "title": "Path",
+            "type": "string"
+          },
+          "repository_id": {
+            "description": "The value used in the execution plan.",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "worktree_id": {
+            "description": "The value used in the execution plan.",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Worktree Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection_id",
+          "expected_connection_revision",
+          "repository_id",
+          "worktree_id",
+          "operation_id",
+          "path",
+          "inspect"
+        ],
+        "title": "SourceWorktreeRequest",
+        "type": "object"
+      },
+      "SourceWorktreeResult": {
+        "description": "Only a receipt proves an effect.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "host_offline",
+                  "managed_worktree_unsupported",
+                  "dirty",
+                  "hidden_index",
+                  "occupied",
+                  "occupancy_unknown",
+                  "host_response_unavailable",
+                  "host_effect_unconfirmed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null exactly when status is receipt. After outcome_unknown, repeat with the same operation_id. After failed, the worktree is untouched.",
+            "title": "Reason"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceWorktreeReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "receipt",
+              "waiting_host",
+              "failed",
+              "outcome_unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "SourceWorktreeResult",
+        "type": "object"
+      },
       "TerminalResult": {
         "additionalProperties": false,
         "properties": {
@@ -1850,6 +2146,46 @@
           "through_item_id"
         ],
         "title": "TerminalResult",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
         "type": "object"
       }
     },
@@ -4502,6 +4838,248 @@
         "summary": "Ensure Project",
         "tags": [
           "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/projects/{project_id}/repository-preparation": {
+      "post": {
+        "description": "Clone or fetch the project's main checkout on one Host.\n\nSafe to repeat at any time: the same project and Host always reach the same\ndirectory, and concurrent requests for it run one after another.",
+        "operationId": "prepareSourceRepository",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Project ID issued by this service.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "description": "Project ID issued by this service.",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRepository"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Integration client authentication failed."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "integration_scope_denied: the client lacks executions:run."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "organization_not_found, source_org_not_allowed or source_project_not_found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "execution_connection_unavailable, execution_preparation_unsupported or execution_preparation_failed. The Host answered; repeating the request unchanged does not help."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "execution_host_unavailable or execution_preparation_unconfirmed. Repeat the identical request."
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Prepare Repository",
+        "tags": [
+          "Source repositories"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/projects/{project_id}/worktree-operations": {
+      "post": {
+        "description": "Inspect or remove a worktree that an execution of this project prepared.\n\nWorks for a deactivated project too. The Host never removes uncommitted\ncontent or a worktree in use, and keeps the last commit reachable.",
+        "operationId": "operateSourceWorktree",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Project ID issued by this service.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "description": "Project ID issued by this service.",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceWorktreeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceWorktreeResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Integration client authentication failed."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "integration_scope_denied: the client lacks executions:run."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "organization_not_found, source_org_not_allowed or source_project_not_found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "execution_connection_unavailable: the connection is unknown, disabled, unclaimed or at another revision."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Identity authority or storage unavailable."
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Operate Worktree",
+        "tags": [
+          "Source repositories"
         ]
       }
     },
