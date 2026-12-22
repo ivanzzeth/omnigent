@@ -93,6 +93,51 @@ def test_claim_attempt_is_durable_before_network_and_recovers_lost_reply(tmp_pat
     assert recovered.exit_code == 0 and len(requests) == 2 and len(runs) == 3
 
 
+def test_a_connection_saved_by_an_earlier_client_is_reused_untouched(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    root.mkdir(mode=0o755)  # That client kept only its own subdirectory private.
+    root.chmod(0o755)
+    (root / "execution-connections").mkdir(mode=0o700)
+    saved = {
+        "id": uuid.uuid4().hex,
+        "host_id": uuid.uuid4().hex,
+        "name": "Desktop",
+        "org_id": "org",
+        "token": "secret-host-token-" + "x" * 32,
+        "expires_at": 4000000000,
+        "server": "https://service.example.test",
+    }
+    path = root / "execution-connections" / f"{saved['id']}.json"
+    path.write_text(json.dumps(saved))
+    path.chmod(0o600)
+    runs = []
+    args = ["connect", "--server", saved["server"], "--state-dir", str(root)]
+    args += ["--connection", saved["id"]]
+
+    def run_host(*values):
+        runs.append(values)
+        again = [*args, "--workspace-root", str(tmp_path / "work")]
+        second = CliRunner().invoke(cli.main, again)
+        assert second.exit_code != 0 and "already running" in second.output
+
+    monkeypatch.setattr(cli, "run_host", run_host)
+
+    refused = CliRunner().invoke(cli.main, args)
+    assert refused.exit_code != 0 and "--workspace-root" in refused.output and runs == []
+    result = CliRunner().invoke(cli.main, [*args, "--workspace-root", str(tmp_path / "work")])
+    assert result.exit_code == 0, result.output
+    receipt, workspace_root = runs[0]
+    assert {key: receipt[key] for key in saved} == saved
+    assert workspace_root == tmp_path / "work"
+    # Going back to that client finds exactly what it wrote.
+    assert json.loads(path.read_text()) == saved
+    assert [entry.name for entry in root.iterdir() if entry.is_dir()] == ["execution-connections"]
+
+    path.chmod(0o644)
+    exposed = CliRunner().invoke(cli.main, [*args, "--workspace-root", str(tmp_path / "work")])
+    assert exposed.exit_code != 0 and "private" in exposed.output and len(runs) == 1
+
+
 def test_receipt_write_conflict_preserves_original(tmp_path):
     state = ConnectionState(tmp_path)
     key = uuid.uuid4().hex

@@ -80,6 +80,18 @@ Once enrolled, reconnect without another claim:
   --state-dir "$HOME/.omnigent/connections/team-a" --connection "$CONNECTION_ID"
 ```
 
+One connection runs once: a second command on the same state directory is refused, and
+the service refuses an older client while a newer one is connected.
+
+A connection saved by an earlier client (in `execution-connections` below the state
+directory) is reused with the same `--state-dir` and `--connection`. Pass the
+`--workspace-root` that client used, or its workspaces are not found. The old file is
+left as it was, so going back to that client works; stop this one first.
+
+Upgrade `omnigent-protocol`, `omnigent-runtime`, `omnigent-client` and
+`omnigent-host-client` together, at one version. Installers only warn about a mixture;
+the Host then refuses to start and names the versions.
+
 A lost claim reply or interrupted credential write has a saved attempt ID. Retry
 with `--claim-attempt "$ATTEMPT_ID"` and the same server/state directory. This
 recovers the original identity; it does not enroll another computer. `--workspace-root`

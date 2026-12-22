@@ -177,3 +177,8 @@ stop's captured-identity/PID checks and wait-loop completion, and NoSuchProcess
 from a native stop or signal. A successful signal, elapsed wait, access denial or
 control failure is never an exit observation. Native poll/wait exit-code behavior
 is preserved; later lease/status checks cannot erase an already observed exit.
+
+The older-duplicate refusal in `server/routes/host_tunnel.py` now also covers a
+machine token without a sandbox provider: that is a user's own enrolled computer,
+which the server never replaces by itself. Server-provisioned sandboxes keep
+replacing their predecessor. The older-duplicate route tests cover both sides.

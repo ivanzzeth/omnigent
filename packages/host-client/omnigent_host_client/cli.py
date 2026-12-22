@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 import click
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from omnigent.version import VERSION, client_release_problem
 from omnigent_host_client.client import (
@@ -21,7 +21,7 @@ from omnigent_host_client.client import (
     server_url,
     validate,
 )
-from omnigent_host_client.state import ConnectionState
+from omnigent_host_client.state import ConnectionState, read_earlier_connection
 
 
 @click.group()
@@ -97,10 +97,16 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
         server = server_url(server)
         if sum(bool(value) for value in (code, claim_attempt, connection)) > 1:
             raise ConnectionError("choose only one of code, claim-attempt or connection")
-        state = ConnectionState(state_dir)
-        receipt = None
+        receipt = read_earlier_connection(state_dir, connection) if connection else None
+        if receipt is not None and workspace_root is None:
+            raise ConnectionError(
+                "this connection was saved by an earlier client; pass --workspace-root with "
+                "the directory that client used, or its existing workspaces are not found"
+            )
+        if receipt is None:
+            state = ConnectionState(state_dir)
         if connection:
-            receipt = state.read("connections", connection)
+            receipt = receipt or state.read("connections", connection)
         else:
             if claim_attempt:
                 saved = state.read("attempts", claim_attempt)
@@ -137,7 +143,14 @@ def connect(server, state_dir, code, claim_attempt, connection, workspace_root):
         if receipt["expires_at"] <= time.time():
             raise ConnectionError("connection credential expired; request a new authorization")
         click.echo(f"Connection: {receipt['id']}")
-        run_host(receipt, workspace_root)
+        # Two processes on one connection would keep replacing each other's tunnel.
+        lock = FileLock(state_dir.expanduser() / f"{receipt['id']}.lock", timeout=0)
+        try:
+            lock.acquire()
+        except Timeout:
+            raise ConnectionError("this connection is already running on this computer") from None
+        with lock:
+            run_host(receipt, workspace_root)
     except ConnectionError as exc:
         raise click.ClickException(str(exc)) from None
     except (KeyError, TypeError, ValueError):

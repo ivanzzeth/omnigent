@@ -19,6 +19,35 @@ def identity(value: str) -> str:
         raise ConnectionError("invalid connection or attempt ID") from None
 
 
+def _read_private(path: Path) -> dict:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise ConnectionError("connection state must be a private regular file")
+            return json.load(source)
+    except (OSError, ValueError):
+        raise ConnectionError("cannot read saved connection state") from None
+
+
+def read_earlier_connection(root: Path, key: str) -> dict | None:
+    """Read a connection saved by the client that preceded this one, if there is one.
+
+    It is never rewritten or moved, so that client still works after going back to it.
+    """
+    root, name = root.expanduser(), f"{identity(key)}.json"
+    path = root / "execution-connections" / name
+    if (root / "connections" / name).exists() or not path.exists():
+        return None
+    # That client did not record these two; reconnecting does not use them.
+    return {
+        "connection_revision": 1,
+        "claim_attempt_id": str(uuid.UUID(int=0)),
+        **_read_private(path),
+    }
+
+
 class ConnectionState:
     def __init__(self, root: Path):
         self.root = root.expanduser()
@@ -42,16 +71,7 @@ class ConnectionState:
         return self.root / kind / f"{identity(key)}.json"
 
     def read(self, kind: str, key: str) -> dict:
-        path = self._path(kind, key)
-        try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "r", encoding="utf-8") as source:
-                info = os.fstat(source.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-                    raise ConnectionError("connection state must be a private regular file")
-                return json.load(source)
-        except (OSError, ValueError):
-            raise ConnectionError("cannot read saved connection state") from None
+        return _read_private(self._path(kind, key))
 
     def write(self, kind: str, key: str, value: dict) -> None:
         self._persist(kind, key, value)
