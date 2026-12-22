@@ -248,12 +248,12 @@ async def test_cleanup_releases_codex_before_removing_its_skills(
             other_client = await manager.get_client("other", "codex")
             other_pid = (await other_client.get("/pid")).json()["pid"]
 
-            async def cleanup_after_release(session_id: str) -> None:
+            async def cleanup_after_release(session_id: str, **options: bool) -> None:
                 assert session_id == "owner"
                 assert old_root.is_dir(), "skills must remain until harness teardown completes"
                 assert old_process.returncode is not None, "cached harness was not released"
                 assert not manager.has_session(session_id)
-                await original_cleanup(session_id)
+                await original_cleanup(session_id, **options)
 
             monkeypatch.setattr(registry, "cleanup_session", cleanup_after_release)
             app = create_runner_app(

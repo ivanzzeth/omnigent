@@ -19,6 +19,7 @@ import json
 import logging
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -28,6 +29,7 @@ from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
+    McpExecutionConflict,
     McpExecutionRegistry,
     McpExecutionResult,
 )
@@ -788,7 +790,17 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
     assert attrs["phase_elapsed_ms"] >= 0
     assert "private-" not in record.getMessage() + json.dumps(attrs)
     if registry is not None:
-        assert not registry.has_operation("conv_test", attrs["operation_id"])
+        # The caller already saw the failure, so a late step must not run the tool.
+        late_run = AsyncMock()
+        with pytest.raises(McpExecutionConflict, match="operation cancelled"):
+            await registry.execute(
+                session_id="conv_test",
+                operation_id=attrs["operation_id"],
+                step="initial",
+                params={},
+                run=late_run,
+            )
+        late_run.assert_not_called()
 
 
 # ── dispatch timeout nesting ────────────────────────────────────────────────

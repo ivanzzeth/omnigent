@@ -65,10 +65,20 @@ def test_explicit_repo_is_used_for_all_pr_reads(
     def forbidden_git(*_args: object, **_kwargs: object) -> None:
         pytest.fail("Tracked PRs must not depend on local git")
 
+    def no_checkout(args: list[str], **_kwargs: object) -> tuple[int, str]:
+        # The payload also names the host's own checkout; nothing else may ask git.
+        assert args in (
+            ["rev-parse", "--verify", "HEAD^{commit}"],
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )
+        return 128, ""
+
     monkeypatch.setattr(github, "_gh", gh)
     monkeypatch.setattr(github, "_git", forbidden_git)
-    monkeypatch.setattr(pr_resource, "_git_output", forbidden_git)
+    monkeypatch.setattr(pr_resource, "_git_output", no_checkout)
     info = github.github_info(tracked, session_id="session", pr_url=B)
+    assert info["workspace_head"] is None
+    assert info["workspace_branch"] is None
     assert info["pr"]["title"] == "Second repository"
     # Explicit PR reads omit the workspace repo.
     assert "workspace_repo" not in info
