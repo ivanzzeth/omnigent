@@ -1228,3 +1228,14 @@ def test_command_that_cannot_be_identified_leaves_the_exit_unproven(
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(command, signal.SIGKILL)
+
+
+def test_signal_spares_a_process_that_took_over_the_pid(sleeper: subprocess.Popen[bytes]) -> None:
+    """The pid can change hands between finding a process and signalling it."""
+    registry._signal({sleeper.pid: "someone-else"}, signal.SIGKILL)
+    with pytest.raises(subprocess.TimeoutExpired):
+        sleeper.wait(timeout=0.5)
+    identity = registry._process_start_identity(sleeper.pid)
+    assert identity is not None
+    registry._signal({sleeper.pid: identity}, signal.SIGKILL)
+    assert sleeper.wait(timeout=5) == -signal.SIGKILL
