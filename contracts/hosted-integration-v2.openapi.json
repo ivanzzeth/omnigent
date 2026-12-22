@@ -401,6 +401,79 @@
         "title": "ExecutionBindingReceipt",
         "type": "object"
       },
+      "ExecutionCancellation": {
+        "description": "recorded confirms the durable fence; only terminal proves the process ended.",
+        "properties": {
+          "execution_id": {
+            "format": "uuid",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "recorded": {
+            "const": true,
+            "default": true,
+            "title": "Recorded",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "cancel_requested",
+              "cleanup_failed",
+              "termination_proven",
+              "already_absent"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "terminal": {
+            "title": "Terminal",
+            "type": "boolean"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when no usage was recorded. Repeating the request may complete it, but never changes a terminal status."
+          }
+        },
+        "required": [
+          "execution_id",
+          "generation",
+          "status",
+          "terminal"
+        ],
+        "title": "ExecutionCancellation",
+        "type": "object"
+      },
+      "ExecutionCancellationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_digest": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required when the registered integration client cancels without a cancellation token.",
+            "title": "Binding Digest"
+          }
+        },
+        "title": "ExecutionCancellationRequest",
+        "type": "object"
+      },
       "ExecutionContext": {
         "additionalProperties": false,
         "properties": {
@@ -531,6 +604,85 @@
         "title": "ExecutionInputResponse",
         "type": "object"
       },
+      "ExecutionModelUsage": {
+        "description": "Null means no data was recorded. It never means zero.",
+        "properties": {
+          "cache_creation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Creation Input Tokens"
+          },
+          "cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Read Input Tokens"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Input excluding cache reads and writes.",
+            "title": "Input Tokens"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model reported for this usage; null when it was not attributed.",
+            "title": "Model"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
+          },
+          "total_cost_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recorded cost. Null when unpriced.",
+            "title": "Total Cost Usd"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "ExecutionModelUsage",
+        "type": "object"
+      },
       "ExecutionPlan": {
         "additionalProperties": false,
         "properties": {
@@ -638,6 +790,102 @@
         "title": "ExecutionPlan",
         "type": "object"
       },
+      "ExecutionPreparation": {
+        "description": "Facts observed on the Host. Send these exact values to create the session.",
+        "properties": {
+          "binding_digest": {
+            "title": "Binding Digest",
+            "type": "string"
+          },
+          "execution_id": {
+            "format": "uuid",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "expected_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Commit frozen in the execution plan.",
+            "title": "Expected Commit"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Actual worktree commit when it was prepared.",
+            "title": "Head"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "restored": {
+            "default": false,
+            "description": "An earlier preparation of the same worktree and frozen commit was reopened, so head may include that execution's later commits.",
+            "title": "Restored",
+            "type": "boolean"
+          },
+          "source_kind": {
+            "enum": [
+              "no_source",
+              "managed_repository"
+            ],
+            "title": "Source Kind",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Directory chosen by the Host; callers cannot select it.",
+            "title": "Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "execution_id",
+          "generation",
+          "binding_digest",
+          "source_kind",
+          "host_id",
+          "workspace"
+        ],
+        "title": "ExecutionPreparation",
+        "type": "object"
+      },
       "ExecutionTools": {
         "additionalProperties": false,
         "properties": {
@@ -685,6 +933,60 @@
           "inherit"
         ],
         "title": "ExecutionTools",
+        "type": "object"
+      },
+      "ExecutionUsage": {
+        "description": "Usage counted from the session's start, not only from this generation.",
+        "properties": {
+          "complete": {
+            "default": false,
+            "description": "True only when no later usage can be missing. Runtimes currently send no final-usage marker, so this is false.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "generation_only": {
+            "description": "True when the session began with this generation and kept one runtime, so models counts this generation alone. Otherwise the counter may include earlier generations or have restarted; neither it nor a difference of receipts is this generation's usage.",
+            "title": "Generation Only",
+            "type": "boolean"
+          },
+          "includes_subagents": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether every recorded sub-agent session is included. Null when none was recorded, which does not prove that none ran.",
+            "title": "Includes Subagents"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ExecutionModelUsage"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "observed_at": {
+            "description": "Unix time of this reading.",
+            "title": "Observed At",
+            "type": "integer"
+          },
+          "scope": {
+            "const": "session_cumulative",
+            "default": "session_cumulative",
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "observed_at",
+          "includes_subagents",
+          "models",
+          "generation_only"
+        ],
+        "title": "ExecutionUsage",
         "type": "object"
       },
       "ExistingWorkspace": {
@@ -877,10 +1179,37 @@
       "NoSource": {
         "additionalProperties": false,
         "properties": {
+          "adopt_workspace_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Explicitly take over a directory created before this integration owned the organization. Requires legacy adoption authority; never inferred.",
+            "title": "Adopt Workspace Id"
+          },
           "kind": {
             "const": "no_source",
             "title": "Kind",
             "type": "string"
+          },
+          "workspace_key": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Executions naming the same key share one Host directory. Omit it to isolate the directory by execution context.",
+            "title": "Workspace Key"
           }
         },
         "required": [
@@ -1428,6 +1757,11 @@
         "in": "cookie",
         "name": "omnigent_session",
         "type": "apiKey"
+      },
+      "SourceCancellation": {
+        "description": "Cancellation token of exactly this execution generation.",
+        "scheme": "bearer",
+        "type": "http"
       },
       "SourceDelegatedAccess": {
         "scheme": "bearer",
@@ -3127,6 +3461,284 @@
           }
         ],
         "summary": "Reserve Binding",
+        "tags": [
+          "Execution attempts"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/executions/{execution_id}/attempts/{generation}/cancel": {
+      "post": {
+        "description": "Seal this generation, then stop whatever native session it may own.\n\nNo session identity is needed or returned. The fence is durable before the\nresponse, so a create still in flight cannot start afterwards. Repeat until\nterminal is true; it never becomes true without the Host's exit evidence.\n\nThe registered integration client may also cancel its own execution with the\nexact binding digest, including after the cancellation token has expired.\nThat grants no read, input, preparation or create access.",
+        "operationId": "cancelExecutionAttempt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Generation",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExecutionCancellationRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionCancellation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceCancellation": []
+          },
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Cancel Attempt",
+        "tags": [
+          "Execution attempts"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/executions/{execution_id}/attempts/{generation}/preparation": {
+      "post": {
+        "description": "Prepare this generation's directory once from its frozen plan.\n\nRepeating the request, including after a lost response, returns the same\nreceipt. The source must still be live, and neither a cancelled nor an older\ngeneration can be prepared.",
+        "operationId": "prepareExecutionAttempt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Generation",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionPreparation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceDelegatedAccess": []
+          }
+        ],
+        "summary": "Prepare Attempt",
         "tags": [
           "Execution attempts"
         ]

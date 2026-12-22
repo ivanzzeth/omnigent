@@ -3268,10 +3268,10 @@ def create_runner_app(
             snapshot = init_context.envelope.snapshot
             binding = snapshot.preparation
             assert binding is not None
-            if (
-                snapshot.workspace is None
-                or binding.run_id != snapshot.labels.get("lingxiao_run_id")
-                or binding.agent_id != snapshot.labels.get("lingxiao_agent_id")
+            from omnigent.runner.preparation_protocol import preparation_matches_session
+
+            if snapshot.workspace is None or not preparation_matches_session(
+                binding, labels=snapshot.labels, policy=snapshot.execution_policy
             ):
                 return JSONResponse(
                     status_code=409, content={"error": "preparation_binding_mismatch"}

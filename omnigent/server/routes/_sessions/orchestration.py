@@ -2410,6 +2410,7 @@ def _persist_native_cumulative_usage(
         # ``input_tokens`` keeps only the non-cached remainder (its contract).
         # Clamp cached to the total so a malformed report never makes
         # ``input_tokens`` negative.
+        cache_known = ccache is not None or "cache_read_input_tokens" in current
         if ccache is None:
             # Cumulative cache counts never shrink: a report that omits the
             # field keeps the persisted split instead of re-billing earlier
@@ -2427,7 +2428,10 @@ def _persist_native_cumulative_usage(
                 int(cin),
                 session_id,
             )
-        current["cache_read_input_tokens"] = cached
+        # A count that was never reported stays absent: readers must be able to
+        # tell unknown cache reads from a reported zero.
+        if cache_known:
+            current["cache_read_input_tokens"] = cached
         current["input_tokens"] = int(cin) - cached
     if cout is not None:
         current["output_tokens"] = cout
