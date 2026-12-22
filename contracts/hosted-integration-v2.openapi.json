@@ -876,7 +876,7 @@
           },
           "restored": {
             "default": false,
-            "description": "An earlier preparation of the same worktree and frozen commit was reopened, so head may include that execution's later commits.",
+            "description": "An earlier preparation of the same worktree and frozen commit on this Host was reopened, or rebuilt from its branch after it was reclaimed, so head may include that execution's later commits.",
             "title": "Restored",
             "type": "boolean"
           },
@@ -1155,6 +1155,12 @@
       "ManagedRepository": {
         "additionalProperties": false,
         "properties": {
+          "adopt_worktree": {
+            "default": false,
+            "description": "Explicitly take over the Host worktree that worktree_id already names from before this integration, keeping its commits, or rebuild it from its branch when it was reclaimed. Requires legacy adoption authority; never inferred.",
+            "title": "Adopt Worktree",
+            "type": "boolean"
+          },
           "expected_commit": {
             "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
             "title": "Expected Commit",

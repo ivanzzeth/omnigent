@@ -72,6 +72,12 @@ receipt exists, a create returns `execution_source_not_prepared`.
   `expected_commit`. A later generation reopening the same worktree and frozen
   commit reports `restored: true` with its actual `head`, which can include
   commits made by the earlier generation.
+  When that worktree was reclaimed, the Host rebuilds it from its original branch.
+  Another Host never reports `restored: true` for it.
+- `managed_repository.adopt_worktree` explicitly takes over the worktree that
+  `worktree_id` names from before the integration, with its commits. It needs the
+  same legacy authority. The Host refuses one it has no record of, or one a Runner
+  still occupies.
 - A cancelled or older generation, a revoked source, and a previous generation
   without termination proof are refused before the Host is asked.
 - A plan with its own `preparation` commands additionally requires the Host to
