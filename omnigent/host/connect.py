@@ -5898,8 +5898,8 @@ class HostProcess:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
                 handle.proc.terminate()
         # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
-        # launchd kills this process 20 seconds after asking it to exit, its default;
-        # systemd's is 90. The rest of the shutdown needs what remains of it.
+        # This runs on Ctrl-C and fatal errors. A service manager's SIGTERM ends the
+        # process at once, and each runner then cleans up when it sees its parent gone.
         deadline = time.monotonic() + RUNNER_STOP_GRACE_S
         for handle in self._runners.values():
             try:
