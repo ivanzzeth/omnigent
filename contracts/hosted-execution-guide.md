@@ -144,9 +144,20 @@ receipt first. Its generation is scoped to that execution, not a global context
 counter. Call the original SDK `sessions.create` with the new exact bundle and
 optional `project_id` from the plan. A compatible service reuses the original
 session and native recovery reference; it does not grant clients a general bundle
-replacement or restart permission. A missing thread, changed configuration or
+replacement or restart permission. A lost thread, changed configuration or
 unproven termination fails closed instead of starting a replacement thread.
+Only a context that provably never had a thread starts a new session.
 Old execution, Runner and cancellation credentials cannot operate the new turn.
+
+The refusal is 409 `{"error": "native_context_unavailable", "reason": "<reason>"}`
+(`NativeContextUnavailable` in the contract). An older service omits `reason`:
+
+| `reason` | Meaning and action |
+| --- | --- |
+| `native_context_missing` | The conversation is lost and cannot be resumed. Use a new context only if the user accepts losing it. |
+| `previous_execution_unproven` | The previous execution is not proven ended yet. Retry later with backoff. |
+| `conflict` | The configuration or ownership differs from this context. Repeating does not help. |
+| `uncertain` | The outcome of a create is unknown. Repeat only the exact request; do not assume that nothing started. |
 
 For source-bound inputs, a compatible service adds
 `input_window: {"after_item_id": string | null}` to the dictionary returned by
