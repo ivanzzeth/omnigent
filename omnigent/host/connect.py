@@ -229,6 +229,7 @@ from omnigent.runner.identity import (
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
+    RUNNER_WORKSPACE_TARGET_ENV_VAR,
     runner_sign_in_is_pending,
     token_bound_runner_id,
 )
@@ -965,11 +966,65 @@ _RETRYABLE_UPGRADE_STATUSES: frozenset[int] = frozenset({408, 429})
 # kills a live host with running sessions.
 _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 
+# Total time the runners get to close their terminals and native servers when the
+# host exits on its own, before they are killed.
+_RUNNERS_SHUTDOWN_TIMEOUT_S = 20.0
+
 # Max chars of a rejected-upgrade response body surfaced in the operator-facing
 # error. The server's own refusals (_refuse_upgrade) are short plain text, but
 # an edge/proxy can answer with a multi-KB HTML error page; cap it so a legit
 # refusal reason stays readable and a stray HTML blob can't flood the terminal.
 _UPGRADE_BODY_MAX_CHARS = 300
+
+
+# The service's own statement that this host's connection is over for good.
+_HOST_CONNECTION_ENDED_CODE = "host_connection_ended"
+
+
+def _refusal_code(body: bytes) -> str | None:
+    """Return the service's machine-readable ``code`` from a refused upgrade, if any."""
+    try:
+        refusal = json.loads(body)
+    except ValueError:
+        return None
+    code = refusal.get("code") if isinstance(refusal, dict) else None
+    return code if isinstance(code, str) else None
+
+
+_WORKSPACE_LEAVES_ROOT = "path links outside this machine's workspace root"
+
+
+def _is_inside(root: Path, path: Path) -> bool:
+    """Whether *path* or one of its parents is the directory *root*.
+
+    Directories are compared by identity: one volume can accept several spellings
+    of the same name, for example another case or Unicode form on macOS.
+    """
+    try:
+        expected = os.stat(root)
+    except OSError:
+        return False
+    for parent in (path, *path.parents):
+        try:
+            if os.path.samestat(os.stat(parent), expected):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _leaves_repository_root(root: Path | None, path: str) -> bool:
+    """Whether *path* goes through the owner's root but links to somewhere outside it.
+
+    An alias of the root itself (such as macOS ``/tmp``) counts as the root. A path
+    that never enters the root is a separate choice this check does not restrict.
+
+    :param root: Resolved local-owner root, or ``None`` when none was chosen.
+    :param path: Absolute path on this machine, e.g. ``"/srv/work/project"``.
+    """
+    if root is None:
+        return False
+    return _is_inside(root, Path(path)) and not _is_inside(root, Path(os.path.realpath(path)))
 
 
 class HostConnectError(Exception):
@@ -987,7 +1042,14 @@ class HostConnectError(Exception):
 
     The message is the full, user-facing explanation including the
     suggested fix; it is printed verbatim by :func:`run_host_process`.
+
+    :param status: HTTP status of the refusal when the server answered, e.g.
+        ``410``; lets callers that must not print server text pick their own.
     """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _build_runner_env(
@@ -1859,6 +1921,10 @@ class HostProcess:
         body = " ".join(raw_body.decode("utf-8", "replace").split())
         if len(body) > _UPGRADE_BODY_MAX_CHARS:
             body = body[:_UPGRADE_BODY_MAX_CHARS] + "…"
+        if exc.response.status_code == 410 and (
+            _refusal_code(raw_body) != _HOST_CONNECTION_ENDED_CODE
+        ):
+            return None
         return self._classify_http_status(exc.response.status_code, body)
 
     def _classify_http_status(self, status: int, body: str = "") -> HostConnectError | None:
@@ -1964,6 +2030,15 @@ class HostProcess:
                 f"`{cli_invocation()} host reset-id` to mint a fresh host id "
                 "for this machine and retry, or ask an administrator to "
                 "remove the existing host registration. " + self._login_fix_hint()
+            )
+        if status == 410:
+            # The caller has matched the service's own code, which a proxy in
+            # front of it cannot produce; a connected host stops too.
+            return HostConnectError(
+                "Connection ended (HTTP 410): this host's connection was revoked or "
+                "has expired. Retrying will not help; ask the organization for a new "
+                "claim code and enroll again.",
+                status=status,
             )
         # Any other permanent 4xx (e.g. a 400 for a malformed host id, or an
         # edge/proxy rejection): the server's own body is the authoritative
@@ -2120,6 +2195,11 @@ class HostProcess:
                     harness=frame.harness,
                 ),
             )
+            # Again at launch: a directory may have become a link since the create.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, frame.workspace
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
             try:
                 lease = acquire_workspace(
                     self._repository_root, self._identity.host_id, frame.workspace
@@ -2309,6 +2389,28 @@ class HostProcess:
         # The connected Host owns identity; caller passthrough cannot replace it.
         env[HOST_ID_ENV_VAR] = self._identity.host_id
         env[HOST_NAME_ENV_VAR] = self._identity.name
+        env.pop(RUNNER_WORKSPACE_TARGET_ENV_VAR, None)
+        if self._repository_root is not None:
+            target = await asyncio.to_thread(os.path.realpath, workspace)
+            # Read the target first: a swap in between is then refused right here.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, str(workspace)
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
+            env[RUNNER_WORKSPACE_TARGET_ENV_VAR] = target
+            if not await asyncio.to_thread(_is_inside, self._repository_root, Path(target)):
+                _logger.warning(
+                    "Launching session %r in %r, outside the workspace root %r",
+                    frame.session_id or "<unknown>",
+                    target,
+                    str(self._repository_root),
+                )
+                print(
+                    "  ! Session runs outside the workspace root\n"
+                    f"    workspace: {target!r}\n"
+                    f"    workspace root: {str(self._repository_root)!r}",
+                    flush=True,
+                )
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -3187,6 +3289,13 @@ class HostProcess:
                 status="failed",
                 exists=False,
                 error=f"realpath failed: {exc.strerror or str(exc)}",
+            )
+        if _leaves_repository_root(self._repository_root, expanded):
+            return HostStatResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                exists=False,
+                error=_WORKSPACE_LEAVES_ROOT,
             )
         from stat import S_ISDIR, S_ISREG
 
@@ -5732,9 +5841,11 @@ class HostProcess:
             if handle.proc.poll() is None:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
                 handle.proc.terminate()
+        # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
+        deadline = time.monotonic() + _RUNNERS_SHUTDOWN_TIMEOUT_S
         for handle in self._runners.values():
             try:
-                handle.proc.wait(timeout=5.0)
+                handle.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
         for runner_id, handle in self._runners.items():

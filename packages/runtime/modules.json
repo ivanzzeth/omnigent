@@ -526,6 +526,7 @@
     "omnigent.runner.transports.ws_tunnel.transport",
     "omnigent.runner.turn_routing",
     "omnigent.runner.uc_function",
+    "omnigent.runner.workspace",
     "omnigent.runtime.__init__",
     "omnigent.runtime._globals",
     "omnigent.runtime.caps",

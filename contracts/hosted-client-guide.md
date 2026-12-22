@@ -14,10 +14,10 @@ With Python 3.12 and uv installed:
 ```sh
 uv venv --python 3.12 ./client-env
 uv pip install --python ./client-env/bin/python \
-  ./wheels/omnigent_protocol-0.24.0.post2-py3-none-any.whl \
-  ./wheels/omnigent_client-0.24.0.post2-py3-none-any.whl \
-  ./wheels/omnigent_runtime-0.24.0.post2-py3-none-any.whl \
-  ./wheels/omnigent_host_client-0.24.0.post2-py3-none-any.whl
+  ./wheels/omnigent_protocol-0.24.0.post3-py3-none-any.whl \
+  ./wheels/omnigent_client-0.24.0.post3-py3-none-any.whl \
+  ./wheels/omnigent_runtime-0.24.0.post3-py3-none-any.whl \
+  ./wheels/omnigent_host_client-0.24.0.post3-py3-none-any.whl
 ```
 
 No private wheel or complete `omnigent` server package is required. If you want
@@ -83,8 +83,17 @@ Once enrolled, reconnect without another claim:
 A lost claim reply or interrupted credential write has a saved attempt ID. Retry
 with `--claim-attempt "$ATTEMPT_ID"` and the same server/state directory. This
 recovers the original identity; it does not enroll another computer. `--workspace-root`
-can separately choose the local repository root. Switching profiles does not move
-existing repositories or worktrees.
+can separately choose the local repository root. It only says where repositories are
+kept and does not limit where sessions may run: a session can use any other directory
+its organization names, and the Host then prints a line with that directory. A link
+below the root that leads outside it is refused as a workspace.
+Switching profiles does not move existing repositories or worktrees.
+
+Network failures and temporary service errors reconnect automatically. A revoked
+or expired connection is final (HTTP 410 with code `host_connection_ended`; a 410
+without that code is retried): the command stops, says so and exits with code 78.
+Ask the organization for a new claim code instead of restarting it. Stopping the
+command also closes its sessions' terminals; allow a few seconds for them to exit.
 
 ## Use the connection SDK
 

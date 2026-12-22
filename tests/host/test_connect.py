@@ -1237,6 +1237,226 @@ async def test_recovery_launch_requires_restored_workspace(tmp_path: Path) -> No
     assert not workspace.exists()
 
 
+def _rooted_host(root: Path) -> HostProcess:
+    return HostProcess(
+        HostIdentity(host_id="host_rooted", name="rooted"),
+        "http://127.0.0.1:1",
+        interactive_shells=["bash"],
+        repository_root=root,
+    )
+
+
+@pytest.mark.parametrize("through", ["real", "alias"])
+def test_stat_refuses_links_that_leave_the_owner_root(tmp_path: Path, through: str) -> None:
+    """A link inside the owner's root cannot name a directory outside it.
+
+    The root itself may be an alias (macOS ``/tmp``), and a link that stays inside is
+    just another name. Directories outside the root were never this root's business.
+    """
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (tmp_path / "alias").symlink_to(root)
+    (root / "same").symlink_to(root / "project")
+    (root / "escape").symlink_to(outside)
+    (tmp_path / "elsewhere").symlink_to(outside)
+    base = root if through == "real" else tmp_path / "alias"
+    host = _rooted_host(base)
+
+    def stat(path: Path) -> HostStatResultFrame:
+        return host._handle_stat(HostStatFrame(request_id="stat", path=str(path)))
+
+    assert stat(base / "project").canonical_path == os.path.realpath(root / "project")
+    assert stat(base / "same").canonical_path == os.path.realpath(root / "project")
+    assert stat(tmp_path / "elsewhere").canonical_path == os.path.realpath(outside)
+    for path in (base / "escape", tmp_path / "alias/escape", root / "escape"):
+        refused = stat(path)
+        assert (refused.status, refused.exists, refused.canonical_path) == ("failed", False, None)
+
+
+async def test_launch_refuses_a_directory_replaced_by_an_escaping_link(tmp_path: Path) -> None:
+    """The path was real when validated; the launch must not follow what replaced it."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    workspace = root / "project"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+    host = _rooted_host(root)
+    workspace.rmdir()
+    workspace.symlink_to(outside)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="replaced", binding_token="synthetic-binding", workspace=str(workspace)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "outside" in (result.error or "")
+    assert host._runners == {}
+
+
+async def test_launch_creates_nothing_through_an_escaping_link(tmp_path: Path) -> None:
+    """A missing leaf is recreated at launch, so the refusal must come before that."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "escape").symlink_to(outside)
+    result = await _rooted_host(root)._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="missing-leaf",
+            binding_token="synthetic-binding",
+            workspace=str(root / "escape" / "new"),
+        )
+    )
+    assert result.status == "failed"
+    assert list(outside.iterdir()) == []
+
+
+async def test_launch_checks_again_after_its_own_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A swap while the launch gathers its environment must not reach the spawn."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    workspace = root / "project"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+
+    def swap(*args: object, **kwargs: object) -> dict[str, str]:
+        workspace.rename(root / "moved")
+        workspace.symlink_to(outside)
+        return _build_runner_env(*args, **kwargs)
+
+    monkeypatch.setattr("omnigent.host.connect._build_runner_env", swap)
+    with patch("omnigent.host.connect.subprocess.Popen") as spawn:
+        result = await _rooted_host(root)._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="swapped",
+                binding_token="synthetic-binding",
+                workspace=str(workspace),
+            )
+        )
+    assert result.status == "failed" and "outside" in (result.error or "")
+    spawn.assert_not_called()
+
+
+def _names_same_entry(path: Path, other: Path) -> bool:
+    return path.exists() and other.exists() and os.path.samefile(path, other)
+
+
+@pytest.mark.parametrize("spelling", ["case", "unicode"])
+def test_root_is_recognized_in_every_spelling_its_filesystem_accepts(
+    tmp_path: Path, spelling: str
+) -> None:
+    """macOS volumes match names without regard to case or Unicode composition."""
+    name, other = {"case": ("Root", "rOOT"), "unicode": ("caf\u00e9", "cafe\u0301")}[spelling]
+    root, outside = tmp_path / name, tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (root / "same").symlink_to(root / "project")
+    (root / "escape").symlink_to(outside)
+    (root / "respelled").symlink_to(tmp_path / other / "project")
+    if not _names_same_entry(root, tmp_path / other):
+        pytest.skip("this filesystem keeps the two spellings apart")
+    for chosen, used in ((root, tmp_path / other), (tmp_path / other, root)):
+        host = _rooted_host(chosen)
+
+        def stat(path: Path, host: HostProcess = host) -> HostStatResultFrame:
+            return host._handle_stat(HostStatFrame(request_id="stat", path=str(path)))
+
+        assert stat(used / "project").exists
+        assert stat(used / "same").exists
+        assert stat(used / "respelled").exists
+        assert stat(used / "escape").status == "failed"
+
+
+def test_root_is_compared_by_identity_not_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rule on any platform: a resolver may return another valid spelling."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (root / "escape").symlink_to(outside)
+    (tmp_path / "also-root").symlink_to(root)
+    host = _rooted_host(root)
+    real = os.path.realpath
+
+    def respelled(path: object, **kwargs: object) -> str:
+        return real(path, **kwargs).replace(str(root), str(tmp_path / "also-root"))  # type: ignore[call-overload]
+
+    monkeypatch.setattr("omnigent.host.connect.os.path.realpath", respelled)
+    ok = host._handle_stat(HostStatFrame(request_id="ok", path=str(root / "project")))
+    refused = host._handle_stat(HostStatFrame(request_id="no", path=str(root / "escape")))
+    assert ok.exists
+    assert refused.status == "failed"
+
+
+@pytest.mark.parametrize("inside", [True, False])
+async def test_launch_outside_the_root_is_announced_but_allowed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    inside: bool,
+) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    (root / "project").mkdir(parents=True)
+    elsewhere.mkdir()
+    workspace = root / "project" if inside else elsewhere
+    host = _rooted_host(root)
+    original_popen = subprocess.Popen
+    with (
+        caplog.at_level(logging.WARNING, logger="omnigent.host.connect"),
+        patch(
+            "omnigent.host.connect.subprocess.Popen",
+            side_effect=lambda _args, **_kwargs: original_popen(["sleep", "10"]),
+        ),
+    ):
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="outside", binding_token="synthetic-binding", workspace=str(workspace)
+            )
+        )
+    _cleanup_host(host)
+    assert result.status == "launched", result.error
+    for output in (caplog.text, capsys.readouterr().out):
+        assert ("outside the workspace root" in output) is not inside
+        assert (str(elsewhere) in output) is not inside
+
+
+@pytest.mark.parametrize("rooted", [True, False])
+async def test_launch_hands_the_approved_directory_to_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rooted: bool
+) -> None:
+    """The runner needs the approved target because its terminals start later."""
+    project, link = tmp_path / "project", tmp_path / "link"
+    project.mkdir()
+    link.symlink_to(project)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", "/inherited")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OMNIGENT_RUNNER_WORKSPACE_TARGET")
+    host = _rooted_host(tmp_path) if rooted else _make_host_process()
+    workspace = project if rooted else link
+    spawned: list[dict[str, str]] = []
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], *, env: dict[str, str], **_kwargs: object) -> object:
+        """Capture the runner environment and start a no-op process instead."""
+        spawned.append(env)
+        return original_popen(["sleep", "10"], stdout=subprocess.DEVNULL)
+
+    with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="target", binding_token="synthetic-binding", workspace=str(workspace)
+            )
+        )
+    _cleanup_host(host)
+    assert result.status == "launched", result.error
+    assert len(spawned) == 1
+    assert spawned[0]["OMNIGENT_RUNNER_WORKSPACE"] == str(workspace)
+    expected = os.path.realpath(project) if rooted else None
+    assert spawned[0].get("OMNIGENT_RUNNER_WORKSPACE_TARGET") == expected
+
+
 async def test_handle_launch_refuses_when_workspace_parent_missing(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -5197,6 +5417,37 @@ def test_cleanup_runners_terminates_all(tmp_path: Path) -> None:
     assert host._runners == {}
 
 
+def test_cleanup_runners_does_not_kill_a_runner_still_closing_terminals(tmp_path: Path) -> None:
+    """Runners share one budget long enough for a native CLI to exit first."""
+
+    class ClosingRunner:
+        pid = 1
+        killed = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float) -> int:
+            if timeout < 8.0:
+                raise subprocess.TimeoutExpired("runner", timeout)
+            return 0
+
+    host = _make_host_process()
+    procs = [ClosingRunner(), ClosingRunner()]
+    for index, proc in enumerate(procs):
+        host._runners[f"runner_{index}"] = _RunnerHandle(proc=proc, log_path=tmp_path / "r.log")
+
+    host._cleanup_runners()
+
+    assert [proc.killed for proc in procs] == [False, False]
+
+
 def test_reap_orphans_reaps_orphaned_children(tmp_path: Path) -> None:
     """Regression for #1782: orphaned children are reaped, not leaked.
 
@@ -8269,6 +8520,64 @@ async def test_connected_host_retries_auth_rejection_indefinitely(
 
     # 6 = accepted connect + 4 retried rejections + the ending cancel.
     assert spy.call_count == 6
+
+
+async def test_revoked_connection_stops_a_connected_host(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """410 is final even for a live host, after ordinary failures were retried."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    spy = _ConnectSpy(
+        [
+            None,
+            ConnectionRefusedError(),
+            _invalid_status(503),
+            _invalid_status(410, b'{"code": "host_connection_ended", "detail": "ended"}'),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with pytest.raises(HostConnectError) as excinfo:
+        await _host().run()
+
+    assert spy.call_count == 4
+    assert excinfo.value.status == 410
+    message = str(excinfo.value)
+    assert "revoked or has expired" in message
+    assert "VPN" not in message + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"gone",
+        b'{"code": "other"}',
+        b'["host_connection_ended"]',
+        b'{"detail": "host_connection_ended"}',
+        b"<html>host_connection_ended</html>",
+    ],
+)
+async def test_unidentified_410_is_retried(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
+    """An intermediary may answer 410; only the service's own code ends a connection."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    refused = _invalid_status(410, body)
+    spy = _ConnectSpy([None, refused, refused, None, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+    await _host().run()
+    assert spy.call_count == 5
+
+
+async def test_ended_code_is_read_from_the_whole_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The text shown to a person is shortened; the machine-readable code is not."""
+    body = json.dumps({"detail": "x" * 1000, "code": "host_connection_ended"}).encode()
+    _patch_connect(
+        monkeypatch, _ConnectSpy([None, _invalid_status(410, body), asyncio.CancelledError()])
+    )
+    with pytest.raises(HostConnectError) as excinfo:
+        await _host().run()
+    assert excinfo.value.status == 410
 
 
 @pytest.mark.parametrize("status", [401, 403])

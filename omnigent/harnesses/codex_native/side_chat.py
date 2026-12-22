@@ -195,6 +195,7 @@ async def _rebuild_side_chat_rollout(
         _fetch_all_session_items_for_codex_resume,
     )
     from omnigent.inner.native_attachments import resolve_session_item_file_references
+    from omnigent.runner.workspace import approved_workspace
 
     parent_id = child["parent_session_id"]
     parent_response = await active.ap_client.get(
@@ -203,12 +204,12 @@ async def _rebuild_side_chat_rollout(
     parent_response.raise_for_status()
     parent = parent_response.json()
     bridge_state = read_bridge_state(bridge_dir)
-    workspace = Path(
+    workspace = approved_workspace(
         parent.get("workspace")
         or (bridge_state.cwd if bridge_state is not None else None)
         or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
         or Path.cwd()
-    ).resolve()
+    )
     codex_home = codex_home_for_bridge_dir(bridge_dir)
     model_provider = await _codex_effective_model_provider(active.codex_client, workspace)
     if model_provider is None:

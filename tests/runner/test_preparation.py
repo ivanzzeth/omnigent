@@ -376,3 +376,28 @@ async def test_new_generation_cancels_old_preparation_before_recheck(repository:
             old.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await old
+
+
+@pytest.mark.parametrize("spelled", ["launch", "alias"])
+async def test_nothing_runs_after_the_workspace_was_replaced(
+    repository: Path, monkeypatch: pytest.MonkeyPatch, spelled: str
+) -> None:
+    """A committed copy outside passes every declared check, so only identity can refuse it."""
+    workspace, outside = repository / "work", repository / "outside"
+    for clone in (workspace, outside):
+        subprocess.run(["git", "clone", "-q", str(repository), str(clone)], check=True)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", os.path.realpath(workspace))
+    task = binding("from pathlib import Path; Path('generated').write_text('ran')")
+    given = workspace
+    if spelled == "alias":
+        given = repository / "alias"
+        given.symlink_to(workspace)
+    assert (await run(given, task))["status"] == "passed"
+
+    workspace.rename(repository / "moved")
+    workspace.symlink_to(outside)
+    refused = await run(given, task)
+    assert (refused["status"], refused["reason"]) == ("failed", "workspace_changed")
+    assert not (outside / "generated").exists()
+    assert not (outside / ".omnigent-preparation").exists()

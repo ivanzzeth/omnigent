@@ -123,6 +123,7 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.workspace import approved_workspace, require_approved
 from omnigent.spec.types import AgentSpec
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -1141,6 +1142,7 @@ def _runner_workspace_dir() -> str:
     """
     workspace = os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
     if workspace:
+        require_approved(workspace)
         return workspace
     try:
         return str(Path.cwd())
@@ -1166,6 +1168,7 @@ def _claude_session_workspace(session_workspace: str | None) -> Path:
         raise OmnigentError(
             "The session workspace is not a directory.", code=ErrorCode.WORKSPACE_MISSING
         )
+    require_approved(workspace)
     return workspace
 
 
@@ -1201,7 +1204,7 @@ def _codex_session_workspace(session_workspace: str | None) -> Path:
         session snapshot nor ``OMNIGENT_RUNNER_WORKSPACE``).
     """
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return Path(raw.strip()).expanduser().resolve()
+    return approved_workspace(raw)
 
 
 def _pi_session_workspace(session_workspace: str | None) -> Path:
@@ -1212,13 +1215,13 @@ def _pi_session_workspace(session_workspace: str | None) -> Path:
     :returns: Workspace path for the terminal cwd.
     """
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return Path(raw.strip()).expanduser().resolve()
+    return approved_workspace(raw)
 
 
 def _kiro_session_workspace(session_workspace: str | None) -> Path:
     """Resolve the cwd for a runner-owned Kiro terminal."""
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return Path(raw.strip()).expanduser().resolve()
+    return approved_workspace(raw)
 
 
 # A runner->server ``GET /v1/sessions/<id>`` launch-config read can time out

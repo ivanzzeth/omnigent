@@ -82,6 +82,17 @@ an unresolved outcome remains reserved and cannot silently execute again. The
 input example delivers one originating user message per execution attempt; it
 is not a general multi-turn chat interface.
 
+Before the first delivery of a source-bound input, the service asks the computer
+whether the session's directory is still the one it started in. Two refusals carry
+`{"error": "<code>"}`; in both, the input was neither recorded nor sent:
+
+| Status | `error` | Meaning and action |
+| --- | --- | --- |
+| 409 | `native_workspace_changed` | The computer answered that the path is missing or is now a different directory. Repeating the request does not help until the owner restores it. |
+| 503 | `native_workspace_check_unavailable` | The computer is disconnected, did not answer in time or could not read its disk. Nothing is known to have changed; repeat the exact request with backoff. |
+
+An older service does not send the 503: it may report the same condition as 409.
+
 ## Consecutive executions in one context
 
 A consuming backend may reserve a fresh source execution for the next user turn,
