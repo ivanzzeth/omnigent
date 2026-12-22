@@ -1377,12 +1377,12 @@ def test_root_is_compared_by_identity_not_spelling(
     (root / "project").mkdir(parents=True)
     outside.mkdir()
     (root / "escape").symlink_to(outside)
-    (tmp_path / "ROOT").symlink_to(root)
+    (tmp_path / "also-root").symlink_to(root)
     host = _rooted_host(root)
     real = os.path.realpath
 
     def respelled(path: object, **kwargs: object) -> str:
-        return real(path, **kwargs).replace(str(root), str(tmp_path / "ROOT"))  # type: ignore[call-overload]
+        return real(path, **kwargs).replace(str(root), str(tmp_path / "also-root"))  # type: ignore[call-overload]
 
     monkeypatch.setattr("omnigent.host.connect.os.path.realpath", respelled)
     ok = host._handle_stat(HostStatFrame(request_id="ok", path=str(root / "project")))
