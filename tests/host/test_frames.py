@@ -1271,13 +1271,19 @@ def test_unresponsive_cli_readiness_stays_decodable_by_older_servers(
 ) -> None:
     """An older server still applies the other harnesses' readiness in the same update."""
     frame = _READINESS_FRAME_FACTORIES[frame_kind](
-        {"pi": "cli-unresponsive", "codex": "binary-missing"}
+        {
+            "pi": "cli-unresponsive",
+            "codex": "binary-missing",
+            "codex-native": "preparing",
+            "native-codex": "preparation-failed",
+        }
     )
     encoded = encode_host_frame(frame)
     assert decode_host_frame(encoded) == frame
 
     legacy_payload = json.loads(encoded)
     legacy_payload.pop("cli_unresponsive_harnesses", None)
+    legacy_payload.pop("preparing_harnesses", None)
     monkeypatch.setattr(
         "omnigent.host.frames.is_harness_availability",
         lambda value: (
@@ -1286,7 +1292,12 @@ def test_unresponsive_cli_readiness_stays_decodable_by_older_servers(
     )
     legacy = decode_host_frame(json.dumps(legacy_payload))
     assert isinstance(legacy, type(frame))
-    assert legacy.configured_harnesses == {"pi": "version-too-low", "codex": "binary-missing"}
+    assert legacy.configured_harnesses == {
+        "pi": "version-too-low",
+        "codex": "binary-missing",
+        "codex-native": "binary-missing",
+        "native-codex": "binary-missing",
+    }
 
 
 @pytest.mark.parametrize("frame_kind", sorted(_READINESS_FRAME_FACTORIES))

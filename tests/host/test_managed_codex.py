@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.harness_availability import HARNESS_BINARY_MISSING
+from omnigent.harness_availability import HARNESS_PREPARATION_FAILED, HARNESS_PREPARING
 from omnigent.harnesses.codex_native.executable import CodexUnavailableError, ManagedCodex
 from omnigent.host import connect
 from omnigent.host.connect import HostProcess
@@ -72,7 +72,7 @@ async def test_codex_is_offered_once_it_is_ready(codex, tmp_path):
     try:
         # The host connects while the download goes on; other harnesses are not held up.
         configured = await host._probe_configured_harnesses(startup=True)
-        assert configured == {"codex-native": HARNESS_BINARY_MISSING, "claude-native": True}
+        assert configured == {"codex-native": HARNESS_PREPARING, "claude-native": True}
         refused = await _launch(host, tmp_path, "codex-native")
         assert refused.status == "failed"
         assert refused.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
@@ -82,11 +82,28 @@ async def test_codex_is_offered_once_it_is_ready(codex, tmp_path):
         codex.finish.set()
         await _until(lambda: host._codex_unavailable_reason() is None)  # It retried by itself.
         assert os.environ["OMNIGENT_CODEX_PATH"] == "/managed/codex"
-        assert host._codex_became_ready  # The next readiness pass tells the server.
+        assert host._codex_state_changed  # The next readiness pass tells the server.
         assert (await host._probe_configured_harnesses(startup=False))["codex-native"] is True
 
         codex.valid = False
         assert "was replaced" in (await _launch(host, tmp_path, "codex-native")).error
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_failed_preparation_is_told_apart_from_one_under_way(codex, monkeypatch):
+    monkeypatch.setattr(connect, "_CODEX_RETRY_BASE_S", 30)
+    host = HostProcess(HostIdentity("host", "laptop"), "http://127.0.0.1", managed_codex=codex)
+    codex.error = "the network is down"
+    codex.finish.set()
+    task = asyncio.create_task(host._prepare_codex_loop(codex))
+    try:
+        await _until(
+            lambda: host._codex_state_changed
+        )  # The next readiness pass tells the server.
+        configured = await host._probe_configured_harnesses(startup=False)
+        assert configured == {"codex-native": HARNESS_PREPARATION_FAILED, "claude-native": True}
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -37,6 +37,7 @@ import {
   HARNESS_CREDENTIAL_COPY,
   harnessInstallableOnHost,
   harnessWarningBadgeText,
+  isHostPreparedReason,
   MIN_TMUX_VERSION,
   missingHarnessCredentialCopy,
   type HarnessCredentialKind,
@@ -534,6 +535,13 @@ function reconfigurationReason(reason: string | null) {
   return fallback.charAt(0).toUpperCase() + fallback.slice(1);
 }
 
+/** Whether the harness has something to explain, even if no setup would fix it. */
+function harnessNeedsAttention(status: ReturnType<typeof harnessStatus>): boolean {
+  return (
+    status.needsSetup || status.reason === "cli-unresponsive" || isHostPreparedReason(status.reason)
+  );
+}
+
 function HarnessStatusText({
   status,
   configuredCredential,
@@ -550,6 +558,13 @@ function HarnessStatusText({
         {configuredCredential && (
           <span className="text-muted-foreground">· {configuredCredential}</span>
         )}
+      </span>
+    );
+  }
+  if (isHostPreparedReason(status.reason)) {
+    return (
+      <span className="text-xs text-muted-foreground">
+        {status.reason === "preparing" ? "Preparing" : "Preparation failed, retrying"}
       </span>
     );
   }
@@ -643,7 +658,7 @@ function HarnessCard({
   const status = harnessStatus(entry.harness, host);
   const mode = harnessFixMode(status.reason);
   const canFix = canSetup && !!host && !host.sandbox_provider;
-  const needsAttention = status.needsSetup || status.reason === "cli-unresponsive";
+  const needsAttention = harnessNeedsAttention(status);
   const opensDetail = status.ready || (needsAttention && canFix);
   const navigate = useNavigate();
   const card = HARNESS_CARD_ENTRIES.entry(entry.harness);
@@ -831,7 +846,7 @@ function HarnessDetail({
         warning={credentialProblem}
         showStatus={canSetup}
         statusLabel={
-          status.reason === "cli-unresponsive"
+          status.reason === "cli-unresponsive" || isHostPreparedReason(status.reason)
             ? "Not checked"
             : status.reason === "binary-missing" || status.reason === "unconfigured"
               ? reconfigurationReason(status.reason)
@@ -862,7 +877,7 @@ function HarnessDetail({
           account={readyNotice.account}
         />
       )}
-      {(status.needsSetup || status.reason === "cli-unresponsive") && !credentialProblem && (
+      {harnessNeedsAttention(status) && !credentialProblem && (
         <HarnessWarning
           entry={entry}
           host={host}
@@ -970,13 +985,17 @@ function HarnessWarning({
   const copy =
     reason === "cli-unresponsive"
       ? `${entry.name}’s CLI on ${host.name} didn’t respond to a version check. New sessions still try to start it; run it on that machine and finish any setup prompt it shows.`
-      : reason === "readiness-error"
-        ? `${entry.name} isn’t working on ${host.name}. Run setup again to fix it.`
-        : mode === "tmux"
-          ? `${entry.name} needs tmux ${MIN_TMUX_VERSION} or newer on ${host.name}. Install or upgrade tmux so new sessions can use ${entry.name}.`
-          : mode === "update"
-            ? `${entry.name} is out of date on ${host.name}. Update it so new sessions can use ${entry.name}.`
-            : `${entry.name} isn’t set up on ${host.name}, so new sessions can’t use ${entry.name}.`;
+      : reason === "preparing"
+        ? `${host.name} is preparing ${entry.name}. New sessions can use it as soon as it is ready.`
+        : reason === "preparation-failed"
+          ? `${host.name} could not prepare ${entry.name} and keeps retrying. The host’s log says why.`
+          : reason === "readiness-error"
+            ? `${entry.name} isn’t working on ${host.name}. Run setup again to fix it.`
+            : mode === "tmux"
+              ? `${entry.name} needs tmux ${MIN_TMUX_VERSION} or newer on ${host.name}. Install or upgrade tmux so new sessions can use ${entry.name}.`
+              : mode === "update"
+                ? `${entry.name} is out of date on ${host.name}. Update it so new sessions can use ${entry.name}.`
+                : `${entry.name} isn’t set up on ${host.name}, so new sessions can’t use ${entry.name}.`;
   const detail = HARNESS_DETAIL_ENTRIES.entry(entry.harness);
   const fixKey = fixActionKey(mode, installable);
   const actionLabel =
@@ -987,7 +1006,7 @@ function HarnessWarning({
         <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-500" />
         <p>{copy}</p>
       </div>
-      {!host.sandbox_provider && reason !== "cli-unresponsive" && (
+      {!host.sandbox_provider && reason !== "cli-unresponsive" && !isHostPreparedReason(reason) && (
         <Button
           size="sm"
           {...settingsControlProps(

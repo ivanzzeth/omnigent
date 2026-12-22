@@ -53,6 +53,8 @@ export type HarnessReadinessReason =
   | "unconfigured"
   | "version-too-low"
   | "tmux-unavailable"
+  | "preparing"
+  | "preparation-failed"
   | "readiness-error";
 
 export interface HarnessReadinessExplanation {
@@ -153,6 +155,19 @@ export function harnessReadinessOnHost(
       description: `Install tmux ${MIN_TMUX_VERSION} or newer on the selected host, then check again.`,
     });
   }
+  // The host provides this harness itself, so there is nothing for the user to install.
+  if (availability === "preparing") {
+    return harnessReadinessResult("unavailable", "preparing", true, {
+      label: `Preparing ${isCodexHarness(harness) ? "Codex" : "harness"}`,
+      description: "The selected host is getting it ready. It becomes available by itself.",
+    });
+  }
+  if (availability === "preparation-failed") {
+    return harnessReadinessResult("broken", "preparation-failed", true, {
+      label: `Could not prepare ${isCodexHarness(harness) ? "Codex" : "harness"}`,
+      description: "The selected host keeps retrying. Its log says why.",
+    });
+  }
   if (availability === "binary-missing") {
     return harnessReadinessResult("setup-required", "binary-missing", true, {
       label: "Harness is not installed",
@@ -223,6 +238,11 @@ export function isSdkHarness(harness: string): boolean {
   return SDK_HARNESSES.has(harness);
 }
 
+/** Whether the host is getting the harness ready itself, so setup would not help. */
+export function isHostPreparedReason(reason: unknown): reason is string {
+  return reason === "preparing" || reason === "preparation-failed";
+}
+
 /** Whether `harness` is a Codex spelling. */
 export function isCodexHarness(harness: string): boolean {
   return harness === "codex" || harness === "codex-native" || harness === "native-codex";
@@ -271,7 +291,8 @@ export function harnessUnavailableReasonOnHost(
     availability === "cli-unresponsive" ||
     availability === "needs-auth" ||
     availability === "version-too-low" ||
-    availability === "tmux-unavailable"
+    availability === "tmux-unavailable" ||
+    isHostPreparedReason(availability)
   ) {
     return availability;
   }
@@ -320,6 +341,8 @@ export function harnessUnconfiguredOnHost(
  * flag-off path renders byte-for-byte the original text.
  */
 export function harnessWarningBadgeText(reason: string | null, collapsed = false): string {
+  if (reason === "preparing") return "preparing";
+  if (reason === "preparation-failed") return "preparation failed";
   if (collapsed) return "needs setup";
   if (reason === "binary-missing") return "binary missing";
   if (reason === "needs-auth") return "needs auth";

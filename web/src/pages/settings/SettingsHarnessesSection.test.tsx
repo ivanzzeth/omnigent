@@ -446,6 +446,22 @@ describe("Harnesses grid", () => {
     },
   );
 
+  it.each([
+    ["preparing", "Preparing", /my-laptop is preparing Codex/],
+    ["preparation-failed", "Preparation failed, retrying", /could not prepare Codex/],
+  ])("offers no setup for a harness its host provides (%s)", (state, status, detail) => {
+    hosts = [{ ...ONLINE, configured_harnesses: { "codex-native": state } }];
+    renderHarnesses();
+
+    expect(within(card("codex-native")).getByText(status)).toBeTruthy();
+    expect(screen.queryByTestId("harness-action-codex-native")).toBeNull();
+    fireEvent.click(screen.getByTestId("harness-settings-codex-native"));
+    expect(screen.getByText(detail)).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: /^(Update|Install|Reconfigure|Set up)$/ }),
+    ).toBeNull();
+  });
+
   it("offers the same Set-up action for a not-installed Cursor harness", () => {
     hosts = [{ ...ONLINE, configured_harnesses: { "cursor-native": "binary-missing" } }];
     renderHarnesses();

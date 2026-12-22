@@ -175,6 +175,7 @@ import {
   harnessUnavailableReasonOnHost,
   harnessUnconfiguredOnHost,
   harnessWarningBadgeText,
+  isHostPreparedReason,
   isCodexHarness,
   isNativeCursorHarness,
   isNativeOpenCodeHarness,
@@ -970,6 +971,20 @@ function harnessWarningMessage(
       </>
     );
   }
+  if (reason === "preparing") {
+    return (
+      <>
+        {hostName} is preparing {agentName}. It becomes available by itself.
+      </>
+    );
+  }
+  if (reason === "preparation-failed") {
+    return (
+      <>
+        {hostName} could not prepare {agentName} and keeps retrying. The host&apos;s log says why.
+      </>
+    );
+  }
   if (reason === "cli-unresponsive") {
     return (
       <>
@@ -1019,7 +1034,7 @@ function HarnessSetupNotice({
       data-testid="new-chat-landing-harness-warning"
     >
       <TriangleAlertIcon className="size-3.5 shrink-0" />
-      {featureEnabled && reason !== "cli-unresponsive" ? (
+      {featureEnabled && reason !== "cli-unresponsive" && !isHostPreparedReason(reason) ? (
         <>
           <span>
             {agentName} isn&apos;t ready on {hostName}.

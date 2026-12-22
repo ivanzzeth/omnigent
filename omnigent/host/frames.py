@@ -35,7 +35,10 @@ from pydantic import ValidationError
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_accounts import HarnessAccounts, normalize_harness_accounts
 from omnigent.harness_availability import (
+    HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
+    HARNESS_PREPARATION_FAILED,
+    HARNESS_PREPARING,
     HARNESS_TMUX_UNAVAILABLE,
     HARNESS_VERSION_TOO_LOW,
     HarnessAvailability,
@@ -1853,6 +1856,9 @@ HostFrame = (
 # Older servers reject a readiness frame holding a state they don't know, so an
 # unresponsive CLI travels as "version-too-low" plus this list for newer servers.
 _CLI_UNRESPONSIVE_HARNESSES_KEY = "cli_unresponsive_harnesses"
+# Likewise a harness the host is preparing travels as "binary-missing" plus its state.
+_PREPARING_HARNESSES_KEY = "preparing_harnesses"
+_PREPARING_STATES = (HARNESS_PREPARING, HARNESS_PREPARATION_FAILED)
 
 
 def _encode_configured_harnesses(
@@ -1862,7 +1868,8 @@ def _encode_configured_harnesses(
 
     :param configured_harnesses: Readiness keyed by harness, or ``None``.
     :returns: ``configured_harnesses`` limited to states older servers decode,
-        plus ``cli_unresponsive_harnesses`` when any harness is in that state.
+        plus ``cli_unresponsive_harnesses`` and ``preparing_harnesses`` when any
+        harness is in such a state.
     """
     if configured_harnesses is None:
         return {"configured_harnesses": None}
@@ -1871,15 +1878,25 @@ def _encode_configured_harnesses(
         for harness, availability in configured_harnesses.items()
         if availability == HARNESS_CLI_UNRESPONSIVE
     ]
-    if not unresponsive:
-        return {"configured_harnesses": configured_harnesses}
-    return {
-        "configured_harnesses": {
-            harness: HARNESS_VERSION_TOO_LOW if harness in unresponsive else availability
-            for harness, availability in configured_harnesses.items()
-        },
-        _CLI_UNRESPONSIVE_HARNESSES_KEY: unresponsive,
+    preparing = {
+        harness: availability
+        for harness, availability in configured_harnesses.items()
+        if availability in _PREPARING_STATES
     }
+    if not unresponsive and not preparing:
+        return {"configured_harnesses": configured_harnesses}
+    encoded: _JsonObject = {
+        "configured_harnesses": {
+            **configured_harnesses,
+            **dict.fromkeys(unresponsive, HARNESS_VERSION_TOO_LOW),
+            **dict.fromkeys(preparing, HARNESS_BINARY_MISSING),
+        }
+    }
+    if unresponsive:
+        encoded[_CLI_UNRESPONSIVE_HARNESSES_KEY] = unresponsive
+    if preparing:
+        encoded[_PREPARING_HARNESSES_KEY] = preparing
+    return encoded
 
 
 def _encode_payload(payload: _JsonObject) -> str:
@@ -4248,11 +4265,15 @@ def _decode_configured_harnesses(msg: _JsonObject) -> dict[str, HarnessAvailabil
     """
     configured_harnesses = _optional_str_availability_map(msg, "configured_harnesses")
     unresponsive = msg.get(_CLI_UNRESPONSIVE_HARNESSES_KEY)
-    if configured_harnesses is None or not isinstance(unresponsive, list):
-        return configured_harnesses
-    for harness in unresponsive:
+    if configured_harnesses is None:
+        return None
+    for harness in unresponsive if isinstance(unresponsive, list) else ():
         if isinstance(harness, str) and harness in configured_harnesses:
             configured_harnesses[harness] = HARNESS_CLI_UNRESPONSIVE
+    preparing = _optional_str_availability_map(msg, _PREPARING_HARNESSES_KEY) or {}
+    for harness, availability in preparing.items():
+        if harness in configured_harnesses and availability in _PREPARING_STATES:
+            configured_harnesses[harness] = availability
     return configured_harnesses
 
 

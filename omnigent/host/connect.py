@@ -67,7 +67,12 @@ from omnigent.harness_aliases import (
     harness_account_key,
     is_claude_sdk_harness_name,
 )
-from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
+from omnigent.harness_availability import (
+    HARNESS_BINARY_MISSING,
+    HARNESS_PREPARATION_FAILED,
+    HARNESS_PREPARING,
+    HarnessAvailability,
+)
 from omnigent.harnesses.codex_native.executable import CodexUnavailableError, ManagedCodex
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
@@ -1660,8 +1665,9 @@ class HostProcess:
         # Why native Codex cannot run here yet; only a host that manages it says so.
         self._managed_codex = managed_codex
         self._codex_problem = None if managed_codex is None else "it is still being checked"
+        self._codex_failed = False
         self._codex_checked = asyncio.Event()
-        self._codex_became_ready = False
+        self._codex_state_changed = False
         self._codex_task: asyncio.Task[None] | None = None
 
     def _codex_unavailable_reason(self) -> str | None:
@@ -1676,7 +1682,10 @@ class HostProcess:
         """Keep a Codex ready whose turns can be proven finished."""
         loop = asyncio.get_running_loop()
 
-        def report(message: str) -> None:
+        def report(message: str, *, failed: bool = False) -> None:
+            if failed != self._codex_failed:
+                self._codex_failed = failed
+                self._codex_state_changed = True
             if message != self._codex_problem:
                 self._codex_problem = message
                 _logger.info("Codex: %s", message)
@@ -1690,16 +1699,16 @@ class HostProcess:
             except Exception as error:
                 if not isinstance(error, CodexUnavailableError):
                     _logger.exception("Could not prepare Codex")
-                report(str(error))
+                report(str(error), failed=True)
                 await asyncio.sleep(retry_s)
                 retry_s = min(retry_s * 2, _CODEX_RETRY_MAX_S)
                 continue
             if self._codex_problem is not None or os.environ.get("OMNIGENT_CODEX_PATH") != path:
                 # Runners, sign-in and readiness all resolve Codex from this name.
                 os.environ["OMNIGENT_CODEX_PATH"] = path
-                self._codex_problem = None
+                self._codex_problem, self._codex_failed = None, False
                 _invalidate_quick_probe_cache()
-                self._codex_became_ready = True
+                self._codex_state_changed = True
                 _logger.info("Codex: using %s", path)
                 _print_host_status(f"Codex: ready ({path})")
             self._codex_checked.set()
@@ -5416,9 +5425,8 @@ class HostProcess:
         try:
             configured = await self._run_host_subprocess_in_thread(configured_harness_map)
             if self._codex_unavailable_reason() is not None:
-                configured.update(
-                    {h: HARNESS_BINARY_MISSING for h in _NATIVE_CODEX if h in configured}
-                )
+                state = HARNESS_PREPARATION_FAILED if self._codex_failed else HARNESS_PREPARING
+                configured.update({h: state for h in _NATIVE_CODEX if h in configured})
             return configured
         except Exception as exc:
             _logger.exception("Host harness readiness probe failed")
@@ -6482,8 +6490,8 @@ class HostProcess:
             generation = self._capability_generation
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            refresh_full = configured is None or now >= next_full or self._codex_became_ready
-            self._codex_became_ready = False
+            refresh_full = configured is None or now >= next_full or self._codex_state_changed
+            self._codex_state_changed = False
             if now >= next_quick:
                 next_quick = now + HARNESS_READINESS_REFRESH_INTERVAL_S
                 if not refresh_full and configured is not None:

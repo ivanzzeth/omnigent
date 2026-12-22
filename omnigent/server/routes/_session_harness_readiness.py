@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
-from omnigent.harness_availability import HARNESS_TMUX_UNAVAILABLE, harness_launch_availability
+from omnigent.harness_availability import (
+    HARNESS_PREPARATION_FAILED,
+    HARNESS_PREPARING,
+    HARNESS_TMUX_UNAVAILABLE,
+    harness_launch_availability,
+)
 from omnigent.host.frames import CAP_CODEX_PLAN_AT_LAUNCH
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
@@ -75,6 +80,18 @@ async def validate_create_harness_readiness(
             "host. Install or upgrade tmux there (macOS: `brew install tmux`), then check "
             "the harness again. If Omnigent still can't find it, quit and reopen the "
             "Omnigent app, or choose another harness.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
+    if reason == HARNESS_PREPARING:
+        raise OmnigentError(
+            f"The target host is still preparing harness {harness!r}. It becomes available "
+            "by itself; try again shortly, or choose another harness.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
+    if reason == HARNESS_PREPARATION_FAILED:
+        raise OmnigentError(
+            f"The target host could not prepare harness {harness!r} and keeps retrying. "
+            "The host's log says why; choose another harness meanwhile.",
             code=ErrorCode.HARNESS_NOT_CONFIGURED,
         )
     raise OmnigentError(
