@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import psutil
 import pytest
@@ -45,6 +46,28 @@ _LAUNCHD_EXIT_TIMEOUT_S = 20.0
 def _one_long_command(monkeypatch: pytest.MonkeyPatch) -> None:
     """The lab splits a long tool turn into short commands, which would end by themselves."""
     monkeypatch.setattr(lab_driver, "_CODEX_STEP_S", 1000.0)
+
+
+def _registered(lab: Lab) -> list[dict[str, Any]]:
+    """Every Codex process the client and its runners say they started."""
+    registry = lab.root / "data" / "codex-native" / "process-registry.json"
+    return json.loads(registry.read_text())
+
+
+def _session_codex(lab: Lab) -> dict[str, Any]:
+    """The registration of the session's Codex; the client's model lookup has its own."""
+    (entry,) = [
+        e for e in _registered(lab) if not e["session_tag"].startswith("codex-model-probe-")
+    ]
+    return entry
+
+
+def _any_registered_alive(lab: Lab, tag: str = "") -> bool:
+    return any(
+        entry["pid"] and process_alive(entry["pid"])
+        for entry in _registered(lab)
+        if entry["session_tag"].startswith(tag)
+    )
 
 
 def _started_by(codex: int) -> list[int]:
@@ -109,8 +132,7 @@ def test_s8_session_continues_after_its_runner_ended(
     first = driver.round_trip()
     driver.start_tool_turn(300)
     (runner,) = lab.runner_processes()
-    registry = lab.root / "data" / "codex-native" / "process-registry.json"
-    (entry,) = json.loads(registry.read_text())
+    entry = _session_codex(lab)
     codex, runner_id = entry["pid"], entry["runner_id"]
     assert process_alive(codex) and entry["owner_pid"] == runner.pid
     started = _started_by(codex)
@@ -203,8 +225,7 @@ def test_s8_codex_does_nothing_more_once_stopped(
     driver.send(turn)
     driver.approve_until(turn, running.exists)
     (runner,) = lab.runner_processes()
-    registry = lab.root / "data" / "codex-native" / "process-registry.json"
-    (entry,) = json.loads(registry.read_text())
+    entry = _session_codex(lab)
     started = _started_by(entry["pid"])
     assert lab.model is not None
     asked = len(lab.model.requests())
@@ -256,8 +277,7 @@ def test_s8_commands_of_a_killed_codex_keep_the_execution_open(
     driver.round_trip()
     driver.start_tool_turn(300)
     (runner,) = lab.runner_processes()
-    registry = lab.root / "data" / "codex-native" / "process-registry.json"
-    (entry,) = json.loads(registry.read_text())
+    entry = _session_codex(lab)
     started = [psutil.Process(pid) for pid in _started_by(entry["pid"])]
     commands = [process for process in started if process.name() in {"sh", "bash", "zsh", "sleep"}]
     began = time.monotonic()
@@ -395,13 +415,19 @@ def test_s8_session_continues_after_its_service_ended(
     driver = SessionDriver(lab, session, "codex")
     first = driver.round_trip()
     driver.start_tool_turn(300)
-    registry = lab.root / "data" / "codex-native" / "process-registry.json"
-    (entry,) = json.loads(registry.read_text())
+    # Known gap: a client that stops during its own model lookup leaves that Codex behind.
+    wait_for(
+        lambda: None if _any_registered_alive(lab, "codex-model-probe-") else True,
+        timeout=30,
+        what="the client's own model lookup to finish",
+    )
+    entry = _session_codex(lab)
     codex, runner, runner_id = entry["pid"], entry["owner_pid"], entry["runner_id"]
     client = service.pid
     assert client is not None
     started = _started_by(codex)
     assert all(map(process_alive, (client, runner, codex)))
+    registered = [e["pid"] for e in _registered(lab) if e["pid"]]
 
     began = time.monotonic()
     if action == "stop":
@@ -412,6 +438,7 @@ def test_s8_session_continues_after_its_service_ended(
             timeout=_LAUNCHD_EXIT_TIMEOUT_S,
             what="everything the service started to exit",
         )
+        assert not _any_registered_alive(lab), "a registered Codex outlived the service"
         print(f"all exited: {time.monotonic() - began:.1f}s")
         service.start()
     elif action == "restart":
@@ -432,6 +459,7 @@ def test_s8_session_continues_after_its_service_ended(
         lambda: service.pid if service.pid != client else None, timeout=60, what="a new client"
     )
     second = driver.round_trip()
+    assert not any(map(process_alive, registered)), "a registered Codex outlived its client"
     print(f"{action}: next reply after {time.monotonic() - began:.1f}s")
     assert lab.model is not None
     seen = [text for text in map(json.dumps, lab.model.requests()) if second.marker in text]
