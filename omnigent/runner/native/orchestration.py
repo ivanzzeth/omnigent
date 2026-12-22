@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         CodexNativeAppServer,
     )
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.usage_run import UsageCounts
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
@@ -5677,6 +5678,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.usage_run import rollout_usage_start
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6297,6 +6299,7 @@ async def _auto_create_codex_terminal(
     )
     retained_resume_client: CodexAppServerClient | None = None
     terminal_cli: _CodexTerminalCli | None = None
+    thread_usage_start: UsageCounts | None = None
     if launch_config.external_session_id is not None:
         from omnigent.harnesses.codex_native.main import _find_codex_rollout
 
@@ -6304,6 +6307,8 @@ async def _auto_create_codex_terminal(
             resume_rollout = await asyncio.to_thread(
                 _find_codex_rollout, codex_home, launch_config.external_session_id
             )
+            # Read before Codex appends to it: this is where its counter continues.
+            thread_usage_start = await asyncio.to_thread(rollout_usage_start, resume_rollout)
             terminal_cli = await _resolve_codex_terminal_cli(
                 workspace=workspace, app_server=app_server, resume=True
             )
@@ -6541,6 +6546,7 @@ async def _auto_create_codex_terminal(
                 subagent_router=_codex_router,
                 turn_router=_codex_turn_router,
                 relaunch_terminal=relaunch_terminal,
+                thread_usage_start=thread_usage_start,
             )
         ),
         name=f"codex-forwarder-{session_id}",
@@ -6886,6 +6892,7 @@ async def _codex_discover_thread_and_forward(
         supervise_forwarder,
         wait_for_thread_started,
     )
+    from omnigent.harnesses.codex_native.usage_run import CodexUsageRun, zero_usage
     from omnigent.runner._entry import (
         _make_auth_token_factory,
         _runner_tunnel_binding_token_from_env,
@@ -7212,6 +7219,7 @@ async def _codex_discover_thread_and_forward(
             client=event_client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            usage_run=CodexUsageRun(thread_id=thread_id, thread_start=zero_usage()),
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -7261,6 +7269,7 @@ async def _codex_forward_known_thread(
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    thread_usage_start: UsageCounts | None = None,
 ) -> None:
     """
     Forward a runner-owned Codex terminal that resumes an existing thread.
@@ -7282,11 +7291,14 @@ async def _codex_forward_known_thread(
     :param turn_router: First-message routing endpoint this launch
         started, torn down alongside the subagent one.
     :param relaunch_terminal: Forwarded to :func:`supervise_forwarder`.
+    :param thread_usage_start: Count the resumed thread continues from. ``None``
+        leaves this launch's usage unknown instead of guessing it.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
     from omnigent.harnesses.codex_native.bridge import record_app_server_stopped
     from omnigent.harnesses.codex_native.forwarder import supervise_forwarder
+    from omnigent.harnesses.codex_native.usage_run import CodexUsageRun
     from omnigent.runner._entry import (
         _make_auth_token_factory,
         _runner_tunnel_binding_token_from_env,
@@ -7316,6 +7328,9 @@ async def _codex_forward_known_thread(
             client=client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            usage_run=CodexUsageRun(
+                thread_id=thread_id, thread_start=thread_usage_start, resumed=True
+            ),
         )
     except asyncio.CancelledError:
         cancelled = True

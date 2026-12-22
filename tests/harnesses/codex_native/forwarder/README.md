@@ -22,6 +22,7 @@ parameterization produces additional collected cases.
 | [test_terminal_receipt.py](test_terminal_receipt.py) | Terminal receipts | 10 |
 | [test_turn_errors.py](test_turn_errors.py) | Turn errors | 50 |
 | [test_usage.py](test_usage.py) | Usage | 2 |
+| [test_usage_run.py](test_usage_run.py) | Usage across launches | 9 |
 | [test_user_messages.py](test_user_messages.py) | User messages | 6 |
 
 Helpers shared by multiple modules live in `_support.py`; helpers used by one

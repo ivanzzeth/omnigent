@@ -59,7 +59,7 @@ async def write_cold_resume_rollout(
         )
 
 
-def sse_text_response(text: str) -> bytes:
+def sse_text_response(text: str, usage: dict[str, Any] | None = None) -> bytes:
     """Return the minimal Responses SSE stream Codex needs to finish a turn."""
     message = {
         "id": "msg-loopback",
@@ -73,7 +73,8 @@ def sse_text_response(text: str) -> bytes:
         "object": "response",
         "status": "completed",
         "output": [message],
-        "usage": {
+        "usage": usage
+        or {
             "input_tokens": 1,
             "input_tokens_details": None,
             "output_tokens": 1,
@@ -97,6 +98,10 @@ class LoopbackResponsesProvider(http.server.ThreadingHTTPServer):
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        # Usage every response reports, and a gate that keeps one unanswered.
+        self.usage: dict[str, Any] | None = None
+        self.release = threading.Event()
+        self.release.set()
         super().__init__(("127.0.0.1", 0), _LoopbackHandler)
 
     @property
@@ -121,7 +126,11 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         self.server.requests.append(body)
-        self._send(200, "text/event-stream", sse_text_response(CANARY_REPLY))
+        self.server.release.wait(60)
+        with contextlib.suppress(OSError):  # The client may have given up.
+            self._send(
+                200, "text/event-stream", sse_text_response(CANARY_REPLY, self.server.usage)
+            )
 
     def log_message(self, *args: object) -> None:
         pass
@@ -158,6 +167,45 @@ async def wait_for_turn_end(client: CodexAppServerClient) -> dict[str, Any]:
     raise AssertionError("Codex event stream ended before the turn completed")
 
 
+def loopback_app_server(
+    *,
+    codex_path: str,
+    codex_home: Path,
+    bridge_dir: Path,
+    workspace: Path,
+    child_home: Path,
+    session_id: str,
+    provider: LoopbackResponsesProvider,
+    model: str = "mock-model",
+) -> CodexNativeAppServer:
+    """Return an isolated real app-server whose only model is ``provider``."""
+    return CodexNativeAppServer(
+        codex_path=codex_path,
+        socket_path=bridge_dir / "app-server.sock",
+        codex_home=codex_home,
+        env=clean_codex_env(child_home),
+        config_overrides=[
+            'model_provider="loopback"',
+            (
+                "model_providers.loopback="
+                f'{{name="Loopback",base_url={json.dumps(provider.base_url)},'
+                'wire_api="responses",requires_openai_auth=false,'
+                "request_max_retries=0,stream_max_retries=0}"
+            ),
+            "analytics.enabled=false",
+            "feedback.enabled=false",
+            "features.plugins=false",
+            'otel.metrics_exporter="none"',
+            "check_for_update_on_startup=false",
+        ],
+        cwd=workspace,
+        bridge_dir=bridge_dir,
+        pinned_model=model,
+        reconcile_process_registry=False,
+        session_id=session_id,
+    )
+
+
 @dataclass(frozen=True)
 class ColdResumeTurn:
     """What the real app-server did with one turn on a cold-resumed thread."""
@@ -191,30 +239,14 @@ async def run_cold_resume_turn(
     provider = LoopbackResponsesProvider()
     provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
     provider_thread.start()
-    app_server = CodexNativeAppServer(
+    app_server = loopback_app_server(
         codex_path=codex_path,
-        socket_path=bridge_dir / "app-server.sock",
         codex_home=codex_home,
-        env=clean_codex_env(child_home),
-        config_overrides=[
-            'model_provider="loopback"',
-            (
-                "model_providers.loopback="
-                f'{{name="Loopback",base_url={json.dumps(provider.base_url)},'
-                'wire_api="responses",requires_openai_auth=false,'
-                "request_max_retries=0,stream_max_retries=0}"
-            ),
-            "analytics.enabled=false",
-            "feedback.enabled=false",
-            "features.plugins=false",
-            'otel.metrics_exporter="none"',
-            "check_for_update_on_startup=false",
-        ],
-        cwd=workspace,
         bridge_dir=bridge_dir,
-        pinned_model="mock-model",
-        reconcile_process_registry=False,
+        workspace=workspace,
+        child_home=child_home,
         session_id=session_id,
+        provider=provider,
     )
     client: CodexAppServerClient | None = None
     try:
