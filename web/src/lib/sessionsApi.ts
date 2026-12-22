@@ -1941,6 +1941,11 @@ export function stopSession(sessionId: string): Promise<PostEventResponse> {
   return postEvent(sessionId, { type: "stop_session", data: {} });
 }
 
+/** Whether a stop was accepted and the session is just not finished closing yet. */
+export function isStillStopping(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.code === "session_stopping";
+}
+
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */
 export function sendUserMessage(
   sessionId: string,

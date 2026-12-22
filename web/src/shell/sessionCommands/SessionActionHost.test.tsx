@@ -363,6 +363,13 @@ describe("SessionActionHost", () => {
       expect(ui.toast).toHaveBeenCalledWith("Couldn't stop the session: runner unreachable");
     });
 
+    it("says a session is still stopping instead of reporting a failure", async () => {
+      const { stop } = await startStop();
+      const { ApiError } = await vi.importActual<typeof SessionsApiModule>("@/lib/sessionsApi");
+      await act(async () => stop.reject(new ApiError("Still stopping.", 503, "session_stopping")));
+      expect(ui.toast.mock.calls).toEqual([["Still stopping."]]);
+    });
+
     it("shows a failed Stop's error after the host mounted again, stopping once", async () => {
       const { stop, remountHost } = await startStop();
       remountHost();
