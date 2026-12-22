@@ -82,6 +82,11 @@ class _StubResourceRegistry:
         """
         self._tmp_path = tmp_path
 
+    async def cleanup_git_credentials(self, session_id: str, **_kwargs: Any) -> bool:
+        """Report nothing to remove: the stub issues no Git credentials."""
+        del session_id
+        return False
+
     def set_terminal_activity_publisher(
         self,
         publisher: Callable[[str, str], None],
@@ -265,14 +270,14 @@ class _StubResourceRegistry:
             ),
         )
 
-    async def cleanup_session(self, session_id: str) -> None:
+    async def cleanup_session(self, session_id: str, *, keep_git_reset: bool = False) -> None:
         """
         No-op session cleanup invoked by ``DELETE /v1/sessions/{id}``.
 
         :param session_id: Session/conversation identifier (unused).
         :returns: None.
         """
-        del session_id
+        del session_id, keep_git_reset
 
 
 @dataclass

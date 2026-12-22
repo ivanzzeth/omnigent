@@ -6182,6 +6182,9 @@ async def test_create_session_codex_envelope_avoids_reads_and_overlaps_recovery(
                             "created_at": 10,
                             "updated_at": 11,
                             "workspace": str(tmp_path),
+                            "host_id": None,
+                            "git_branch": None,
+                            "git_metadata_grant": None,
                             "labels": {CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: session_id},
                             "model_override": "gpt-5.4-mini",
                             "reasoning_effort": "high",
@@ -7825,6 +7828,10 @@ async def test_auto_create_claude_terminal_passes_raw_instructions(
     captured: dict[str, Any] = {}
 
     class _FakeResourceRegistry:
+        def client_surface(self, session_id: str) -> str:
+            del session_id
+            return "unknown"
+
         terminal_registry = None
 
         async def launch_required_terminal(
