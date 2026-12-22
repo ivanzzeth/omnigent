@@ -195,6 +195,7 @@ from omnigent.server.routes._sessions.common import (
     _RETRY_SESSION_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
+    _STOP_FORWARD_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
     _intentional_stop_sessions,
@@ -269,6 +270,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerStopTimeout,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -519,6 +521,13 @@ def _evict_retry_recovery_task(
         _retry_recovery_tasks.pop(flight, None)
     if not completed_task.cancelled():
         completed_task.exception()
+
+
+def _stop_parent_hint(conv: Conversation) -> str:
+    """Say what still works when a chat on its parent's runner cannot be stopped."""
+    if conv.parent_conversation_id is None and not (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY):
+        return ""
+    return " To end it now, stop the parent session."
 
 
 async def _raise_if_runner_on_another_replica(
@@ -2373,13 +2382,15 @@ def register_events_routes(
             interrupt_delivered = False
             if runner_client is not None:
                 try:
-                    interrupt_resp = await runner_client.post(
-                        f"/v1/sessions/{target_session_id}/events",
-                        json=interrupt_payload,
-                        timeout=5.0,
-                    )
+                    # As for a stop: only this bounds the wait on a frozen runner.
+                    async with asyncio.timeout(_STOP_FORWARD_TIMEOUT_S):
+                        interrupt_resp = await runner_client.post(
+                            f"/v1/sessions/{target_session_id}/events",
+                            json=interrupt_payload,
+                            timeout=_STOP_FORWARD_TIMEOUT_S,
+                        )
                     interrupt_delivered = interrupt_resp.status_code < 400
-                except (httpx.HTTPError, ConnectionError):
+                except (httpx.HTTPError, ConnectionError, TimeoutError):
                     # WSTunnelTransport raises bare ConnectionError on tunnel close.
                     _logger.exception(
                         "Interrupt forward failed for %r",
@@ -2425,6 +2436,17 @@ def register_events_routes(
             # of closing the dialog as if it succeeded.
             try:
                 stop_delivered = await _stop_session_via_runner(session_id, runner_router)
+            except _RunnerStopTimeout:
+                # The runner is stuck. Its host can still end it below.
+                if not await _owns_host_runner(conv, conversation_store):
+                    _interrupt_fenced_sessions.discard(session_id)
+                    if hint := _stop_parent_hint(conv):
+                        raise OmnigentError(
+                            f"The session's runner did not answer the stop.{hint}",
+                            code=ErrorCode.RUNNER_UNAVAILABLE,
+                        ) from None
+                    raise
+                stop_delivered = False
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.
@@ -2463,7 +2485,8 @@ def register_events_routes(
                     cleanup_resp.raise_for_status()
                 except (httpx.HTTPError, ConnectionError) as exc:
                     raise OmnigentError(
-                        "Couldn't release the session's resources. Please try again.",
+                        "Couldn't release the session's resources. Please try again."
+                        + _stop_parent_hint(conv),
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     ) from exc
             # Only the runner's owner stops it: the process serves every chat
@@ -2496,17 +2519,21 @@ def register_events_routes(
                         else None
                     )
                     if (
-                        runner_status == "alive"
+                        runner_status in {"alive", "unknown"}
                         and stop_attempt.dispatched
                         and not stop_attempt.rejected
                     ):
-                        # The host took the stop and ends the runner once it has
-                        # closed its harnesses, or its grace runs out.
+                        # The host took the stop. It answers once the runner has closed
+                        # its harnesses, or was killed and what it left is ended too.
                         raise OmnigentError(
                             "The session is still stopping. This can take a few more seconds.",
                             code=ErrorCode.SESSION_STOPPING,
                         )
-                    if runner_status not in {"dead", "unknown"}:
+                    # A host that refuses because it does not know the runner has none to
+                    # stop. Older hosts forget every runner they have stopped.
+                    if runner_status != "dead" and not (
+                        runner_status == "unknown" and stop_attempt.rejected
+                    ):
                         raise OmnigentError(
                             "Couldn't confirm the session's runner stopped. Please try again.",
                             code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -2552,7 +2579,7 @@ def register_events_routes(
                 ):
                     raise OmnigentError(
                         "Couldn't reach the shared session's runner to confirm it stopped. "
-                        "Please try again.",
+                        "Please try again." + _stop_parent_hint(conv),
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 if (

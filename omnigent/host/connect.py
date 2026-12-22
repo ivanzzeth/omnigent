@@ -27,6 +27,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, SupportsIndex, SupportsInt, TypeVar, cast
 from urllib.parse import quote
@@ -2891,16 +2892,25 @@ class HostProcess:
             deadline = time.monotonic() + RUNNER_STOP_GRACE_S + _RUNNER_KILL_WAIT_S
             while time.monotonic() < deadline:
                 if await asyncio.to_thread(runner_exit_confirmed, stopping.proc):
-                    return HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
+                    return await self._acknowledge_stop(
+                        frame, partial(execution_ended, frame.runner_id, stopping.proc.pid)
+                    )
                 await asyncio.sleep(0.05)
         elif handle is None:
+
+            def recorded_end() -> bool:
+                return self._runner_launches.status(frame.runner_id) == "dead"
+
             # A runner can outlive the host that launched it and keep working.
             if frame.runner_id not in self._runners and await asyncio.to_thread(
                 self._runner_launches.stop, frame.runner_id, timeout=RUNNER_STOP_GRACE_S
             ):
                 _logger.info("Stopped runner %s of an earlier host", frame.runner_id)
-                self._trigger_maintenance("runner_stopped")
-                return HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
+                return await self._acknowledge_stop(frame, recorded_end)
+            if await asyncio.to_thread(self._runner_launches.status, frame.runner_id) == (
+                "leftover"
+            ):
+                return await self._acknowledge_stop(frame, recorded_end)
         if handle is None:
             return HostStopRunnerResultFrame(
                 request_id=frame.request_id,
@@ -2918,10 +2928,32 @@ class HostProcess:
             runner_id=frame.runner_id,
             session_id=handle.session_id,
         )
-        return HostStopRunnerResultFrame(
-            request_id=frame.request_id,
-            status="stopped",
+        return await self._acknowledge_stop(
+            frame, partial(execution_ended, frame.runner_id, handle.proc.pid)
         )
+
+    async def _acknowledge_stop(
+        self, frame: HostStopRunnerFrame, ended: Callable[[], bool]
+    ) -> HostStopRunnerResultFrame:
+        """Answer a stop once nothing the exited runner started is left running.
+
+        Without an answer the server says the session is still stopping. Answering
+        early would pass a Codex that is still at work off as stopped.
+
+        :param frame: The stop request frame.
+        :param ended: Blocking check whether everything the runner started is gone.
+        """
+        deadline = time.monotonic() + RUNNER_STOP_GRACE_S + _RUNNER_KILL_WAIT_S
+        while not await asyncio.to_thread(ended):
+            if time.monotonic() > deadline:
+                return HostStopRunnerResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error=f"processes of runner {frame.runner_id} are still running",
+                )
+            self._trigger_maintenance("runner_stopped")
+            await asyncio.sleep(0.2)
+        return HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
 
     def _spawn_superseded_stop(
         self, runner_id: str, handle: _RunnerHandle, session_id: str
@@ -5999,8 +6031,8 @@ class HostProcess:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
                 handle.proc.terminate()
         # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
-        # launchd kills this process 20 seconds after asking it to exit, its default;
-        # systemd's is 90. The rest of the shutdown needs what remains of it.
+        # This runs on Ctrl-C and fatal errors. A service manager's SIGTERM ends the
+        # process at once, and each runner then cleans up when it sees its parent gone.
         deadline = time.monotonic() + RUNNER_STOP_GRACE_S
         for handle in self._runners.values():
             try:

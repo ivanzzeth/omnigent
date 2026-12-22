@@ -719,7 +719,7 @@ async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
     _register_harness(monkeypatch, harness.pid)
     try:
         stopped = await host._handle_stop(HostStopRunnerFrame("stop", "runner"))
-        assert stopped.status == "stopped"
+        assert stopped.status == ("failed" if stubborn else "stopped")
         assert not _proc.process_alive(child.pid)
         status = await host._handle_runner_status(HostRunnerStatusFrame("status", "runner"))
         assert harness.is_running() is stubborn

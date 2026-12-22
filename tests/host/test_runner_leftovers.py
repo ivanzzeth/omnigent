@@ -209,3 +209,39 @@ def test_uncleaned_terminal_or_harness_leaves_the_answer_open(
     assert records.status(_RUNNER) == "leftover"
     claim.unlink()
     assert records.status(_RUNNER) == "dead"
+
+
+@pytest.mark.parametrize("known_as", ["handle", "record", "record-already-exited"])
+async def test_stop_is_acknowledged_only_once_the_codex_is_gone(
+    runner: Launched, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_as: str
+) -> None:
+    """A runner that had to be killed leaves its Codex, which may still be changing files."""
+    proc, codex = runner
+    host = _host()
+    if known_as == "handle":
+        host._runners[_RUNNER] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    if known_as == "record-already-exited":
+        _kill(proc)
+    else:
+        os.kill(proc.pid, signal.SIGSTOP)
+        monkeypatch.setattr(connect, "RUNNER_STOP_GRACE_S", 0.3)
+    host._maintenance_janitor = HostMaintenanceJanitor.for_host()
+    monkeypatch.setattr(connect, "_RUNNER_KILL_WAIT_S", 20.0)
+    stopped = await host._handle_stop(HostStopRunnerFrame("stop", _RUNNER))
+    codex_left = process_alive(codex.pid)
+    await host._maintenance_janitor.shutdown()
+    assert stopped.status == "stopped", stopped.error
+    assert not codex_left
+
+
+async def test_stop_that_leaves_a_codex_running_is_not_acknowledged(
+    runner: Launched, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc, codex = runner
+    host = _host()
+    host._runners[_RUNNER] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    _kill(proc)
+    monkeypatch.setattr(connect, "RUNNER_STOP_GRACE_S", 0.3)
+    monkeypatch.setattr(connect, "_RUNNER_KILL_WAIT_S", 0.3)
+    stopped = await host._handle_stop(HostStopRunnerFrame("stop", _RUNNER))
+    assert stopped.status == "failed" and process_alive(codex.pid)

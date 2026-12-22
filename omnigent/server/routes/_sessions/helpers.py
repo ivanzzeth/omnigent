@@ -248,6 +248,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SESSION_STREAM_HEARTBEAT_INTERVAL_S,
     _SHARED_DISCOVERY_KEY,
     _SLASH_COMMAND_TYPE,
+    _STOP_FORWARD_TIMEOUT_S,
     _STOP_RUNNER_RESULT_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _TURN_ACTOR_LABEL,
@@ -3613,7 +3614,10 @@ def _publish_external_terminal_activity(session_id: str, body: SessionEventInput
             code=ErrorCode.INVALID_INPUT,
         )
     raw_status = body.data.get("status", "progress")
-    if not isinstance(raw_status, str) or raw_status not in _EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES:
+    if (
+        not isinstance(raw_status, str)
+        or raw_status not in _EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES
+    ):
         raise OmnigentError(
             "external_terminal_activity data.status must be one of "
             f"{sorted(_EXTERNAL_TERMINAL_ACTIVITY_STATUS_VALUES)}",
@@ -8395,6 +8399,10 @@ async def _forward_session_change_to_runner_impl(
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 
+class _RunnerStopTimeout(OmnigentError):
+    """The runner holds its tunnel open but did not answer a stop."""
+
+
 async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -8449,11 +8457,19 @@ async def _stop_session_via_runner_impl(
     if runner_client is None:
         return False
     try:
-        resp = await runner_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={"type": _STOP_SESSION_TYPE},
-            timeout=5.0,
-        )
+        # The tunnel transport ignores httpx timeouts, and a frozen runner keeps
+        # its tunnel open without ever answering.
+        async with asyncio.timeout(_STOP_FORWARD_TIMEOUT_S):
+            resp = await runner_client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={"type": _STOP_SESSION_TYPE},
+                timeout=_STOP_FORWARD_TIMEOUT_S,
+            )
+    except TimeoutError as exc:
+        raise _RunnerStopTimeout(
+            f"The runner did not answer the stop of session {session_id!r}",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        ) from exc
     except (httpx.HTTPError, ConnectionError) as exc:
         # WSTunnelTransport raises bare ConnectionError on tunnel close.
         raise OmnigentError(
@@ -13695,8 +13711,8 @@ __all__ = [
     "_publish_external_conversation_item",
     "_publish_external_output_reasoning_delta",
     "_publish_external_output_text_delta",
-    "_publish_external_tool_output_delta",
     "_publish_external_terminal_activity",
+    "_publish_external_tool_output_delta",
     "_publish_input_consumed",
     "_publish_input_deny_terminal",
     "_publish_interrupted",
