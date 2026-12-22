@@ -78,6 +78,10 @@ receipt exists, a create returns `execution_source_not_prepared`.
   `worktree_id` names from before the integration, with its commits. It needs the
   same legacy authority. The Host refuses one it has no record of, or one a Runner
   still occupies.
+- The reservation and the preparation return `harness` and `model`, resolved from
+  the frozen plan that will start. Compare them with what you asked for. A null
+  `model` means undetermined: the Host or the harness decides it, so do not assume
+  one. `binding_digest` covers both; a create that differs is refused.
 - A cancelled or older generation, a revoked source, and a previous generation
   without termination proof are refused before the Host is asked.
 - A plan with its own `preparation` commands additionally requires the Host to
