@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.inner.os_env import OSEnvironment
 from omnigent.inner.terminal import TerminalInstance
@@ -25,6 +26,16 @@ def accept_subagent_turn(
         )
     finally:
         subagent_work.finish_subagent_child_acceptance(request)
+
+
+class CodexAppServerDefaults:
+    """What a Codex app-server without a receipt or a Git grant says about them.
+
+    Base for the fakes: taken from the real class, so the two cannot drift apart.
+    """
+
+    receipt_process = CodexNativeAppServer.receipt_process
+    git_metadata_grant = CodexNativeAppServer.git_metadata_grant
 
 
 class NullServerClient:
