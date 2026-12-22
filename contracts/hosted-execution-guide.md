@@ -178,6 +178,13 @@ existing cancellation worker's terminal receipt. Cancellation fences the origina
 generation against input and restart. Runner callbacks use a separate short-lived
 session-bound credential, revalidated against the original source; it cannot
 create another session or replace source revocation with a user login.
+The attempt receipt may include `usage`, the session's cumulative usage per model.
+It is this generation's own usage only when `generation_only` is true. Do not subtract
+two receipts of one session: a resumed runtime can restart its counter. A null value
+means that no data was recorded, never zero. Repeat the cancel request to collect usage that arrives
+late; `status` and `terminal` do not depend on it. Treat the amount as a lower bound
+while `complete` is false. Older servers omit `usage`.
+
 Stopping the local harness or receiving a cancellation receipt does not prove
 that a remote MCP server stopped its running operation or reversed side effects.
 Source revocation rejects subsequent authorized operations; it is not a promise

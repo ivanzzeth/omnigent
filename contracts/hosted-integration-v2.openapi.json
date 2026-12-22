@@ -432,6 +432,17 @@
           "terminal": {
             "title": "Terminal",
             "type": "boolean"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when no usage was recorded. Repeating the request may complete it, but never changes a terminal status."
           }
         },
         "required": [
@@ -591,6 +602,85 @@
           "input"
         ],
         "title": "ExecutionInputResponse",
+        "type": "object"
+      },
+      "ExecutionModelUsage": {
+        "description": "Null means no data was recorded. It never means zero.",
+        "properties": {
+          "cache_creation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Creation Input Tokens"
+          },
+          "cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Read Input Tokens"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Input excluding cache reads and writes.",
+            "title": "Input Tokens"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model reported for this usage; null when it was not attributed.",
+            "title": "Model"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
+          },
+          "total_cost_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recorded cost. Null when unpriced.",
+            "title": "Total Cost Usd"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "ExecutionModelUsage",
         "type": "object"
       },
       "ExecutionPlan": {
@@ -843,6 +933,60 @@
           "inherit"
         ],
         "title": "ExecutionTools",
+        "type": "object"
+      },
+      "ExecutionUsage": {
+        "description": "Usage counted from the session's start, not only from this generation.",
+        "properties": {
+          "complete": {
+            "default": false,
+            "description": "True only when no later usage can be missing. Runtimes currently send no final-usage marker, so this is false.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "generation_only": {
+            "description": "True when the session began with this generation and kept one runtime, so models counts this generation alone. Otherwise the counter may include earlier generations or have restarted; neither it nor a difference of receipts is this generation's usage.",
+            "title": "Generation Only",
+            "type": "boolean"
+          },
+          "includes_subagents": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether every recorded sub-agent session is included. Null when none was recorded, which does not prove that none ran.",
+            "title": "Includes Subagents"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/ExecutionModelUsage"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "observed_at": {
+            "description": "Unix time of this reading.",
+            "title": "Observed At",
+            "type": "integer"
+          },
+          "scope": {
+            "const": "session_cumulative",
+            "default": "session_cumulative",
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "observed_at",
+          "includes_subagents",
+          "models",
+          "generation_only"
+        ],
+        "title": "ExecutionUsage",
         "type": "object"
       },
       "ExistingWorkspace": {
