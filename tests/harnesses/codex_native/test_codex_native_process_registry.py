@@ -26,7 +26,6 @@ from tests._helpers.polling import poll_until
 
 fcntl = pytest.importorskip("fcntl")
 _REAL_PROCESS_START_IDENTITY = registry._process_start_identity
-_REAL_PROCESS_GROUP_MATCHES_ENTRY = registry._process_group_matches_entry
 
 
 @pytest.fixture(autouse=True)
@@ -34,19 +33,24 @@ def _fake_processes_have_no_kernel_identity(monkeypatch) -> None:
     """Keep synthetic PID fixtures independent of processes on the test host."""
     monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: None)
     monkeypatch.delenv(RUNNER_ID_ENV_VAR, raising=False)
-    monkeypatch.setattr(registry, "_process_group_matches_entry", lambda _entry: True)
 
 
 def _exit_on_signal(monkeypatch, killed: list[tuple[int, signal.Signals]]) -> None:
-    """Let the synthetic processes (pgid = pid + 333) exit when their group is signalled."""
+    """Let the synthetic processes exit when they are killed."""
+    identity = registry._process_start_identity
 
-    def _killpg(pgid: int, sig: signal.Signals) -> None:
-        killed.append((pgid, sig))
+    def _kill(pid: int, sig: signal.Signals) -> None:
+        if sig not in (signal.SIGSTOP, signal.SIGCONT):
+            killed.append((pid, sig))
 
-    monkeypatch.setattr(registry.os, "killpg", _killpg)
+    monkeypatch.setattr(registry.os, "kill", _kill)
+    monkeypatch.setattr(registry.psutil, "process_iter", list)
     monkeypatch.setattr(
-        registry, "process_alive", lambda pid: pid + 333 not in {pgid for pgid, _ in killed}
+        registry, "process_alive", lambda pid: pid not in {other for other, _ in killed}
     )
+    # An entry without a recorded identity says nothing about reading one now.
+    if identity(123) is None:
+        monkeypatch.setattr(registry, "_process_start_identity", lambda pid: f"now:{pid}")
 
 
 def _registry_payload(path: Path) -> list[dict[str, object]]:
@@ -82,6 +86,8 @@ def test_registry_add_remove_round_trip(tmp_path: Path) -> None:
             "runner_id": None,
             "owner_pid": os.getpid(),
             "owner_start_identity": None,
+            "codex_home": None,
+            "members": {},
         }
     ]
 
@@ -111,7 +117,7 @@ def test_reconciliation_reaps_alive_tagged_process(tmp_path: Path, monkeypatch) 
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
-    assert killed == [(456, signal.SIGTERM)]
+    assert killed == [(123, signal.SIGKILL)]
     assert _registry_payload(path) == []
 
 
@@ -156,7 +162,7 @@ def test_reconciliation_uses_process_start_identity_after_argv0_is_lost(
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
-    assert killed == [(456, signal.SIGTERM)]
+    assert killed == [(123, signal.SIGKILL)]
     assert _registry_payload(path) == []
 
 
@@ -196,10 +202,10 @@ def test_reconciliation_retains_alive_process_when_identity_is_unreadable(
         owner_lock_path=None,
         registry_path=path,
     )
-    monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: None)
-    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: True)
     killed: list[tuple[int, signal.Signals]] = []
     _exit_on_signal(monkeypatch, killed)
+    monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: None)
+    monkeypatch.setattr(registry, "_pid_alive", lambda _pid: True)
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
@@ -207,8 +213,8 @@ def test_reconciliation_retains_alive_process_when_identity_is_unreadable(
     assert _registry_payload(path)[0]["process_start_identity"] == "linux:boot:123"
 
 
-def test_reconciliation_retains_process_when_pgid_changed(tmp_path: Path, monkeypatch) -> None:
-    """A matching PID is not signaled through a stale process-group id."""
+def test_reconciliation_never_signals_a_stale_process_group(tmp_path: Path, monkeypatch) -> None:
+    """The group id may name other processes by now; only identified ones are signalled."""
     path = tmp_path / "registry.json"
     monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: "linux:boot:123")
     registry.register_codex_native_process(
@@ -218,14 +224,16 @@ def test_reconciliation_retains_process_when_pgid_changed(tmp_path: Path, monkey
         owner_lock_path=None,
         registry_path=path,
     )
-    monkeypatch.setattr(registry, "_process_group_matches_entry", lambda _entry: False)
+    groups: list[int] = []
+    monkeypatch.setattr(registry.os, "killpg", lambda pgid, _sig: groups.append(pgid))
     killed: list[tuple[int, signal.Signals]] = []
     _exit_on_signal(monkeypatch, killed)
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
-    assert killed == []
-    assert _registry_payload(path)[0]["pgid"] == 456
+    assert groups == []
+    assert killed == [(123, signal.SIGKILL)]
+    assert _registry_payload(path) == []
 
 
 def test_reconciliation_reaps_real_process_after_argv0_marker_is_lost(
@@ -233,11 +241,6 @@ def test_reconciliation_reaps_real_process_after_argv0_marker_is_lost(
 ) -> None:
     """Kernel identity reaps a live process whose command line has no tag."""
     monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
-    monkeypatch.setattr(
-        registry,
-        "_process_group_matches_entry",
-        _REAL_PROCESS_GROUP_MATCHES_ENTRY,
-    )
     path = tmp_path / "registry.json"
     sleeper = "import time; time.sleep(300)"
     wrapper = (
@@ -335,9 +338,6 @@ def test_reconciliation_reaps_crash_leftover_model_probe_app_server(
     """A fresh Host reaps the model-probe app-server a crashed Host left behind."""
     monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
-    monkeypatch.setattr(
-        registry, "_process_group_matches_entry", _REAL_PROCESS_GROUP_MATCHES_ENTRY
-    )
     registry_path = registry.codex_native_process_registry_path()
     probe_home = tmp_path / "codex-model-probe"
     probe_home.mkdir()
@@ -450,6 +450,8 @@ def test_reconciliation_skips_live_sibling_when_owner_lock_is_held(
             "runner_id": None,
             "owner_pid": os.getpid(),
             "owner_start_identity": None,
+            "codex_home": None,
+            "members": {},
         }
     ]
 
@@ -477,7 +479,7 @@ def test_reconciliation_reaps_when_owner_lock_is_not_held(tmp_path: Path, monkey
 
     registry.reconcile_codex_native_process_registry(registry_path=path)
 
-    assert killed == [(456, signal.SIGTERM)]
+    assert killed == [(123, signal.SIGKILL)]
     assert _registry_payload(path) == []
 
 
@@ -686,12 +688,9 @@ def test_live_app_server_listing_unavailable_reads_unknown(monkeypatch, tmp_path
 @pytest.fixture
 def real_identities(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry, "_process_start_identity", _REAL_PROCESS_START_IDENTITY)
-    monkeypatch.setattr(
-        registry, "_process_group_matches_entry", _REAL_PROCESS_GROUP_MATCHES_ENTRY
-    )
 
 
-# Counts every SIGTERM and keeps running, as Codex does while it drains a turn.
+# A command that counts every SIGTERM and keeps running.
 _DRAINING = (
     "import signal, sys, time\n"
     "signal.signal(signal.SIGTERM, lambda *_: open(sys.argv[1], 'a').write('T'))\n"
@@ -701,33 +700,43 @@ _DRAINING = (
 )
 
 
+_RUNS_DRAINING = (
+    "import subprocess, sys, time\n"
+    "command = subprocess.Popen([sys.executable, '-c', *sys.argv[1:]], start_new_session=True)\n"
+    "print(command.pid, flush=True); time.sleep(60)\n"
+)
+
+
 @pytest.fixture
 def draining(tmp_path: Path, real_identities: None):
-    """A registered process that outlives SIGTERM, whose launcher is gone."""
+    """A registered Codex whose launcher is gone and whose command outlives SIGTERM."""
     signals = tmp_path / "signals"
     signals.touch()
     proc = subprocess.Popen(
-        [sys.executable, "-c", _DRAINING, str(signals)],
+        [sys.executable, "-c", _RUNS_DRAINING, _DRAINING, str(signals)],
         stdout=subprocess.PIPE,
         start_new_session=True,
     )
     assert proc.stdout is not None
-    proc.stdout.readline()
+    lines = {proc.stdout.readline().strip(), proc.stdout.readline().strip()}
+    (command,) = (int(line) for line in lines if line != b"up")
     path = tmp_path / "registry.json"
     registry.register_codex_native_process(
         pid=proc.pid, pgid=proc.pid, session_tag="t", owner_lock_path=None, registry_path=path
     )
-    yield proc, path, signals
+    yield proc, command, path, signals
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(command, signal.SIGKILL)
     proc.kill()
     proc.wait(timeout=5)
     proc.stdout.close()
 
 
 @pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
-def test_draining_codex_is_ended_once_and_only_then_forgotten(
+def test_draining_command_is_ended_once_and_only_then_forgotten(
     draining, monkeypatch, concurrent: bool
 ) -> None:
-    proc, path, signals = draining
+    proc, command, path, signals = draining
     monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.5)
     passes = [
         threading.Thread(
@@ -747,24 +756,25 @@ def test_draining_codex_is_ended_once_and_only_then_forgotten(
     for one in passes:
         one.join(timeout=10)
     assert proc.wait(timeout=5) == -signal.SIGKILL
+    assert not registry.process_alive(command)
     assert signals.read_text() == "T"
     assert _registry_payload(path) == []
 
 
 def test_pid_reused_during_the_grace_is_not_killed(draining, monkeypatch) -> None:
-    proc, path, signals = draining
+    _codex, command, path, signals = draining
     monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.2)
-    send = registry._signal_process_group
+    send = registry._signal
 
-    def _then_reuse_pid(entry, number):
-        sent = send(entry, number)
-        monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: "someone-else")
-        return sent
+    def _then_reuse_pid(members, number):
+        send(members, number)
+        if number == signal.SIGCONT:
+            monkeypatch.setattr(registry, "_process_start_identity", lambda _pid: "someone-else")
 
-    monkeypatch.setattr(registry, "_signal_process_group", _then_reuse_pid)
+    monkeypatch.setattr(registry, "_signal", _then_reuse_pid)
     registry.reconcile_codex_native_process_registry(registry_path=path)
     poll_until_text(signals, "T")
-    assert proc.poll() is None
+    assert registry.process_alive(command)
     assert _registry_payload(path) == []
 
 
@@ -901,3 +911,117 @@ def test_imprecise_identity_of_an_older_release_never_proves_an_exit(
     # Confirmed means it may be stopped; unconfirmed means it is left alone.
     assert (sleeper.poll() is not None) is matches
     assert registry.codex_native_processes_ended("runner", registry_path=path) is matches
+
+
+# A Codex that runs one command in a session of its own and one ignoring SIGTERM in its
+# own group, then says which processes these are.
+_BUSY_CODEX = """
+import subprocess, sys, time
+own = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
+deaf = subprocess.Popen([sys.executable, "-c",
+    "import signal, time; signal.signal(15, signal.SIG_IGN);"
+    "print(1, flush=True); time.sleep(300)"],
+    stdout=subprocess.PIPE)
+deaf.stdout.readline()
+print(own.pid, deaf.pid, flush=True)
+time.sleep(300)
+"""
+
+
+@pytest.fixture
+def busy_codex(
+    tmp_path: Path, real_identities: None
+) -> Iterator[tuple[subprocess.Popen[str], list[int], Path]]:
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _BUSY_CODEX],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        env={**os.environ, "CODEX_HOME": str(home)},
+    )
+    assert proc.stdout is not None
+    children = [int(pid) for pid in proc.stdout.readline().split()]
+    try:
+        yield proc, children, home
+    finally:
+        for pid in (proc.pid, *children):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        proc.wait()
+
+
+def _of_a_dead_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    identity = registry._process_start_identity(gone.pid) or "start:0.0"
+    gone.wait()
+    monkeypatch.setattr(
+        registry,
+        "_launcher_identity",
+        lambda: {"runner_id": "r1", "owner_pid": gone.pid, "owner_start_identity": identity},
+    )
+
+
+@pytest.mark.parametrize("codex_first", [False, True])
+def test_reconcile_ends_the_commands_codex_was_running(
+    busy_codex: tuple[subprocess.Popen[str], list[int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    codex_first: bool,
+) -> None:
+    proc, children, home = busy_codex
+    path = tmp_path / "registry.json"
+    _of_a_dead_runner(monkeypatch)
+    monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.5)
+    registry.register_codex_native_process(
+        pid=proc.pid,
+        pgid=proc.pid,
+        session_tag="t",
+        owner_lock_path=None,
+        codex_home=home,
+        registry_path=path,
+    )
+    if codex_first:
+        proc.kill()
+        proc.wait()
+        if not registry.IS_LINUX:
+            # macOS does not show the environment of /bin/sleep: a known limit.
+            children = children[1:]
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert not any(map(registry.process_alive, (proc.pid, *children)))
+    assert registry.codex_native_processes_ended("r1", registry_path=path)
+    assert json.loads(path.read_text()) == []
+
+
+def test_interrupted_cleanup_still_knows_the_commands(
+    busy_codex: tuple[subprocess.Popen[str], list[int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The host can die after it killed Codex and before the commands ended."""
+    proc, children, _home = busy_codex
+    path = tmp_path / "registry.json"
+    _of_a_dead_runner(monkeypatch)
+    registry.register_codex_native_process(
+        pid=proc.pid, pgid=proc.pid, session_tag="t", owner_lock_path=None, registry_path=path
+    )
+    monkeypatch.setattr(registry, "_REAP_GRACE_S", 0.0)
+    real_freeze, calls = registry._freeze, []
+
+    def freeze(entry: registry.CodexNativeProcessEntry) -> dict[int, str]:
+        calls.append(entry)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real_freeze(entry)
+
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(registry, "_freeze", freeze)
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+    proc.wait()
+    assert registry.process_alive(children[1])
+    assert not registry.codex_native_processes_ended("r1", registry_path=path)
+    registry.reconcile_codex_native_process_registry(registry_path=path)
+    assert not any(map(registry.process_alive, children))
+    assert registry.codex_native_processes_ended("r1", registry_path=path)

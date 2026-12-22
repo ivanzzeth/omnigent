@@ -1818,7 +1818,11 @@ async def _start_codex_model_discovery_process(
     # an entry the next reconcile can reap.
     owner_lock = acquire_codex_native_process_owner_lock()
     try:
-        await asyncio.to_thread(announce_codex_native_process, session_tag=registry_tag)
+        await asyncio.to_thread(
+            announce_codex_native_process,
+            session_tag=registry_tag,
+            codex_home=env.get("CODEX_HOME"),
+        )
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
@@ -1840,6 +1844,7 @@ async def _start_codex_model_discovery_process(
             pgid=_process_group_id(process),
             session_tag=registry_tag,
             owner_lock_path=owner_lock.path,
+            codex_home=env.get("CODEX_HOME"),
         )
     assert process.stderr is not None
     stderr_tail = asyncio.create_task(
@@ -2765,7 +2770,9 @@ class CodexNativeAppServer:
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
             await asyncio.to_thread(
-                announce_codex_native_process, session_tag=self.process_registry_tag
+                announce_codex_native_process,
+                session_tag=self.process_registry_tag,
+                codex_home=self.codex_home,
             )
             self.proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -2804,6 +2811,7 @@ class CodexNativeAppServer:
                 pgid=_process_group_id(self.proc),
                 session_tag=self.process_registry_tag,
                 owner_lock_path=self.process_owner_lock.path,
+                codex_home=self.codex_home,
             )
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(

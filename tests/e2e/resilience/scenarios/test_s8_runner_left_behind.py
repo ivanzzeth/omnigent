@@ -1,8 +1,8 @@
 """S8: an execution ends without its runner's own cleanup, and the session goes on.
 
 The real host, runner and Codex run on this machine. However the runner went away,
-the host may call the execution ended only once Codex is gone too, must get there by
-itself, and the same session must then take the next message.
+the host may call the execution ended only once Codex and its commands are gone too, must
+get there by itself, and the same session must then take the next message.
 """
 
 from __future__ import annotations
@@ -22,9 +22,12 @@ import pytest
 
 from omnigent.host import service as host_service
 from omnigent.inner._proc import process_alive
+from tests.e2e.resilience.lab import driver as lab_driver
 from tests.e2e.resilience.lab.driver import SessionDriver
 from tests.e2e.resilience.lab.lab import Lab, wait_for
 
+# A sandbox would end a command with Codex, so it would hide one that is left running.
+_UNSANDBOXED = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
 _STATUS = """
 import sys
 from omnigent.host.paths import _local_data_dir
@@ -33,6 +36,19 @@ print(RunnerLaunchRecords(_local_data_dir() / "runner-launches" / sys.argv[1]).s
 """
 # launchd kills a job this long after asking it to stop, unless its plist says otherwise.
 _LAUNCHD_EXIT_TIMEOUT_S = 20.0
+
+
+@pytest.fixture(autouse=True)
+def _one_long_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lab splits a long tool turn into short commands, which would end by themselves."""
+    monkeypatch.setattr(lab_driver, "_CODEX_STEP_S", 1000.0)
+
+
+def _started_by(codex: int) -> list[int]:
+    """Codex's processes, among them the command the turn is running."""
+    found = psutil.Process(codex).children(recursive=True)
+    assert "sleep" in {process.name() for process in found}
+    return [codex, *(process.pid for process in found)]
 
 
 def _stop_session(lab: Lab, session_id: str) -> bool | None:
@@ -67,7 +83,8 @@ def test_s8_session_continues_after_its_runner_ended(
     lab_factory: Callable[..., Lab], ended_by: str
 ) -> None:
     lab = lab_factory()
-    driver = SessionDriver.create(lab, "codex")
+    session = lab.create_session("codex", launch_args=_UNSANDBOXED)
+    driver = SessionDriver(lab, session, "codex")
     first = driver.round_trip()
     driver.start_tool_turn(300)
     (runner,) = lab.runner_processes()
@@ -75,6 +92,7 @@ def test_s8_session_continues_after_its_runner_ended(
     (entry,) = json.loads(registry.read_text())
     codex, runner_id = entry["pid"], entry["runner_id"]
     assert process_alive(codex) and entry["owner_pid"] == runner.pid
+    started = _started_by(codex)
     assert _recorded_status(lab, runner_id) == "alive"
     assert lab._host is not None and lab._host.pid is not None
     host = psutil.Process(lab._host.pid)
@@ -101,7 +119,7 @@ def test_s8_session_continues_after_its_runner_ended(
         if ended_by == "client_restarted":
             # The runner notices and cleans up by itself, outside the client's group.
             wait_for(
-                lambda: None if any(map(process_alive, (runner.pid, codex))) else True,
+                lambda: None if any(map(process_alive, (runner.pid, *started))) else True,
                 timeout=_LAUNCHD_EXIT_TIMEOUT_S,
                 what="everything the client started to exit",
             )
@@ -121,7 +139,7 @@ def test_s8_session_continues_after_its_runner_ended(
     def ended() -> bool | None:
         status = _recorded_status(lab, runner_id)
         assert status in {"alive", "leftover", "dead"}, status
-        assert status != "dead" or not process_alive(codex), "still running"
+        assert status != "dead" or not any(map(process_alive, started)), "still running"
         return True if status == "dead" else None
 
     wait_for(ended, timeout=60, what="the host to prove the execution ended")
@@ -235,7 +253,8 @@ def test_s8_session_continues_after_its_service_ended(
 ) -> None:
     """A service manager also ends processes the client left, which may cut its cleanup short."""
     lab, service = service_lab
-    driver = SessionDriver.create(lab, "codex")
+    session = lab.create_session("codex", launch_args=_UNSANDBOXED)
+    driver = SessionDriver(lab, session, "codex")
     first = driver.round_trip()
     driver.start_tool_turn(300)
     registry = lab.root / "data" / "codex-native" / "process-registry.json"
@@ -243,6 +262,7 @@ def test_s8_session_continues_after_its_service_ended(
     codex, runner, runner_id = entry["pid"], entry["owner_pid"], entry["runner_id"]
     client = service.pid
     assert client is not None
+    started = _started_by(codex)
     assert all(map(process_alive, (client, runner, codex)))
 
     began = time.monotonic()
@@ -250,7 +270,7 @@ def test_s8_session_continues_after_its_service_ended(
         service.stop()
         print(f"stop returned: {time.monotonic() - began:.1f}s")
         wait_for(
-            lambda: None if any(map(process_alive, (client, runner, codex))) else True,
+            lambda: None if any(map(process_alive, (client, runner, *started))) else True,
             timeout=_LAUNCHD_EXIT_TIMEOUT_S,
             what="everything the service started to exit",
         )
@@ -265,7 +285,7 @@ def test_s8_session_continues_after_its_service_ended(
     def ended() -> bool | None:
         status = _recorded_status(lab, runner_id)
         assert status in {"alive", "leftover", "dead"}, status
-        assert status != "dead" or not process_alive(codex), "still running"
+        assert status != "dead" or not any(map(process_alive, started)), "still running"
         return True if status == "dead" else None
 
     wait_for(ended, timeout=90, what="the client to prove the execution ended")
