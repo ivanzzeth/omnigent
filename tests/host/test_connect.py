@@ -5255,6 +5255,37 @@ def test_cleanup_runners_terminates_all(tmp_path: Path) -> None:
     assert host._runners == {}
 
 
+def test_cleanup_runners_does_not_kill_a_runner_still_closing_terminals(tmp_path: Path) -> None:
+    """Runners share one budget long enough for a native CLI to exit first."""
+
+    class ClosingRunner:
+        pid = 1
+        killed = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float) -> int:
+            if timeout < 8.0:
+                raise subprocess.TimeoutExpired("runner", timeout)
+            return 0
+
+    host = _make_host_process()
+    procs = [ClosingRunner(), ClosingRunner()]
+    for index, proc in enumerate(procs):
+        host._runners[f"runner_{index}"] = _RunnerHandle(proc=proc, log_path=tmp_path / "r.log")
+
+    host._cleanup_runners()
+
+    assert [proc.killed for proc in procs] == [False, False]
+
+
 def test_reap_orphans_reaps_orphaned_children(tmp_path: Path) -> None:
     """Regression for #1782: orphaned children are reaped, not leaked.
 

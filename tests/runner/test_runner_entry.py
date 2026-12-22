@@ -2794,6 +2794,33 @@ def test_run_parent_death_killer_requests_shutdown_then_hard_exits() -> None:
     assert exit_calls == [0]
 
 
+def test_parent_death_leaves_time_to_close_terminals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default budget outlasts a native CLI that takes seconds to exit.
+
+    Terminals close after the CLI. A hard exit before that leaves them, and the
+    agent inside, running until the next host start.
+    """
+    clock = 0.0
+    teardown_s = 8.0  # A native server's own close bound plus the terminal after it.
+
+    class ProcessGone(BaseException):
+        """The runner exited normally, taking its watchdog thread with it."""
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        clock += seconds
+        if clock >= teardown_s:
+            raise ProcessGone
+
+    monkeypatch.setattr("omnigent.runner._entry.time.sleep", sleep)
+    hard_exits: list[int] = []
+
+    with pytest.raises(ProcessGone):
+        _run_parent_death_killer(os.getppid() + 100000, lambda: None, exit_fn=hard_exits.append)
+
+    assert hard_exits == []
+
+
 def test_run_parent_death_killer_stands_down_when_adopted() -> None:
     """An adopted runner survives the launcher's exit instead of dying.
 

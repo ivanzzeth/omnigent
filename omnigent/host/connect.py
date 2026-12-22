@@ -965,6 +965,10 @@ _RETRYABLE_UPGRADE_STATUSES: frozenset[int] = frozenset({408, 429})
 # kills a live host with running sessions.
 _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 
+# Total time the runners get to close their terminals and native servers when the
+# host exits on its own, before they are killed.
+_RUNNERS_SHUTDOWN_TIMEOUT_S = 20.0
+
 # Max chars of a rejected-upgrade response body surfaced in the operator-facing
 # error. The server's own refusals (_refuse_upgrade) are short plain text, but
 # an edge/proxy can answer with a multi-KB HTML error page; cap it so a legit
@@ -5781,9 +5785,11 @@ class HostProcess:
             if handle.proc.poll() is None:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
                 handle.proc.terminate()
+        # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
+        deadline = time.monotonic() + _RUNNERS_SHUTDOWN_TIMEOUT_S
         for handle in self._runners.values():
             try:
-                handle.proc.wait(timeout=5.0)
+                handle.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
         for runner_id, handle in self._runners.items():
