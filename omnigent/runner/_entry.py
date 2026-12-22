@@ -502,6 +502,20 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                 yield request
 
 
+def _is_insufficient_scope(response: httpx.Response) -> bool:
+    """Return ``True`` when the server says the bearer is valid but not allowed here.
+
+    RFC 6750 section 3.1 separates this from an invalid bearer. A cancelled run
+    may still report its usage but cannot mint again, so discarding a credential
+    the server accepts would lose that last report.
+
+    :param response: The httpx response to classify.
+    :returns: ``True`` for a Bearer ``insufficient_scope`` challenge.
+    """
+    scheme, _, params = response.headers.get("www-authenticate", "").partition(" ")
+    return scheme.lower() == "bearer" and 'error="insufficient_scope"' in params
+
+
 def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     """Return ``True`` when ``response`` is a re-auth signal.
 
@@ -520,6 +534,8 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     :returns: ``True`` when the response indicates the request should
         be retried with a fresh token, ``False`` otherwise.
     """
+    if response.status_code == 403 and _is_insufficient_scope(response):
+        return False
     if response.status_code in (401, 403):
         # Databricks Apps returns 403 "Invalid Token" for an expired bearer
         # in addition to the 302→/oidc/ bounce; treat both as re-auth signals.
