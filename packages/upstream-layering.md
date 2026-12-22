@@ -58,6 +58,15 @@ without a composition-layer policy continue to return `None`. This transport is
 not a credential or a live-authority check; consuming it for launch still requires
 an authorized, persisted server binding and the native launch fences.
 
+Machine onboarding touches the original Host and Runner lifecycle:
+
+| Files | Purpose | Compatibility evidence |
+| --- | --- | --- |
+| `host/connect.py` (refused upgrade) | HTTP 410 with code `host_connection_ended` is the service's explicit end of one connection, so a connected Host stops; 401, 403, network errors and 5xx keep their original retry | Host reconnect tests cover both sides; the client CLI prints its own text, never the service body |
+| `host/connect.py` (owner root) | With an explicit owner root, `host.stat` and launch refuse a path that enters the root and links outside it; without a root nothing changes | Real symlinks, an aliased root, unrelated paths and a directory replaced after validation |
+| `host/connect.py`, `runner/identity.py`, `runner/workspace.py` and its callers (approved directory) | Terminals, harnesses, tools and preparation start after the launch check, so each takes its directory from one function that compares it with the one approved then; without an owner root nothing changes | Every caller with a directory replaced after launch, other workspaces and no root |
+| `runner/_entry.py`, `host/connect.py` (shutdown budget) | A Host exit leaves runners enough time to close their own terminals and native servers before the hard exit | Watchdog and runner cleanup tests with a slow teardown |
+
 The table records why a patch exists; it is not permission to grow that patch.
 Prefer an existing store factory, provider or callback before editing another
 upstream file. If a new seam is necessary, keep it generic, preserve the old
@@ -133,7 +142,11 @@ entries using the existing TTL cache dependency. `host/connect.py` records handl
 at stop, supersession, watcher retirement and cleanup, and invalidates them on a
 new launch. Status and worktree release share the original physical-exit check:
 Popen poll or zygote captured-process observation, never a new PID lookup. A stop
-ACK alone is not proof. Missing, evicted or post-restart records are unknown.
+ACK alone is not proof, and a killed runner is unknown because its harness may have
+outlived it. `RunnerLaunchRecords` keeps each launch identity on disk so an evicted
+handle or a restarted Host can still prove an exit; a forced stop is recorded there
+before the signal is sent and cleared only when the runner ended by itself. A reboot
+of the same machine proves the exit either way. Missing records are unknown.
 There is no new wire field, persistent execution ledger or upstream baseline.
 
 On upstream updates, rerun `tests/host/test_runner_exit.py`, the stop/status,

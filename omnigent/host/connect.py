@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, SupportsIndex, SupportsInt, TypeVar, cast
+from urllib.parse import quote
 
 import click
 import httpx
@@ -168,8 +169,10 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
+from omnigent.host.paths import _local_data_dir
 from omnigent.host.runner_exit import (
     RunnerExitRecords,
+    RunnerLaunchRecords,
     runner_exit_confirmed,
     runner_exit_status,
     runner_was_killed,
@@ -239,6 +242,7 @@ from omnigent.runner.identity import (
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
+    RUNNER_WORKSPACE_TARGET_ENV_VAR,
     runner_sign_in_is_pending,
     token_bound_runner_id,
 )
@@ -975,11 +979,65 @@ _RETRYABLE_UPGRADE_STATUSES: frozenset[int] = frozenset({408, 429})
 # kills a live host with running sessions.
 _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 
+# Total time the runners get to close their terminals and native servers when the
+# host exits on its own, before they are killed.
+_RUNNERS_SHUTDOWN_TIMEOUT_S = 20.0
+
 # Max chars of a rejected-upgrade response body surfaced in the operator-facing
 # error. The server's own refusals (_refuse_upgrade) are short plain text, but
 # an edge/proxy can answer with a multi-KB HTML error page; cap it so a legit
 # refusal reason stays readable and a stray HTML blob can't flood the terminal.
 _UPGRADE_BODY_MAX_CHARS = 300
+
+
+# The service's own statement that this host's connection is over for good.
+_HOST_CONNECTION_ENDED_CODE = "host_connection_ended"
+
+
+def _refusal_code(body: bytes) -> str | None:
+    """Return the service's machine-readable ``code`` from a refused upgrade, if any."""
+    try:
+        refusal = json.loads(body)
+    except ValueError:
+        return None
+    code = refusal.get("code") if isinstance(refusal, dict) else None
+    return code if isinstance(code, str) else None
+
+
+_WORKSPACE_LEAVES_ROOT = "path links outside this machine's workspace root"
+
+
+def _is_inside(root: Path, path: Path) -> bool:
+    """Whether *path* or one of its parents is the directory *root*.
+
+    Directories are compared by identity: one volume can accept several spellings
+    of the same name, for example another case or Unicode form on macOS.
+    """
+    try:
+        expected = os.stat(root)
+    except OSError:
+        return False
+    for parent in (path, *path.parents):
+        try:
+            if os.path.samestat(os.stat(parent), expected):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _leaves_repository_root(root: Path | None, path: str) -> bool:
+    """Whether *path* goes through the owner's root but links to somewhere outside it.
+
+    An alias of the root itself (such as macOS ``/tmp``) counts as the root. A path
+    that never enters the root is a separate choice this check does not restrict.
+
+    :param root: Resolved local-owner root, or ``None`` when none was chosen.
+    :param path: Absolute path on this machine, e.g. ``"/srv/work/project"``.
+    """
+    if root is None:
+        return False
+    return _is_inside(root, Path(path)) and not _is_inside(root, Path(os.path.realpath(path)))
 
 
 class HostConnectError(Exception):
@@ -997,7 +1055,14 @@ class HostConnectError(Exception):
 
     The message is the full, user-facing explanation including the
     suggested fix; it is printed verbatim by :func:`run_host_process`.
+
+    :param status: HTTP status of the refusal when the server answered, e.g.
+        ``410``; lets callers that must not print server text pick their own.
     """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _build_runner_env(
@@ -1398,6 +1463,10 @@ class HostProcess:
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
         self._runner_exits: RunnerExitRecords[_RunnerHandle] = RunnerExitRecords()
+        self._runner_launches = RunnerLaunchRecords(
+            _local_data_dir() / "runner-launches" / quote(identity.host_id, safe="")
+        )
+        self._runner_launches.prune()
         self._worktree_leases: dict[int, WorktreeLease] = {}
         from omnigent.onboarding.provider_config import load_config
 
@@ -1869,6 +1938,10 @@ class HostProcess:
         body = " ".join(raw_body.decode("utf-8", "replace").split())
         if len(body) > _UPGRADE_BODY_MAX_CHARS:
             body = body[:_UPGRADE_BODY_MAX_CHARS] + "…"
+        if exc.response.status_code == 410 and (
+            _refusal_code(raw_body) != _HOST_CONNECTION_ENDED_CODE
+        ):
+            return None
         return self._classify_http_status(exc.response.status_code, body)
 
     def _classify_http_status(self, status: int, body: str = "") -> HostConnectError | None:
@@ -1974,6 +2047,15 @@ class HostProcess:
                 f"`{cli_invocation()} host reset-id` to mint a fresh host id "
                 "for this machine and retry, or ask an administrator to "
                 "remove the existing host registration. " + self._login_fix_hint()
+            )
+        if status == 410:
+            # The caller has matched the service's own code, which a proxy in
+            # front of it cannot produce; a connected host stops too.
+            return HostConnectError(
+                "Connection ended (HTTP 410): this host's connection was revoked or "
+                "has expired. Retrying will not help; ask the organization for a new "
+                "claim code and enroll again.",
+                status=status,
             )
         # Any other permanent 4xx (e.g. a 400 for a malformed host id, or an
         # edge/proxy rejection): the server's own body is the authoritative
@@ -2130,6 +2212,11 @@ class HostProcess:
                     harness=frame.harness,
                 ),
             )
+            # Again at launch: a directory may have become a link since the create.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, frame.workspace
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
             try:
                 lease = acquire_workspace(
                     self._repository_root, self._identity.host_id, frame.workspace
@@ -2319,6 +2406,28 @@ class HostProcess:
         # The connected Host owns identity; caller passthrough cannot replace it.
         env[HOST_ID_ENV_VAR] = self._identity.host_id
         env[HOST_NAME_ENV_VAR] = self._identity.name
+        env.pop(RUNNER_WORKSPACE_TARGET_ENV_VAR, None)
+        if self._repository_root is not None:
+            target = await asyncio.to_thread(os.path.realpath, workspace)
+            # Read the target first: a swap in between is then refused right here.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, str(workspace)
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
+            env[RUNNER_WORKSPACE_TARGET_ENV_VAR] = target
+            if not await asyncio.to_thread(_is_inside, self._repository_root, Path(target)):
+                _logger.warning(
+                    "Launching session %r in %r, outside the workspace root %r",
+                    frame.session_id or "<unknown>",
+                    target,
+                    str(self._repository_root),
+                )
+                print(
+                    "  ! Session runs outside the workspace root\n"
+                    f"    workspace: {target!r}\n"
+                    f"    workspace root: {str(self._repository_root)!r}",
+                    flush=True,
+                )
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -2363,10 +2472,15 @@ class HostProcess:
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
         self._invalidate_runner_exit(runner_id)
+
+        def spawn_and_record() -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
+            self._runner_launches.discard(runner_id)
+            spawned, output = self._spawn_runner_proc(env, _session_slug, workspace)
+            self._runner_launches.remember(runner_id, spawned.pid)
+            return spawned, output
+
         with self._host_subprocess_op():
-            spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
-            )
+            spawn = asyncio.ensure_future(asyncio.to_thread(spawn_and_record))
             try:
                 proc, log_path = await asyncio.shield(spawn)
                 # A runner now exists and may connect on its own.
@@ -2699,7 +2813,7 @@ class HostProcess:
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        await self._stop_runner_and_trigger(handle.proc, "runner_stopped", frame.runner_id)
         _logger.info("Stopped runner %s", frame.runner_id)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
@@ -2731,7 +2845,7 @@ class HostProcess:
 
         async def _stop_and_log() -> None:
             try:
-                await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
+                await self._stop_runner_and_trigger(handle.proc, "runner_superseded", runner_id)
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -2754,9 +2868,20 @@ class HostProcess:
         self,
         proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
         reason: str,
+        runner_id: str | None = None,
     ) -> None:
         """Finish runner termination before triggering host maintenance."""
-        stop_task = asyncio.create_task(asyncio.to_thread(self._stop_runner_proc, proc))
+
+        def stop() -> None:
+            if runner_id is None:
+                self._stop_runner_proc(proc)
+                return
+            # Recorded first: this Host may itself end before the runner does.
+            self._runner_launches.mark_killed(runner_id, proc.pid, True)
+            self._stop_runner_proc(proc)
+            self._record_clean_exit(runner_id, proc)
+
+        stop_task = asyncio.create_task(asyncio.to_thread(stop))
         try:
             await asyncio.shield(stop_task)
         except asyncio.CancelledError:
@@ -2767,6 +2892,13 @@ class HostProcess:
             if stop_task.done():
                 self._release_worktree_lease(proc)
                 self._trigger_maintenance(reason)
+
+    def _record_clean_exit(
+        self, runner_id: str, proc: subprocess.Popen[bytes] | ZygoteRunnerProc
+    ) -> None:
+        """Let a runner that ended by itself prove its exit after a Host restart."""
+        if runner_exit_confirmed(proc) and not runner_was_killed(proc):
+            self._runner_launches.mark_killed(runner_id, proc.pid, False)
 
     @staticmethod
     def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
@@ -2825,7 +2957,8 @@ class HostProcess:
         status queries remain independent.
 
         A tracked running process is ``alive`` (booting or serving), an
-        exited original process is ``dead``, including a recently retired handle.
+        exited original process is ``dead``, including a recently retired handle
+        and one whose recorded launch identity is gone after a Host restart.
         A killed one is ``unknown``: its harness may have outlived it.
         Without an original identity or a pending launch it is ``unknown``.
 
@@ -2836,7 +2969,16 @@ class HostProcess:
             # Shield shared completions from a status request's cancellation.
             await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
         handle = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
-        if handle is None or handle.status_superseded:
+        if handle is None:
+            # A restarted Host has no handle but may still prove the exit.
+            exited = await asyncio.to_thread(self._runner_launches.exited, frame.runner_id)
+            relaunched = (
+                frame.runner_id in self._runners
+                or self._runner_exits.get(frame.runner_id) is not None
+                or frame.runner_id in self._pending_runner_launches
+            )
+            status = "dead" if exited and not relaunched else "unknown"
+        elif handle.status_superseded:
             status = "unknown"
         else:
             # Keep process observation off the control loop and use the same
@@ -2903,6 +3045,10 @@ class HostProcess:
             # an intentional termination, not a crash to report.
             return
         self._runners.pop(runner_id)
+        if runner_was_killed(handle.proc):
+            await asyncio.to_thread(
+                self._runner_launches.mark_killed, runner_id, handle.proc.pid, True
+            )
         self._runner_exits.remember(runner_id, handle)
         self._release_worktree_lease(handle.proc)
         self._trigger_maintenance("runner_exited")
@@ -3201,6 +3347,13 @@ class HostProcess:
                 status="failed",
                 exists=False,
                 error=f"realpath failed: {exc.strerror or str(exc)}",
+            )
+        if _leaves_repository_root(self._repository_root, expanded):
+            return HostStatResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                exists=False,
+                error=_WORKSPACE_LEAVES_ROOT,
             )
         from stat import S_ISDIR, S_ISREG
 
@@ -4379,8 +4532,6 @@ class HostProcess:
 
     def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
         """Read the bound session bundle using this host's existing credentials."""
-        from urllib.parse import quote
-
         from omnigent.automations_availability import (
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
@@ -5745,13 +5896,17 @@ class HostProcess:
         for runner_id, handle in self._runners.items():
             if handle.proc.poll() is None:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
+                self._runner_launches.mark_killed(runner_id, handle.proc.pid, True)
                 handle.proc.terminate()
+        # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
+        deadline = time.monotonic() + _RUNNERS_SHUTDOWN_TIMEOUT_S
         for handle in self._runners.values():
             try:
-                handle.proc.wait(timeout=5.0)
+                handle.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
         for runner_id, handle in self._runners.items():
+            self._record_clean_exit(runner_id, handle.proc)
             self._runner_exits.remember(runner_id, handle)
             self._release_worktree_lease(handle.proc)
         self._runners.clear()

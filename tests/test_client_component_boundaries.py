@@ -1,8 +1,11 @@
 """Distribution ownership preserves upstream paths without shipping service implementations."""
 
+import ast
+import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 from packages.component_build import resolve_modules
 from scripts import export_client_protocol
@@ -128,3 +131,83 @@ def test_client_build_does_not_require_product_generated_build_info(monkeypatch)
     )
     runtime = resolve_modules(ROOT / "packages/runtime", ROOT)
     assert "omnigent._build_info" not in runtime
+
+
+def _re2_requirements(manifest):
+    if manifest == "pyproject.toml":
+        lines = tomllib.loads((ROOT / manifest).read_text())["project"]["dependencies"]
+    else:
+        lines = (ROOT / manifest).read_text().splitlines()
+    parsed = map(Requirement, filter(None, lines))
+    return [requirement for requirement in parsed if requirement.name == "google-re2"]
+
+
+@pytest.mark.parametrize("manifest", ["pyproject.toml", "packages/runtime/requirements.txt"])
+@pytest.mark.parametrize(
+    ("sys_platform", "kernel", "release_installable"),
+    [
+        ("darwin", "Darwin Kernel Version 22.6.0: root:xnu-8796", False),  # macOS 13
+        ("darwin", "Darwin Kernel Version 23.6.0: root:xnu-10063", False),  # macOS 14
+        ("darwin", "Darwin Kernel Version 24.0.0: root:xnu-11215", True),  # macOS 15
+        ("linux", "#100-Ubuntu SMP PREEMPT_DYNAMIC Version 22.", True),
+    ],
+)
+def test_install_never_builds_re2_from_source_on_older_macos(
+    manifest, sys_platform, kernel, release_installable
+):
+    """google-re2 1.1.20261208 has no wheel below macOS 15; its sdist needs re2 headers."""
+    environment = {"sys_platform": sys_platform, "platform_version": kernel}
+    constraints = [
+        requirement.specifier
+        for requirement in _re2_requirements(manifest)
+        if requirement.marker is None or requirement.marker.evaluate(environment)
+    ]
+    assert all(spec.contains("1.1.20251105") for spec in constraints)
+    assert all(spec.contains("1.1.20261208") for spec in constraints) is release_installable
+
+
+def test_release_dependencies_never_order_the_kernel_release():
+    """pip parses both sides of ``platform_release < "24"`` as versions.
+
+    A Linux kernel such as ``6.8.0-100-generic`` is not one, so every pip aborts the
+    whole install there, even when another marker clause already excludes Linux.
+    """
+    manifests = [ROOT / "pyproject.toml", *(ROOT / "packages").glob("*/requirements.txt")]
+    assert len(manifests) > 1
+    for manifest in manifests:
+        declared = [
+            line
+            for line in manifest.read_text().splitlines()
+            if "platform_release" in line and not line.lstrip().startswith("#")
+        ]
+        assert not declared, manifest
+
+
+def _imported_on_load(source: Path) -> set[str]:
+    """Omnigent modules a file needs as soon as it is imported."""
+    found: set[str] = set()
+    pending: list[ast.AST] = list(ast.parse(source.read_text()).body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module)
+            found.update(f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.If) and "TYPE_CHECKING" not in ast.unparse(node.test):
+            pending += [*node.body, *node.orelse]
+    return {name for name in found if name.startswith("omnigent.")}
+
+
+def test_installed_client_has_every_module_it_imports_on_load() -> None:
+    """A new module missing from the lists breaks only the installed wheels, at launch."""
+    shipped = resolve_modules(ROOT / "packages/runtime", ROOT) | resolve_modules(
+        ROOT / "packages/protocol", ROOT
+    )
+    missing = {
+        (name, needed)
+        for name in shipped
+        for needed in _imported_on_load(ROOT / (name.replace(".", "/") + ".py"))
+        if (ROOT / (needed.replace(".", "/") + ".py")).is_file() and needed not in shipped
+    }
+    assert missing == set()

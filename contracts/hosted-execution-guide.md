@@ -11,8 +11,10 @@ A consuming application's backend uses its registered confidential integration
 credential to reserve an immutable plan with
 `PUT /org/v2/orgs/{org}/executions/{execution}/attempts/{generation}`.
 The [public contract](hosted-integration-v2.openapi.json) defines this operation.
-The plan selects the connection/revision, opaque actor/context, existing absolute
-workspace, native executor/provider reference, exact bundle SHA256 and tool policy.
+The plan selects the connection/revision, opaque actor/context, source, native
+executor/provider reference, exact bundle SHA256 and tool policy. A source is an
+existing absolute workspace, a Host-owned directory without a repository, or a
+managed repository at one frozen commit.
 
 The backend's source authority must bind its original execution authorization to
 the returned digest, execution/generation and actor. Its backend exchanges that
@@ -22,8 +24,7 @@ SDK caller. Do not put the integration secret, source proof, or machine tunnel
 credential in the SDK example's environment. A human session cannot substitute
 for this execution authorization.
 
-The current slice starts a single root task in an existing workspace, without
-repository preparation. For `codex-native`, a nonempty required-tool policy
+The current slice starts a single root task. For `codex-native`, a nonempty required-tool policy
 requires `inherit: false`, no overlap between allowed and conflicting local
 servers, and both Host and Runner advertising `native_mcp_startup_v1`. Other
 harness/policy combinations and older clients fail closed. For example:
@@ -43,7 +44,48 @@ add an MCP executor to Hosted or the SDK: the native harness still calls tools.
 The empty declaration `{"inherit": false, "allow": []}` remains supported.
 Existing native and
 compatibility operations retain their separate entrypoints; this slice does not
-migrate consuming-product workflows, existing sessions, or repository preparation.
+migrate consuming-product workflows or existing sessions.
+
+## Prepare a Host-owned directory
+
+An `existing_workspace` plan needs no preparation. For `no_source` and
+`managed_repository`, first call the attempt's `preparation` operation with its
+execution access token, an empty body and no query:
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $OMNIGENT_EXECUTION_TOKEN" \
+  "$HOSTED_URL/org/v2/orgs/$ORG_ID/executions/$EXECUTION_ID/attempts/$GENERATION/preparation"
+```
+
+The Host chooses the directory. Pass the returned `host_id`, `workspace`,
+`project_id` and `git` unchanged to `sessions.create`; any other value is refused.
+Repeat the call after a lost reply: one generation has one receipt. A 503 means
+the outcome is not confirmed yet and the same generation may retry. Until a
+receipt exists, a create returns `execution_source_not_prepared`.
+
+- Executions naming the same `no_source.workspace_key` share one directory on
+  that Host; different keys are isolated. Without a key, the directory belongs to
+  the execution context. `adopt_workspace_id` explicitly takes over a directory
+  from before the integration owned the organization. It needs separate legacy
+  authority and proof that every earlier execution ended.
+- A managed repository is accepted only when the real worktree `HEAD` equals
+  `expected_commit`. A later generation reopening the same worktree and frozen
+  commit reports `restored: true` with its actual `head`, which can include
+  commits made by the earlier generation.
+  When that worktree was reclaimed, the Host rebuilds it from its original branch.
+  Another Host never reports `restored: true` for it.
+- `managed_repository.adopt_worktree` explicitly takes over the worktree that
+  `worktree_id` names from before the integration, with its commits. It needs the
+  same legacy authority. The Host refuses one it has no record of, or one a Runner
+  still occupies.
+- The reservation and the preparation return `harness` and `model`, resolved from
+  the frozen plan that will start. Compare them with what you asked for. A null
+  `model` means undetermined: the Host or the harness decides it, so do not assume
+  one. `binding_digest` covers both; a create that differs is refused.
+- A cancelled or older generation, a revoked source, and a previous generation
+  without termination proof are refused before the Host is asked.
+- A plan with its own `preparation` commands additionally requires the Host to
+  advertise `execution_preparation_v1`. They run once in the Runner before input.
 
 For a locally configured model provider, the executor uses its public reference,
 for example `{"type":"omnigent","auth":{"type":"provider","name":"my-provider"},
@@ -82,6 +124,17 @@ an unresolved outcome remains reserved and cannot silently execute again. The
 input example delivers one originating user message per execution attempt; it
 is not a general multi-turn chat interface.
 
+Before the first delivery of a source-bound input, the service asks the computer
+whether the session's directory is still the one it started in. Two refusals carry
+`{"error": "<code>"}`; in both, the input was neither recorded nor sent:
+
+| Status | `error` | Meaning and action |
+| --- | --- | --- |
+| 409 | `native_workspace_changed` | The computer answered that the path is missing or is now a different directory. Repeating the request does not help until the owner restores it. |
+| 503 | `native_workspace_check_unavailable` | The computer is disconnected, did not answer in time or could not read its disk. Nothing is known to have changed; repeat the exact request with backoff. |
+
+An older service does not send the 503: it may report the same condition as 409.
+
 ## Consecutive executions in one context
 
 A consuming backend may reserve a fresh source execution for the next user turn,
@@ -105,7 +158,7 @@ Native startup queues can return an opaque `pending_id` and later replace the
 input's transcript ID, so do not infer a boundary from input text or parse that
 pending ID. These fields require no private package or additional SDK transport.
 
-Cancellation uses the same native event route:
+## Cancel one generation
 
 An execution exchange may additionally return `cancellation_token` when its
 source matches the exact immutable plan. It is a separate cleanup capability,
@@ -125,6 +178,20 @@ python -m omnigent_client.examples.hosted_execution \
   --server "$HOSTED_URL" --org "$ORG_ID" cancel --session "$SESSION_ID"
 ```
 
+When the create response was lost, or no create was sent, cancel the generation
+itself. This needs no session identity and returns none:
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $OMNIGENT_CANCELLATION_TOKEN" \
+  "$HOSTED_URL/org/v2/orgs/$ORG_ID/executions/$EXECUTION_ID/attempts/$GENERATION/cancel"
+```
+
+The generation is sealed before the response, so a create still uploading its
+body cannot start afterwards. `already_absent` is returned only when no Runner
+was ever assigned. After the cancellation token expires, the backend's
+registered integration client can cancel its own execution with HTTP Basic and
+the exact body `{"binding_digest": "..."}`. That grants no other access.
+
 A response with `terminal: false` acknowledges a durable cancellation request;
 `cancel_requested` means the original cleanup worker still owns the exact stop.
 It does not prove termination. Repeat the same cancel operation to observe the
@@ -132,6 +199,21 @@ existing cancellation worker's terminal receipt. Cancellation fences the origina
 generation against input and restart. Runner callbacks use a separate short-lived
 session-bound credential, revalidated against the original source; it cannot
 create another session or replace source revocation with a user login.
+The attempt receipt may include `usage`, the session's cumulative usage per model.
+Subtract `start_models` from `models`, per model, to get what this generation used. When
+`start_models` is null the counter is not proven unbroken, so the amount is unknown: do not
+estimate it and do not subtract two receipts instead. A model missing from `start_models`
+started at zero. A null number means that no data was recorded, never zero, and makes that
+difference unknown. An older server omits `start_models`; use `models` alone only when
+`generation_only` is true.
+
+Treat the amount as a lower bound while `complete` is false. It becomes true only when the
+runtime closed its own usage, never after a delay, and stays false for a killed runner, an
+interrupted request, a compaction or sub-agents. Repeat the cancel request to collect usage
+that arrives late; `status` and `terminal` do not depend on it. Title requests made outside
+the session's thread are never included. `cost_source` names the origin of a cost, not the
+version of its price table. Older servers omit `usage`.
+
 Stopping the local harness or receiving a cancellation receipt does not prove
 that a remote MCP server stopped its running operation or reversed side effects.
 Source revocation rejects subsequent authorized operations; it is not a promise

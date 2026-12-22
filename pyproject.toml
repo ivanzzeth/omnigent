@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omnigent"
 # Keep in sync with omnigent/version.py's VERSION constant.
-version = "0.24.0.post2"
+version = "0.24.0.post3"
 description = "Omnigent: declarative agent authoring and runtime framework"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,14 +22,14 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "omnigent-protocol==0.24.0.post2",
-    "omnigent-runtime==0.24.0.post2",
+    "omnigent-protocol==0.24.0.post3",
+    "omnigent-runtime==0.24.0.post3",
     # SDK path-deps, version-locked: the three packages release together at
     # one version, so a published `omnigent==X` must resolve the SDK wheels
     # built alongside it (release-omnigent.yml verifies these pins match the
     # release tag). Local/editable installs still resolve via tool.uv.sources.
-    "omnigent-client==0.24.0.post2",
-    "omnigent-ui-sdk==0.24.0.post2",
+    "omnigent-client==0.24.0.post3",
+    "omnigent-ui-sdk==0.24.0.post3",
     # Merged from omnigent + omnigent.
     "pyyaml>=6.0,<7",
     # OpenClaw stores its wrapped acpx registry as JSON5.
@@ -64,6 +64,10 @@ dependencies = [
     # Packagers must pin its prebuilt wheel — see WHEEL_PACKAGES in
     # .github/scripts/homebrew/generate_formula.py.
     "cel-python>=0.5",
+    # Later releases ship no wheel below macOS 15 (Darwin 24). Match the kernel name
+    # as text: pip parses Linux's "6.8.0-100-generic" as a version and aborts if
+    # platform_release is ordered here.
+    "google-re2<1.1.20261208; sys_platform == 'darwin' and ('Version 22.' in platform_version or 'Version 23.' in platform_version)",
     # OS keychain for storing model-provider API keys (OSS model
     # selection). Used by omnigent/onboarding/secrets.py; falls back to
     # a 0600 file when no keyring backend is available (e.g. headless).
@@ -307,7 +311,7 @@ nimble = ["nimble-python>=1.2.0,<2"]
 # (`omnigent-client`, `omnigent-ui-sdk`) and the sub-package's own
 # `[project].version` in `integrations/slack/pyproject.toml`.
 slack = [
-    "omnigent-slack==0.24.0.post2",
+    "omnigent-slack==0.24.0.post3",
 ]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``

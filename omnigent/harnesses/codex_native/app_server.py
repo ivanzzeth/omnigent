@@ -1547,6 +1547,24 @@ class CodexAppServerClient:
                 return
             yield message
 
+    def take_buffered_events(self) -> list[CodexMessage]:
+        """
+        Remove and return the notifications received but not yet consumed.
+
+        :returns: Buffered envelopes in arrival order; an ended stream stays ended.
+        """
+        buffered: list[CodexMessage] = []
+        ended = False
+        while not self._events.empty():
+            message = self._events.get_nowait()
+            if message is None:
+                ended = True
+            else:
+                buffered.append(message)
+        if ended:
+            self._events.put_nowait(None)
+        return buffered
+
     async def _reader_loop(self) -> None:
         """
         Read messages from the websocket and route responses/events.

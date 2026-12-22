@@ -72,6 +72,7 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
+from omnigent.harnesses.codex_native.usage_run import CodexUsageRun
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
@@ -2424,6 +2425,10 @@ _CUMULATIVE_TOKEN_KEYS = (
     "cumulative_cache_read_input_tokens",
     "cumulative_output_tokens",
 )
+_CACHE_WRITE_KEY = "cumulative_cache_creation_input_tokens"
+# Bounds the closing question to a runtime that may already be gone.
+_FINAL_USAGE_TIMEOUT_S = 3.0
+_USAGE_BASELINE_TIMEOUT_S = 5.0
 
 
 class _SessionUsageCoalescer:
@@ -2449,6 +2454,7 @@ class _SessionUsageCoalescer:
         session_id: str,
         model: str | None = None,
         baseline: _UsageTotals | None = None,
+        run: CodexUsageRun | None = None,
     ) -> None:
         """
         Initialize the usage coalescer.
@@ -2463,6 +2469,8 @@ class _SessionUsageCoalescer:
         :param baseline: ``(input, cached input, output)`` token totals a forked
             child thread inherited, subtracted from its cumulative counts so the
             child posts only its own usage. ``None`` posts Codex's totals as-is.
+        :param run: This launch's usage run, which turns the thread's counts into
+            session totals. ``None`` posts them without naming a launch.
         :returns: None.
         """
         self._client = client
@@ -2471,6 +2479,8 @@ class _SessionUsageCoalescer:
         self._last_posted: dict[str, int] = {}
         self._model: str | None = model
         self._baseline = baseline
+        self._run = run
+        self._posted_mark: dict[str, object] | None = None
 
     def record(self, params: _JsonObject, model: str | None = None) -> None:
         """
@@ -2494,7 +2504,50 @@ class _SessionUsageCoalescer:
             for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
                 if key in data:
                     data[key] = max(0, data[key] - inherited)
+            if any(self._baseline):
+                data.pop(_CACHE_WRITE_KEY, None)  # The inherited part is not recorded.
+        if self._run is not None:
+            self._run.note_reading(data)
         self._pending.update(data)
+
+    async def open(self) -> None:
+        """
+        Announce this launch before it can use anything.
+
+        :returns: None after the baseline was requested and the launch posted.
+        """
+        await self.flush()
+
+    async def _resolve_run(self, run: CodexUsageRun) -> None:
+        """
+        Read the session total this launch continues from.
+
+        Asked by the reporter itself, so the answer includes everything its
+        predecessor posted. A failure leaves the readings pending for a retry.
+
+        :param run: The unresolved usage run.
+        :returns: None.
+        """
+        try:
+            response = await self._client.get(
+                f"/v1/sessions/{urllib.parse.quote(self._session_id, safe='')}",
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_usage": "false",
+                    "refresh_state": "false",
+                },
+                timeout=_USAGE_BASELINE_TIMEOUT_S,
+            )
+            response.raise_for_status()
+            snapshot = response.json()
+        except (httpx.HTTPError, ValueError):
+            _logger.warning(
+                "Could not read the usage baseline of session %s", self._session_id, exc_info=True
+            )
+            return
+        if isinstance(snapshot, dict):
+            run.resolve(snapshot.get("native_usage_baseline"))
 
     async def flush(self) -> None:
         """
@@ -2503,23 +2556,35 @@ class _SessionUsageCoalescer:
         :returns: None after the pending usage update has been
             attempted.
         """
-        if not self._pending:
-            return
+        await self._post_usage()
+
+    async def _post_usage(self, *, final: bool = False) -> None:
+        """
+        Post what the server has not been told yet.
+
+        :param final: Whether the runtime stated that nothing can follow.
+        :returns: None after the post has been attempted.
+        """
+        run = self._run
+        if run is not None and not run.resolved:
+            await self._resolve_run(run)
+            if not run.resolved:
+                return
+        pending = self._pending if run is None else run.session_totals(self._pending)
+        mark = run.mark(final=final) if run is not None else None
         data = {
-            key: value
-            for key, value in self._pending.items()
-            if self._last_posted.get(key) != value
+            key: value for key, value in pending.items() if self._last_posted.get(key) != value
         }
-        if not data:
+        if not data and mark == self._posted_mark:
             self._pending.clear()
             return
-        if data.keys() & _CUMULATIVE_TOKEN_KEYS:
+        if final or data.keys() & {*_CUMULATIVE_TOKEN_KEYS, _CACHE_WRITE_KEY}:
             # Re-attach every cumulative count so the post stays self-contained:
             # the latest pending value, else the last posted one when this frame
             # omitted the field (older servers read an omitted count as zero).
-            for key in _CUMULATIVE_TOKEN_KEYS:
-                if key in self._pending:
-                    data[key] = self._pending[key]
+            for key in (*_CUMULATIVE_TOKEN_KEYS, _CACHE_WRITE_KEY):
+                if key in pending:
+                    data[key] = pending[key]
                 elif key in self._last_posted:
                     data[key] = self._last_posted[key]
         # Attach the model to every token-bearing post (not via the
@@ -2527,8 +2592,10 @@ class _SessionUsageCoalescer:
         # counts changed) — the server reprices cumulative tokens into
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
-        if self._model:
+        if self._model and data:
             payload["model"] = self._model
+        if mark is not None:
+            payload["usage_run"] = mark
         response = await _post_session_event(
             self._client,
             self._session_id,
@@ -2538,7 +2605,44 @@ class _SessionUsageCoalescer:
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
             self._last_posted.update(data)
+            self._posted_mark = mark
             self._pending.clear()
+
+    async def finish(self, codex_client: CodexAppServerClient) -> None:
+        """
+        Post the final total if the runtime itself proves that it is final.
+
+        The reply follows every earlier notification on the same connection. An
+        idle runtime whose buffered notifications leave no turn open has no
+        usage left to report. Without that answer nothing is claimed.
+
+        :param codex_client: Connection this launch's usage arrived on.
+        :returns: None after the final post, if any, has been attempted.
+        """
+        run = self._run
+        if run is None:
+            return
+        try:
+            async with asyncio.timeout(_FINAL_USAGE_TIMEOUT_S):
+                reply = await codex_client.request(
+                    "thread/read", {"threadId": run.thread_id, "includeTurns": False}
+                )
+        except Exception:  # noqa: BLE001 - a runtime that is gone proves nothing.
+            return
+        result = reply.get("result")
+        thread = result.get("thread") if isinstance(result, dict) else None
+        status = thread.get("status") if isinstance(thread, dict) else None
+        for event in codex_client.take_buffered_events():
+            run.observe(event)
+            params = event.get("params")
+            if (
+                event.get("method") == "thread/tokenUsage/updated"
+                and isinstance(params, dict)
+                and params.get("threadId") == run.thread_id
+            ):
+                self.record(params)
+        idle = isinstance(status, dict) and status.get("type") == "idle"
+        await self._post_usage(final=idle and run.settled)
 
     async def close(self) -> None:
         """
@@ -3043,6 +3147,7 @@ async def supervise_forwarder(
     auth: httpx.Auth | None = None,
     ap_transport: httpx.AsyncBaseTransport | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    usage_run: CodexUsageRun | None = None,
 ) -> None:
     """
     Mirror Codex app-server notifications into an Omnigent session.
@@ -3068,6 +3173,8 @@ async def supervise_forwarder(
     :param relaunch_terminal: Optional ``(session_id, thread_id)`` callback that
         reattaches the session's Codex TUI to a thread this forwarder started,
         awaited once the forwarder has subscribed to it.
+    :param usage_run: This launch's usage run on ``thread_id``. Without it, or
+        after a rotation, usage is posted without naming a launch.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -3100,9 +3207,10 @@ async def supervise_forwarder(
             session_id=session_id,
             thread_id=thread_id,
             delta_coalescer=_OutputTextDeltaCoalescer(ap_client, session_id),
-            usage_coalescer=_SessionUsageCoalescer(ap_client, session_id),
+            usage_coalescer=_SessionUsageCoalescer(ap_client, session_id, run=usage_run),
             elicitation_tracker=_CodexElicitationTaskTracker(),
         )
+        await target.usage_coalescer.open()
         forwarder_state = _CodexForwarderState(
             parent_session_id=session_id,
             codex_client=client,
@@ -3143,6 +3251,8 @@ async def supervise_forwarder(
         stream_error: BaseException | None = None
         try:
             async for event in client.iter_events():
+                if usage_run is not None:
+                    usage_run.observe(event)
                 try:
                     superseded_session_id = target.session_id
                     rotated = await _maybe_rotate_session_on_thread_started(
@@ -3266,6 +3376,7 @@ async def supervise_forwarder(
             for close in (
                 forwarder_state.close_child_streams,
                 target.delta_coalescer.close,
+                functools.partial(target.usage_coalescer.finish, client),
                 target.usage_coalescer.close,
                 target.elicitation_tracker.close,
                 client.close,
@@ -10709,6 +10820,10 @@ def _session_usage_data_from_params(params: _JsonObject) -> dict[str, int] | Non
         # cumulative (SET) semantics as ``cumulative_input_tokens``.
         if isinstance(cached_input_tokens, int) and cached_input_tokens >= 0:
             data["cumulative_cache_read_input_tokens"] = cached_input_tokens
+        # Also part of ``inputTokens``. Older Codex versions do not report it.
+        cache_write_tokens = total.get("cacheWriteInputTokens")
+        if isinstance(cache_write_tokens, int) and cache_write_tokens >= 0:
+            data[_CACHE_WRITE_KEY] = cache_write_tokens
     # ``context_tokens`` drives the context-window ring in the web UI. It
     # must reflect the CURRENT context occupancy (how much of the window
     # the latest turn consumed), NOT the cumulative total across all turns.

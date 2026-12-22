@@ -4,6 +4,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
+import click
 import httpx
 import pytest
 from click.testing import CliRunner
@@ -139,3 +140,63 @@ def test_reported_versions_match_distribution_metadata():
     capabilities = CliRunner().invoke(cli.main, ["capabilities"])
     assert capabilities.exit_code == 0
     assert json.loads(capabilities.output)["version"] == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(410, "revoked or has expired"), (403, "check authorization"), (None, "check authorization")],
+)
+def test_ended_connection_is_reported_without_server_text(tmp_path, monkeypatch, status, expected):
+    from omnigent.host.connect import HostConnectError, HostProcess
+
+    async def rejected(_self):
+        raise HostConnectError("server text with synthetic-secret", status=status)
+
+    monkeypatch.setattr(HostProcess, "run", rejected)
+    receipt = {
+        "token": "synthetic-token",
+        "host_id": "a" * 32,
+        "name": "machine",
+        "server": "https://hosted.example.test",
+    }
+    with pytest.raises(click.ClickException) as refused:
+        cli.run_host(receipt, tmp_path)
+    assert refused.value.exit_code == 78
+    assert expected in refused.value.message
+    assert "synthetic" not in refused.value.message
+
+
+def _installed(monkeypatch, versions):
+    def version(package):
+        if package not in versions:
+            raise cli.PackageNotFoundError(package)
+        return versions[package]
+
+    monkeypatch.setattr(cli, "version", version)
+
+
+def test_mixed_client_releases_stop_before_any_command(monkeypatch):
+    _installed(
+        monkeypatch,
+        {
+            "omnigent-host-client": "1.0.post2",
+            "omnigent-runtime": "1.0.post1",
+            "omnigent-client": "1.0.post1",
+            "omnigent-protocol": "1.0.post1",
+        },
+    )
+    result = CliRunner().invoke(cli.main, ["capabilities"])
+    assert result.exit_code == 78
+    assert "omnigent-host-client 1.0.post2" in result.output
+    assert "omnigent-runtime 1.0.post1" in result.output
+    assert "claim_api_version" not in result.output
+
+
+@pytest.mark.parametrize(
+    "versions", [dict.fromkeys(cli._CLIENT_PACKAGES, "1.0.post2"), {}], ids=["release", "source"]
+)
+def test_one_release_or_a_source_checkout_starts(monkeypatch, versions):
+    _installed(monkeypatch, versions)
+    result = CliRunner().invoke(cli.main, ["capabilities"])
+    assert result.exit_code == 0
+    assert json.loads(result.output)["client"] == "omnigent-host"

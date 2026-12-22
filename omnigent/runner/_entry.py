@@ -76,6 +76,11 @@ _RUNNER_THREADPOOL_MAX_WORKERS_ENV_VAR = "OMNIGENT_RUNNER_THREADPOOL_MAX_WORKERS
 # finishes cleanly; a tunnel wedged past this is cancelled so shutdown can't
 # hang forever.
 _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S = 15.0
+# How long a runner whose host died may spend closing what it owns before the
+# hard exit. Its private terminals and native app-servers run in their own
+# sessions, so cutting this short leaves them running until the next host start.
+# A native CLI alone needs seconds to exit, and terminals close after it.
+_PARENT_DEATH_SHUTDOWN_TIMEOUT_S = 20.0
 # Re-mint a delegated runner's owner JWT this many seconds before it
 # expires, so a live session's HTTP callbacks never present an expired
 # token. Shorter issued lifetimes use a smaller proportional margin.
@@ -502,6 +507,20 @@ class _RunnerDatabricksAuth(ThreadedAuth):
                 yield request
 
 
+def _is_insufficient_scope(response: httpx.Response) -> bool:
+    """Return ``True`` when the server says the bearer is valid but not allowed here.
+
+    RFC 6750 section 3.1 separates this from an invalid bearer. A cancelled run
+    may still report its usage but cannot mint again, so discarding a credential
+    the server accepts would lose that last report.
+
+    :param response: The httpx response to classify.
+    :returns: ``True`` for a Bearer ``insufficient_scope`` challenge.
+    """
+    scheme, _, params = response.headers.get("www-authenticate", "").partition(" ")
+    return scheme.lower() == "bearer" and 'error="insufficient_scope"' in params
+
+
 def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     """Return ``True`` when ``response`` is a re-auth signal.
 
@@ -520,6 +539,8 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     :returns: ``True`` when the response indicates the request should
         be retried with a fresh token, ``False`` otherwise.
     """
+    if response.status_code == 403 and _is_insufficient_scope(response):
+        return False
     if response.status_code in (401, 403):
         # Databricks Apps returns 403 "Invalid Token" for an expired bearer
         # in addition to the 302→/oidc/ bounce; treat both as re-auth signals.
@@ -1340,7 +1361,7 @@ def _run_parent_death_killer(
     has_active_work: Callable[[], bool] | None = None,
     request_idle_shutdown: Callable[[], None] | None = None,
     poll_interval_s: float = 0.5,
-    grace_s: float = 2.0,
+    grace_s: float = _PARENT_DEATH_SHUTDOWN_TIMEOUT_S,
     signal_wait_s: float = 2.0,
     idle_grace_s: float = _GRACEFUL_SHUTDOWN_TUNNEL_TIMEOUT_S + 5.0,
     finish_work_max_s: float = 1800.0,
@@ -1383,7 +1404,7 @@ def _run_parent_death_killer(
     :param poll_interval_s: Seconds between parent-liveness probes, e.g.
         ``0.5``.
     :param grace_s: Seconds to allow graceful shutdown before the hard
-        exit, e.g. ``2.0``.
+        exit, e.g. ``20.0``; a normal shutdown finishes well before it.
     :param signal_wait_s: Seconds to wait for the finish-work signal to
         become visible after a parent death before falling back to a plain
         shutdown; kept separate from *grace_s* so the hard-exit backstop and
@@ -1474,6 +1495,7 @@ def _runner_workspace_from_env() -> Path | None:
     :raises RuntimeError: If the workspace env var is set but empty.
     """
     from omnigent.runner.identity import RUNNER_WORKSPACE_ENV_VAR
+    from omnigent.runner.workspace import approved_workspace
 
     raw = os.environ.get(RUNNER_WORKSPACE_ENV_VAR)
     if raw is None:
@@ -1481,7 +1503,7 @@ def _runner_workspace_from_env() -> Path | None:
     stripped = raw.strip()
     if not stripped:
         raise RuntimeError(f"{RUNNER_WORKSPACE_ENV_VAR} must not be empty")
-    return Path(stripped).expanduser().resolve()
+    return approved_workspace(stripped)
 
 
 def _runner_isolate_session_from_env() -> bool:

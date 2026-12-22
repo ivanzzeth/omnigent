@@ -102,6 +102,8 @@ CAP_NATIVE_TURN_RECEIPT = NATIVE_TURN_RECEIPT_CAPABILITY
 CAP_PREPARE_TASK_WORKSPACE = "prepare_task_workspace_v1"
 CAP_PREPARE_REPOSITORY = "prepare_repository_v1"
 CAP_MANAGED_WORKTREE = "managed_worktree_v1"
+# The host's runners match a declared preparation to the server's execution policy:
+CAP_EXECUTION_PREPARATION = "execution_preparation_v1"
 CAP_TCP_EGRESS = "tcp_egress"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
@@ -121,6 +123,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_NATIVE_MCP_STARTUP,
     CAP_NATIVE_TURN_RECEIPT,
     CAP_NATIVE_TASK_PERMISSIONS,
+    CAP_EXECUTION_PREPARATION,
     CAP_TASK_MCP_INHERITANCE,
     CAP_CODEX_SIDE_CHAT,
     CAP_CODEX_SIDE_CHAT_RESUME,

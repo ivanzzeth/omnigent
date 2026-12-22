@@ -203,6 +203,8 @@ class ManagedWorktree:
                         }
                     if not existing_branch or record["branch"] != branch_name:
                         raise WorktreeError("restore requires the original branch")
+                elif existing_branch:
+                    raise WorktreeError("no original record of this worktree to restore")
                 _checked(self.parent / "repository-worktrees", self.root)
                 created = create_worktree(
                     repo_path=repo_path,
