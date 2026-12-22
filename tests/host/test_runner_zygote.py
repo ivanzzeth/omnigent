@@ -673,6 +673,16 @@ def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(
             child.stdout.close()
 
 
+def _register_harness(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
+    """Register *pid* the way a runner registers the native harness it started."""
+    from omnigent.harnesses.codex_native import process_registry
+
+    monkeypatch.setenv("OMNIGENT_RUNNER_ID", "runner")
+    process_registry.register_codex_native_process(
+        pid=pid, pgid=pid, session_tag="harness", owner_lock_path=None
+    )
+
+
 @pytest.mark.parametrize("forked", [False, True], ids=["direct", "forked"])
 @pytest.mark.parametrize("stubborn", [False, True], ids=["slow-cleanup", "killed"])
 async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
@@ -706,6 +716,7 @@ async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
     )
     proc = ZygoteRunnerProc(child.pid, ZygoteManager()) if forked else child
     host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    _register_harness(monkeypatch, harness.pid)
     try:
         stopped = await host._handle_stop(HostStopRunnerFrame("stop", "runner"))
         assert stopped.status == "stopped"
@@ -724,13 +735,16 @@ async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
 @pytest.mark.parametrize("forked", [False, True], ids=["direct", "forked"])
 @pytest.mark.parametrize("stubborn", [False, True], ids=["clean", "killed"])
 @pytest.mark.parametrize("ended_by", ["stop", "shutdown", "system"])
-async def test_forgotten_runner_keeps_its_forced_stop_on_record(
+async def test_forgotten_runner_is_judged_by_what_it_left_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forked: bool, stubborn: bool, ended_by: str
 ) -> None:
-    """A restarted Host, or an expired handle, must not turn a kill into a proof."""
+    """A restarted Host, or an expired handle, must not turn a mere exit into a proof."""
+    from omnigent.harnesses.codex_native.process_registry import (
+        codex_native_process_registry_path,
+    )
     from omnigent.host import connect, runner_exit
 
-    monkeypatch.setattr(connect, "_RUNNERS_SHUTDOWN_TIMEOUT_S", 2.0)
+    monkeypatch.setattr(connect, "RUNNER_STOP_GRACE_S", 2.0)
     monkeypatch.setattr(connect, "_local_data_dir", lambda: tmp_path)
     handler = "signal.SIG_IGN" if stubborn else "lambda *_: sys.exit(0)"
     child = subprocess.Popen(
@@ -744,6 +758,8 @@ async def test_forgotten_runner_keeps_its_forced_stop_on_record(
     )
     assert child.stdout is not None
     child.stdout.readline()
+    harness = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    _register_harness(monkeypatch, harness.pid)
 
     def new_host() -> HostProcess:
         identity = HostIdentity(host_id="host_stop", name="stop")
@@ -767,11 +783,20 @@ async def test_forgotten_runner_keeps_its_forced_stop_on_record(
             proc.returncode = code
             await host._watch_runner("runner")
         child.wait(5)
-        assert await status(new_host()) == ("unknown" if stubborn else "dead")
+        assert await status(host) == await status(new_host()) == "unknown"
+        # However the runner ended, only the harness decides.
+        harness.kill()
+        harness.wait(5)
+        assert await status(host) == await status(new_host()) == "dead"
+        # Something unfinished on record only stops counting after a reboot.
+        codex_native_process_registry_path().write_text("[{}]")
+        assert await status(new_host()) == "unknown"
         # A reboot of this machine ends the harness as well.
         monkeypatch.setattr(runner_exit, "_boot_id", lambda: "the-next-boot")
         assert await status(new_host()) == "dead"
     finally:
+        harness.kill()
+        harness.wait(timeout=5)
         child.kill()
         child.wait(timeout=5)
         child.stdout.close()
