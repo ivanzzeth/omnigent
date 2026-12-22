@@ -149,15 +149,23 @@ unproven termination fails closed instead of starting a replacement thread.
 Only a context that provably never had a thread starts a new session.
 Old execution, Runner and cancellation credentials cannot operate the new turn.
 
-The refusal is 409 `{"error": "native_context_unavailable", "reason": "<reason>"}`
+When the computer is disconnected, a create answers 503
+`{"error": {"code": "host_offline", "message": "..."}}`, and a preparation answers 503
+`execution_host_unavailable`. Both mean that no session was created and no input was
+sent. Repeat the exact request once the computer reconnects, or cancel the generation:
+the cancellation is terminal with `already_absent` at once, without the computer.
+If the computer disconnects after a session may exist, the create reports `uncertain`
+instead. An older service answers 400 `invalid_input` and then `uncertain`.
+
+A context refusal is 409 `{"error": "native_context_unavailable", "reason": "<reason>"}`
 (`NativeContextUnavailable` in the contract). An older service omits `reason`:
 
 | `reason` | Meaning and action |
 | --- | --- |
 | `native_context_missing` | The conversation is lost and cannot be resumed. Use a new context only if the user accepts losing it. |
 | `previous_execution_unproven` | The previous execution is not proven ended yet. Retry later with backoff. |
-| `conflict` | The configuration or ownership differs from this context. Repeating does not help. |
-| `uncertain` | The outcome of a create is unknown. Repeat only the exact request; do not assume that nothing started. |
+| `conflict` | This execution has no create on record, and its configuration or ownership differs from this context. Nothing started; repeating does not help. |
+| `uncertain` | A create of this execution is on record, but its outcome is unknown or this request differs from it; or an earlier create in the context is unresolved. A session may exist and may have received input. Repeat only the exact original request; do not report it as refused. |
 
 For source-bound inputs, a compatible service adds
 `input_window: {"after_item_id": string | null}` to the dictionary returned by
