@@ -274,7 +274,7 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
 )
-from omnigent.version import VERSION
+from omnigent.version import VERSION, client_release_problem
 
 if TYPE_CHECKING:
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -1407,6 +1407,10 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+class _MixedClientReleaseError(click.ClickException):
+    exit_code = 78
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1444,6 +1448,10 @@ class HostProcess:
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
         """
+        release_problem = client_release_problem()
+        if release_problem is not None:
+            # Also reached from a host client too old to check this itself.
+            raise _MixedClientReleaseError(release_problem)
         self._repository_root = (
             repository_root.expanduser().resolve() if repository_root is not None else None
         )

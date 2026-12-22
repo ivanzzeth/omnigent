@@ -2,6 +2,7 @@ import json
 import stat
 import tomllib
 import uuid
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
 import click
@@ -11,6 +12,8 @@ from click.testing import CliRunner
 from omnigent_host_client import cli
 from omnigent_host_client.client import ConnectionError, HostedConnectionClient, server_url
 from omnigent_host_client.state import ConnectionState
+
+from omnigent import version as release
 
 
 @pytest.mark.parametrize(
@@ -169,10 +172,10 @@ def test_ended_connection_is_reported_without_server_text(tmp_path, monkeypatch,
 def _installed(monkeypatch, versions):
     def version(package):
         if package not in versions:
-            raise cli.PackageNotFoundError(package)
+            raise PackageNotFoundError(package)
         return versions[package]
 
-    monkeypatch.setattr(cli, "version", version)
+    monkeypatch.setattr(release, "version", version)
 
 
 def test_mixed_client_releases_stop_before_any_command(monkeypatch):
@@ -192,8 +195,29 @@ def test_mixed_client_releases_stop_before_any_command(monkeypatch):
     assert "claim_api_version" not in result.output
 
 
+def test_upgrading_only_the_runtime_stops_an_older_host_client(monkeypatch):
+    """That client has no check of its own, so the runtime it starts must refuse."""
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.identity import HostIdentity
+
+    _installed(
+        monkeypatch,
+        {
+            **dict.fromkeys(release._CLIENT_PACKAGES, "0.24.0.post3"),
+            "omnigent-host-client": "0.24.0.post2",
+        },
+    )
+    with pytest.raises(
+        click.ClickException, match=r"omnigent-host-client 0\.24\.0\.post2"
+    ) as error:
+        HostProcess(HostIdentity("host", "laptop"), "http://127.0.0.1")
+    assert error.value.exit_code == 78
+
+
 @pytest.mark.parametrize(
-    "versions", [dict.fromkeys(cli._CLIENT_PACKAGES, "1.0.post2"), {}], ids=["release", "source"]
+    "versions",
+    [dict.fromkeys(release._CLIENT_PACKAGES, "1.0.post2"), {}],
+    ids=["release", "source"],
 )
 def test_one_release_or_a_source_checkout_starts(monkeypatch, versions):
     _installed(monkeypatch, versions)
