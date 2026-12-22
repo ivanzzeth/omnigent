@@ -311,7 +311,8 @@ def sse_tool_call_response(
 
     :param tool_calls: List of tool call dicts, each with
         ``"call_id"``, ``"name"``, and ``"arguments"`` keys, plus an optional
-        ``"namespace"`` for native Codex MCP calls.
+        ``"namespace"`` for native Codex MCP calls. ``"input"`` instead of
+        ``"arguments"`` makes it a freeform call, as Codex's code mode expects.
     :param model: Model name to include in the response.
     :param usage: Optional token-usage overrides.
     :returns: SSE-formatted string.
@@ -320,6 +321,18 @@ def sse_tool_call_response(
     now = _time_mod.time()
     output = []
     for tc in tool_calls:
+        if "input" in tc:
+            output.append(
+                {
+                    "id": tc["call_id"],
+                    "type": "custom_tool_call",
+                    "call_id": tc["call_id"],
+                    "name": tc["name"],
+                    "input": tc["input"],
+                    "status": "completed",
+                }
+            )
+            continue
         output.append(
             {
                 "id": tc.get("call_id", "call-mock"),

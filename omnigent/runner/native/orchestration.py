@@ -337,6 +337,9 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
     if app_server is None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         return
+    # First: closing the forwarder waits for Codex, which would work on meanwhile.
+    with contextlib.suppress(Exception):
+        await app_server.stop_turns()
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
     if registered_server is app_server:
@@ -364,16 +367,18 @@ async def teardown_all_codex_native_app_servers() -> None:
     ``DELETE /v1/sessions``, but a host stop tears the runner down without
     deleting each session first, so those never fire.
 
-    Iterates a snapshot of the registered session ids and delegates to
+    Takes a snapshot of the registered session ids and delegates to
     :func:`teardown_codex_native_app_server` (which cancels the forwarder and
     closes the server). Best-effort and idempotent: a session already torn
     down is a no-op.
 
     :returns: None.
     """
-    for session_id in list(_AUTO_CODEX_APP_SERVERS):
-        with contextlib.suppress(Exception):
-            await teardown_codex_native_app_server(session_id)
+    # Together, so that no session works on while another one is being closed.
+    await asyncio.gather(
+        *(teardown_codex_native_app_server(session_id) for session_id in _AUTO_CODEX_APP_SERVERS),
+        return_exceptions=True,
+    )
 
 
 async def teardown_opencode_native_server(session_id: str) -> None:

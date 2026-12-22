@@ -438,6 +438,10 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
 
     class _FakeAppServer:
         closed = False
+        turns_stopped_first = False
+
+        async def stop_turns(self) -> None:
+            self.turns_stopped_first = not run.cancelled
 
         async def close(self) -> None:
             self.closed = True
@@ -458,6 +462,8 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
         assert run.cancelled is True
         assert replacement_server.closed is False
         assert original_server.closed is True, "registered codex app-server must be closed"
+        # The forwarder's own cleanup waits for Codex, which would work on meanwhile.
+        assert original_server.turns_stopped_first
         if replaced:
             if scenario == "live-replacement":
                 assert runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] is replacement_server

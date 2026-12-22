@@ -7,6 +7,7 @@ get there by itself, and the same session must then take the next message.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -28,6 +29,8 @@ from tests.e2e.resilience.lab.lab import Lab, wait_for
 
 # A sandbox would end a command with Codex, so it would hide one that is left running.
 _UNSANDBOXED = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
+# Outlives the command that started it and ignores SIGTERM, as Git fetching a plugin can.
+_STUBBORN = "(trap '' TERM; exec sleep 301) & sleep 0.2;"
 _STATUS = """
 import sys
 from omnigent.host.paths import _local_data_dir
@@ -49,6 +52,24 @@ def _started_by(codex: int) -> list[int]:
     found = psutil.Process(codex).children(recursive=True)
     assert "sleep" in {process.name() for process in found}
     return [codex, *(process.pid for process in found)]
+
+
+def _running(pid: int) -> bool:
+    """Whether a process still runs; a suspended parent leaves its ended ones as zombies."""
+    with contextlib.suppress(psutil.NoSuchProcess):
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    return False
+
+
+def _working_for(lab: Lab) -> set[int]:
+    """Processes of the lab's Codex, also those no longer below it. macOS hides some."""
+    home = str(lab.root / "data" / "codex-native")
+    found = set()
+    for process in psutil.process_iter():
+        with contextlib.suppress(psutil.Error, OSError):
+            if process.environ().get("CODEX_HOME", "").startswith(home):
+                found.add(process.pid)
+    return found
 
 
 def _stop_session(lab: Lab, session_id: str) -> bool | None:
@@ -149,6 +170,80 @@ def test_s8_session_continues_after_its_runner_ended(
     seen = [text for text in map(json.dumps, lab.model.requests()) if second.marker in text]
     # Codex also sends title and reviewer requests that quote only the last message.
     assert any(first.marker in text for text in seen), "the conversation must keep its context"
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("stopped_by", ["user", "client", "client_codex_busy"])
+def test_s8_codex_does_nothing_more_once_stopped(
+    lab_factory: Callable[..., Lab], stopped_by: str
+) -> None:
+    """Codex runs code-mode commands in a process of its own.
+
+    Ending that one first would look to the model like a failed command.
+    """
+    lab = lab_factory()
+    launch_args = [*_UNSANDBOXED, "-c", "features.code_mode=true"]
+    driver = SessionDriver(lab, lab.create_session("codex", launch_args=launch_args), "codex")
+    before = driver.round_trip()
+    turn = driver._turn()
+    running = lab.workspace / f"started-{turn.marker}"
+    again = lab.workspace / f"again-{turn.marker}"
+    first, second = (
+        {
+            "call_id": f"call_{turn.marker.lower()}_{index}",
+            "name": "exec",
+            "input": f"text(await tools.exec_command({json.dumps({'cmd': command})}))",
+        }
+        for index, command in enumerate(
+            (f"{_STUBBORN} touch {running.name} && sleep 300", f"touch {again.name}")
+        )
+    )
+    # The model would answer an interrupted command with another one.
+    driver._script(turn, [{"tool_calls": [first]}, {"tool_calls": [second]}, {"text": turn.reply}])
+    driver.send(turn)
+    driver.approve_until(turn, running.exists)
+    (runner,) = lab.runner_processes()
+    registry = lab.root / "data" / "codex-native" / "process-registry.json"
+    (entry,) = json.loads(registry.read_text())
+    started = _started_by(entry["pid"])
+    assert lab.model is not None
+    asked = len(lab.model.requests())
+    began = time.monotonic()
+    if stopped_by == "user":
+        assert _stop_session(lab, driver.session_id)
+    else:
+        # The client asks the runner this way; a revoked runner cannot hear the server.
+        codex = psutil.Process(entry["pid"])
+        if stopped_by == "client_codex_busy":
+            codex.suspend()
+        runner.terminate()
+        if stopped_by == "client_codex_busy":
+            # Codex takes the signals it missed as one, which makes it finish the turn first.
+            wait_for(
+                lambda: None if all(map(_running, started)) else True,
+                timeout=30,
+                what="the runner to end something Codex started",
+            )
+            with contextlib.suppress(psutil.NoSuchProcess):
+                codex.resume()
+
+    def ended() -> bool | None:
+        proven = _recorded_status(lab, entry["runner_id"]) == "dead"
+        left = [pid for pid in {*started, *_working_for(lab)} if process_alive(pid)]
+        assert not (proven and left), "called ended while something Codex started still runs"
+        return proven or None
+
+    wait_for(ended, timeout=60, what="the client to prove the execution ended")
+    assert not process_alive(runner.pid)
+    print(f"stopped by {stopped_by}: proven ended after {time.monotonic() - began:.1f}s")
+    assert len(lab.model.requests()) == asked, "Codex asked the model again after the stop"
+    assert not again.exists(), "Codex ran another command after the stop"
+    after = driver.round_trip()
+    seen = [text for text in map(json.dumps, lab.model.requests()) if after.marker in text]
+    assert any(before.marker in text and turn.marker in text for text in seen), (
+        "the conversation must keep its context, the stopped turn included"
+    )
+    assert driver.count_text(turn.marker, role="user") == 1
 
 
 @pytest.mark.timeout(600)

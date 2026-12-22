@@ -28,7 +28,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias, cast
 
 import tomlkit
 import websockets
@@ -158,6 +158,12 @@ _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
 _THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CLOSE_TIMEOUT_SECONDS = 2.0
 _MODEL_PROVIDER_READ_TIMEOUT_SECONDS = 2.0
+# Stopping: how long Codex gets to interrupt its turns, then to exit, before it is killed.
+_INTERRUPT_ALL_TIMEOUT_SECONDS = 2.0
+_INTERRUPT_POLL_SECONDS = 0.05
+_INTERRUPT_CLOSE_TIMEOUT_SECONDS = 0.5
+_EXIT_TIMEOUT_SECONDS = 1.0
+_CHILD_EXIT_GRACE_SECONDS = 0.2
 # Model discovery is a best-effort side process whose callers fall back to a
 # cached or bundled catalog, so it keeps a short readiness budget.
 _CONNECT_TIMEOUT_SECONDS = 10.0
@@ -3414,17 +3420,24 @@ class CodexNativeAppServer:
 
     async def close(self) -> None:
         """
-        Stop the app-server subprocess.
+        Stop the app-server subprocess without letting it do anything more.
 
         :returns: None.
         """
-        if self.proc is not None and self.proc.returncode is None:
-            _terminate_process_tree(self.proc)
-            try:
-                await asyncio.wait_for(self.proc.wait(), timeout=5.0)
-            except TimeoutError:
-                _kill_process_tree(self.proc)
-                await self.proc.wait()
+        await self.stop_turns()
+        proc = self.proc
+        if proc is not None and proc.returncode is None:
+            # Codex alone: signaled together, its children would end before it.
+            _proc.refresh_process_tree(proc)
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=_EXIT_TIMEOUT_SECONDS)
+                _terminate_process_tree(proc)
+                await asyncio.sleep(_CHILD_EXIT_GRACE_SECONDS)
+            # Codex itself, or children that ignore SIGTERM.
+            _kill_process_tree(proc)
+            await proc.wait()
         if self.process_registry_tag is not None:
             unregister_codex_native_process(self.process_registry_tag)
         if self.process_owner_lock is not None:
@@ -3451,6 +3464,54 @@ class CodexNativeAppServer:
                     diagnostics.finish()
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(diagnostics.close)
+
+    async def stop_turns(self) -> None:
+        """
+        End every running turn, and Codex with its commands if it does not comply.
+
+        Codex answers SIGTERM by finishing its running turns, and takes a command
+        that ends under it for a failed one, which the model then repeats. So this
+        must come before anything Codex depends on is ended.
+
+        :returns: None.
+        """
+        proc = self.proc
+        if proc is None or proc.returncode is not None:
+            return
+        _proc.remember_process_group(proc)
+        if not await self._interrupt_all_turns() and proc.returncode is None:
+            _kill_process_tree(proc)
+            await proc.wait()
+
+    async def _interrupt_all_turns(self) -> bool:
+        """
+        Interrupt every running turn, sub-agents' included, and wait until none runs.
+
+        :returns: ``True`` once Codex reports no running turn, ``False`` when it
+            did not within :data:`_INTERRUPT_ALL_TIMEOUT_SECONDS`.
+        """
+        client = client_for_transport(
+            self.listen_url or str(self.socket_path), client_name="omnigent-codex-native-stop"
+        )
+        interrupted: set[str] = set()
+        try:
+            async with asyncio.timeout(_INTERRUPT_ALL_TIMEOUT_SECONDS):
+                await client.connect()
+                while active := await _active_thread_ids(client):
+                    for thread_id in active - interrupted:
+                        # Without a turn id, Codex interrupts whichever turn runs.
+                        await client.request(
+                            "turn/interrupt", {"threadId": thread_id, "turnId": ""}
+                        )
+                    interrupted |= active
+                    await asyncio.sleep(_INTERRUPT_POLL_SECONDS)
+            return True
+        except Exception:  # whatever went wrong, the caller ends Codex by force.
+            _logger.info("Codex did not confirm that its turns stopped", exc_info=True)
+            return False
+        finally:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.close(), timeout=_INTERRUPT_CLOSE_TIMEOUT_SECONDS)
 
     async def _wait_until_ready(self) -> CodexAppServerClient:
         """
@@ -5385,6 +5446,24 @@ def resolve_native_codex_launch(
         ),
         login_required=not _codex_login_usable(),
     )
+
+
+async def _active_thread_ids(client: CodexAppServerClient) -> set[str]:
+    """Return the loaded threads that are running a turn, or cannot be ruled out."""
+    listed = cast("dict[str, dict[str, Any]]", await client.request("thread/loaded/list", {}))
+    active: set[str] = set()
+    for thread_id in listed["result"]["data"]:
+        try:
+            response = await client.request(
+                "thread/read", {"threadId": thread_id, "includeTurns": False}
+            )
+        except CodexAppServerResponseError:
+            active.add(thread_id)
+            continue
+        read = cast("dict[str, dict[str, Any]]", response)
+        if read["result"]["thread"]["status"]["type"] == "active":
+            active.add(thread_id)
+    return active
 
 
 def client_for_transport(
