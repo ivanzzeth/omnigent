@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    Conversation,
+    ConversationItem,
+    FunctionCallData,
+    MessageData,
+    NewConversationItem,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.protocol.native_turn_receipt import (
     NATIVE_TURN_RECEIPT_CAPABILITY,
@@ -182,6 +188,23 @@ def commit_user_evidence(
     )
 
 
+def _left_running(
+    store: ConversationStore, session_id: str, prefix: str, item: ConversationItem
+) -> bool:
+    """Whether ``item`` is a command of this turn that has not produced an output yet."""
+    call = item.data
+    return (
+        isinstance(call, FunctionCallData)
+        and call.name == "shell"
+        and item.status == "completed"
+        and item.id == source_item_id(session_id, f"{prefix}{call.call_id}:call")
+        and store.get_item(
+            session_id, source_item_id(session_id, f"{prefix}{call.call_id}:output")
+        )
+        is None
+    )
+
+
 def commit_terminal_evidence(
     store: ConversationStore,
     session_id: str,
@@ -203,6 +226,17 @@ def commit_terminal_evidence(
         for item in items
     ):
         raise _unverified()
+    completed = evidence.outcome == "completed"
+    # A turn can complete while a command it started keeps running. Any other
+    # call without its output means the record is incomplete.
+    if completed and any(
+        item is not None
+        and isinstance(item.data, FunctionCallData)
+        and f"{source.removesuffix(':call')}:output" not in sources
+        and not _left_running(store, session_id, prefix, item)
+        for source, item in zip(sources, items, strict=True)
+    ):
+        raise _unverified()
     user = items[0]
     if (
         user is None
@@ -213,10 +247,17 @@ def commit_terminal_evidence(
         raise _unverified()
     if len(ids) > 1:
         page = store.list_items(session_id, after=ids[0], before=ids[-1], limit=128, order="asc")
-        if (
-            page.has_more
-            or [item.id for item in page.data if item.response_id == response_id] != ids[1:-1]
-        ):
+        listed = set(ids)
+        if page.has_more or ids[1:-1] != [
+            item.id
+            for item in page.data
+            if item.response_id == response_id
+            and (
+                item.id in listed
+                or not completed
+                or not _left_running(store, session_id, prefix, item)
+            )
+        ]:
             raise _unverified()
     # The authoritative terminal lists the entire turn. Refuse a conflicting
     # committed late item rather than silently moving the upper bound.

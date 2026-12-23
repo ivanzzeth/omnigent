@@ -5,7 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.entities.conversation import (
+    FunctionCallData,
+    FunctionCallOutputData,
+    MessageData,
+    NewConversationItem,
+)
 from omnigent.errors import OmnigentError
 from omnigent.protocol.native_turn_receipt import (
     NativeTurnTerminalEvidence,
@@ -90,6 +95,143 @@ def test_terminal_waits_for_all_exact_persisted_items(tmp_path, monkeypatch):
             reporter_runner_id="runner-a",
         )
     assert terminal_hook.call_count == 1
+
+
+def _message(role: str) -> MessageData:
+    kind = "input_text" if role == "user" else "output_text"
+    return MessageData(
+        role=role,
+        agent=None if role == "user" else "codex",
+        content=[{"type": kind, "text": "same"}],
+    )
+
+
+def _call(call_id: str, name: str = "shell") -> FunctionCallData:
+    return FunctionCallData(agent="codex", name=name, arguments="{}", call_id=call_id)
+
+
+def _output(call_id: str) -> FunctionCallOutputData:
+    return FunctionCallOutputData(call_id=call_id, output="done")
+
+
+_USER, _REPLY = ("user", _message("user")), ("reply", _message("assistant"))
+_RUNNING = ("exec-1:call", _call("exec-1"))
+_FINISHED = [_RUNNING, ("exec-1:output", _output("exec-1"))]
+
+
+@pytest.mark.parametrize(
+    ("stored", "sources", "outcome", "accepted"),
+    [
+        pytest.param([_USER, _RUNNING, _REPLY], ["user", "reply"], "completed", True, id="left"),
+        pytest.param(
+            [_USER, _RUNNING, _REPLY],
+            ["user", "exec-1:call", "reply"],
+            "completed",
+            True,
+            id="left-and-listed",
+        ),
+        pytest.param(
+            [_USER, _RUNNING], ["user", "exec-1:call"], "completed", True, id="left-and-last"
+        ),
+        pytest.param(
+            [_USER, _RUNNING, _REPLY], ["user", "reply"], "failed", False, id="turn-failed"
+        ),
+        pytest.param(
+            [_USER, _RUNNING, _REPLY], ["user", "reply"], "cancelled", False, id="turn-cancelled"
+        ),
+        pytest.param([_USER, _RUNNING], ["user"], "completed", False, id="left-after-the-end"),
+        pytest.param(
+            [_USER, *_FINISHED, _REPLY], ["user", "reply"], "completed", False, id="omits-output"
+        ),
+        pytest.param(
+            [_USER, *_FINISHED, _REPLY],
+            ["user", "exec-1:call", "reply"],
+            "completed",
+            False,
+            id="lists-call-omits-output",
+        ),
+        pytest.param(
+            [_USER, _RUNNING, _REPLY, _FINISHED[1]],
+            ["user", "reply"],
+            "completed",
+            False,
+            id="late-output",
+        ),
+        pytest.param(
+            [_USER, ("exec-1:call", _call("exec-1", "catalog__lookup")), _REPLY],
+            ["user", "reply"],
+            "completed",
+            False,
+            id="other-tool",
+        ),
+        pytest.param(
+            [_USER, ("exec-1:call", _call("exec-1", "catalog__lookup")), _REPLY],
+            ["user", "exec-1:call", "reply"],
+            "completed",
+            False,
+            id="other-tool-listed",
+        ),
+        pytest.param(
+            [_USER, ("exec-1:call", _call("exec-2")), _REPLY],
+            ["user", "reply"],
+            "completed",
+            False,
+            id="forged-call-id",
+        ),
+        pytest.param(
+            [_USER, ("elsewhere", _call("exec-1")), _REPLY],
+            ["user", "reply"],
+            "completed",
+            False,
+            id="forged-source",
+        ),
+        pytest.param(
+            [_USER, ("extra", _message("assistant")), _REPLY],
+            ["user", "reply"],
+            "completed",
+            False,
+            id="omits-message",
+        ),
+        pytest.param(
+            [_USER, _REPLY],
+            ["user", "exec-1:call", "reply"],
+            "completed",
+            False,
+            id="lists-missing-call",
+        ),
+    ],
+)
+def test_only_a_command_still_running_may_lack_its_output(
+    tmp_path, monkeypatch, stored, sources, outcome, accepted
+):
+    uri = f"sqlite:///{tmp_path / 'receipt.db'}"
+    store = SqlAlchemyConversationStore(uri, uri)
+    session = store.create_conversation(title="receipt test").id
+    hook = Mock(return_value=True)
+    monkeypatch.setattr(store, "record_native_turn_terminal", hook)
+    types = {FunctionCallData: "function_call", FunctionCallOutputData: "function_call_output"}
+    for source, data in stored:
+        item = NewConversationItem(
+            type=types.get(type(data), "message"),
+            response_id="codex_turn",
+            stable_id=source_item_id(session, f"thread:turn:{source}"),
+            data=data,
+        )
+        store.append(session, [item])
+    evidence = NativeTurnTerminalEvidence(
+        client_id="a" * 32,
+        thread_id="thread",
+        turn_id="turn",
+        outcome=outcome,
+        source_ids=[f"thread:turn:{source}" for source in sources],
+    )
+    if accepted:
+        assert commit_terminal_evidence(store, session, evidence, reporter_runner_id="runner-a")
+        hook.assert_called_once()
+    else:
+        with pytest.raises(OmnigentError):
+            commit_terminal_evidence(store, session, evidence, reporter_runner_id="runner-a")
+        hook.assert_not_called()
 
 
 # How a program starts on this platform, so that it is not taken for a script.
