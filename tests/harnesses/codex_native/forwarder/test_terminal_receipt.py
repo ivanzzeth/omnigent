@@ -324,9 +324,6 @@ async def test_items_of_an_older_turn_stay_out_of_the_receipt(lab: _Lab) -> None
         pytest.param(_LIVE[:2] + _LIVE[4:], id="message-never-seen"),
         pytest.param([*_LIVE[:4], _LIVE[4], *_LIVE[6:]], id="tool-never-finished"),
         pytest.param(_LIVE[:4] + _LIVE[6:], id="tool-never-seen"),
-        pytest.param(
-            [*_LIVE[:6], _live(_command("exec-2"))[0], *_LIVE[6:]], id="command-never-finished"
-        ),
         pytest.param(_LIVE + _live(_search("item-7")), id="positional-search-id"),
         pytest.param([*_LIVE, *_live(_user("native-steer", "d" * 32))], id="second-user-input"),
         pytest.param([*_LIVE, *_live(_agent("item-9"))], id="positional-live-id"),
@@ -337,6 +334,60 @@ async def test_incomplete_live_record_stays_unproven(
 ) -> None:
     await lab.deliver(*live)
     await lab.finish(_POSITIONAL)
+    lab.assert_unproven()
+
+
+_LEFT = _command("exec-2", "inProgress")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [False, True], ids=["before-reply", "after-reply"])
+@pytest.mark.parametrize(
+    "listed",
+    [
+        pytest.param(_POSITIONAL, id="rebuilt-thread"),
+        pytest.param([*_POSITIONAL[:3], _LEFT, _POSITIONAL[3]], id="rebuilt-thread-lists-it"),
+        pytest.param([_user(), _FIRST, _tool("exec-1"), _LAST], id="native-ids"),
+        pytest.param([_user(), _FIRST, _tool("exec-1"), _LEFT, _LAST], id="native-ids-list-it"),
+    ],
+)
+async def test_command_left_running_is_proven_without_an_output(
+    lab: _Lab, listed: list[_Item], last: bool
+) -> None:
+    started = _event("started", _LEFT)
+    live = [*_LIVE, started] if last else [*_LIVE[:6], started, *_LIVE[6:]]
+    await lab.deliver(*live)
+    await lab.finish(listed)
+    lab.assert_proven(
+        [*_SOURCES, "exec-2:call"] if last else [*_SOURCES[:4], "exec-2:call", _SOURCES[4]]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+async def test_unfinished_command_proves_no_other_outcome(lab: _Lab, status: str) -> None:
+    await lab.deliver(*_LIVE[:6], _event("started", _LEFT), *_LIVE[6:])
+    await lab.finish(_POSITIONAL, status)
+    lab.assert_unproven()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("half", ["call", "output"])
+async def test_undelivered_command_stays_unproven(lab: _Lab, half: str) -> None:
+    """A lost call is not a running command, and neither is a lost output."""
+    lab.reject_items = {f"{_THREAD}:{_TURN}:exec-2:{half}"}
+    command = [_event("started", _LEFT)]
+    if half == "output":
+        command = [*_live(_command("exec-2")), _event("started", _LEFT)]
+    await lab.deliver(*_LIVE[:6], *command, *_LIVE[6:])
+    await lab.finish(_POSITIONAL)
+    lab.assert_unproven()
+
+
+@pytest.mark.asyncio
+async def test_listed_command_never_announced_stays_unproven(lab: _Lab) -> None:
+    await lab.deliver(*_LIVE)
+    await lab.finish([*_POSITIONAL[:3], _LEFT, _POSITIONAL[3]])
     lab.assert_unproven()
 
 

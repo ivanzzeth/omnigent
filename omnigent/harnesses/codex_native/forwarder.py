@@ -618,6 +618,7 @@ class _NativeReceiptLedger:
     :param user: Confirmed user evidence naming the thread and turn.
     :param sources: Accepted source ids, in delivery order.
     :param open_items: Native ids observed but not yet fully delivered.
+    :param running_commands: Open commands Codex has started and not finished.
     :param delivered_items: Native ids whose durable records were all accepted.
     :param delivered_kinds: Delivered items per kind; empty messages do not count.
     :param closing: Accepted sources of the turn's summary diff, which follows every item.
@@ -628,6 +629,7 @@ class _NativeReceiptLedger:
     user: NativeTurnUserEvidence
     sources: list[str] = field(default_factory=list)
     open_items: set[str] = field(default_factory=set)
+    running_commands: set[str] = field(default_factory=set)
     delivered_items: set[str] = field(default_factory=set)
     delivered_kinds: Counter[str] = field(default_factory=Counter)
     closing: list[str] = field(default_factory=list)
@@ -664,6 +666,10 @@ class _NativeReceiptLedger:
         ):
             self.provable = False
             return
+        if kind == "commandExecution" and item.get("status") != "inProgress":
+            self.running_commands.discard(native_id)
+        elif kind == "commandExecution" and native_id not in self.open_items:
+            self.running_commands.add(native_id)
         self.open_items.add(native_id)
 
     def record(self, params: _JsonObject, source_id: str) -> None:
@@ -681,21 +687,33 @@ class _NativeReceiptLedger:
             if kind not in _RECEIPT_MESSAGE_KINDS or item.get("text"):
                 self.delivered_kinds[kind] += 1
 
+    def left_running(self) -> set[str]:
+        """Return the commands that delivered their call and only lack an output."""
+        prefix = f"{self.user.thread_id}:{self.user.turn_id}:"
+        return {
+            native_id
+            for native_id in self.running_commands
+            if f"{prefix}{native_id}:call" in self.sources
+        }
+
     def proven_sources(
-        self, *, listed_kinds: Counter[str], native_ids: set[str]
+        self, *, listed_kinds: Counter[str], native_ids: set[str], completed: bool
     ) -> list[str] | None:
         """
         Return the turn's sources when nothing contradicts their completeness.
 
         Codex may omit tools from a finished turn, never add one or drop a message.
+        It may also complete a turn and leave a command running: that one lists its
+        call alone.
 
         :param listed_kinds: Items the finished turn lists, per kind.
         :param native_ids: Native item ids the finished turn still lists.
+        :param completed: Whether the turn completed.
         :returns: Source ids in delivery order, or ``None`` when unproven.
         """
         if (
             not self.provable
-            or self.open_items
+            or self.open_items - (self.left_running() if completed else set())
             or self.uncovered
             or self.delivered_kinds["agentMessage"] != listed_kinds["agentMessage"]
             or not listed_kinds <= self.delivered_kinds
@@ -6018,9 +6036,15 @@ async def _read_native_terminal_evidence(
         listed_kinds: Counter[str] = Counter()
         positional = False
         native_ids: set[str] = set()
+        ledger = forwarder_state.receipt_ledger
+        if ledger is None or ledger.user != user or ledger.uncovered:
+            return None
+        left_running = ledger.left_running() if outcome == "completed" else set()
         for item in turn["items"]:
             kind, native_id = item.get("type"), item.get("id")
             if kind in _RECEIPT_UNRECORDED_KINDS:
+                continue
+            if native_id in left_running and item.get("status") == "inProgress":
                 continue
             if not isinstance(native_id, str) or not native_id:
                 return None
@@ -6053,10 +6077,9 @@ async def _read_native_terminal_evidence(
                 return None  # Unsupported side effects, child turns, or unknown item shape.
         if users != 1:
             return None
-        ledger = forwarder_state.receipt_ledger
-        if ledger is None or ledger.user != user or ledger.uncovered:
-            return None
-        proven = ledger.proven_sources(listed_kinds=listed_kinds, native_ids=native_ids)
+        proven = ledger.proven_sources(
+            listed_kinds=listed_kinds, native_ids=native_ids, completed=outcome == "completed"
+        )
         if proven is None and positional:
             _logger.warning(
                 "Codex turn has no complete live record; leaving it unproven: turn_id=%s",
