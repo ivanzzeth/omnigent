@@ -115,15 +115,23 @@ def address_request(request: httpx.Request, base_url: str, host_id: str) -> None
 
 
 def _split_session_path(request: httpx.Request) -> tuple[str, str] | None:
-    """Return the path before ``/v1/sessions`` and the route after it, or None."""
+    """Return the base path and a supported session route, or None."""
     try:
         path = request.url.raw_path.split(b"?", 1)[0].decode("ascii")
     except UnicodeDecodeError:
         return None
     base_path, separator, route = path.partition("/v1/sessions")
-    if not separator or (route and not route.startswith("/")):
-        return None
-    return unquote(base_path), route
+    if separator and (not route or route.startswith("/")):
+        return unquote(base_path), route
+    # The versioned receipt discovery is the only Hosted route that uses this
+    # same session affinity. Other organization API paths keep their own routing.
+    if request.method == "GET":
+        base_path, separator, route = path.partition("/org/v2/sessions/")
+        if separator:
+            session_id, slash, tail = route.partition("/")
+            if session_id and slash and tail == "execution-input":
+                return unquote(base_path), "/" + route
+    return None
 
 
 def _resends_from_its_files(stream: object) -> bool:
@@ -202,6 +210,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
 
     A create whose JSON body or ``REQUEST_HOST_EXTENSION`` names a host id is keyed
     by it and never retried.
+    Versioned native input is sent once using the initial routing key.
     Timeouts and other failures propagate unchanged, because delivery is uncertain.
     Established event streams are never inspected or replayed; JSON routing
     refusals before stream establishment may recover like other requests.
@@ -250,6 +259,14 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
         if cached is not None:
             address_request(request, base_url, cached)
         response = await self._send(request)
+        if (
+            request.method == "POST"
+            and route.split("/")[2:] == ["events"]
+            and request.headers.get("Omnigent-Turn-Receipt-Version") == "1"
+        ):
+            # Hosted may already have reserved the input even if its lower
+            # dispatch reports wrong_replica. Recovery is read-only.
+            return response
         refusal = await _wrong_replica_refusal(response)
         if refusal is None:
             return response
@@ -297,8 +314,8 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
         self, base_url: str, caller_headers: httpx.Headers, session_id: str
     ) -> str | None:
         """Resolve a session's host from authorized snapshots, following child inheritance."""
-        from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
-        from omnigent.stores.conversation_store import (
+        from omnigent.protocol.host_labels import REQUESTED_HOST_ID_LABEL_KEY
+        from omnigent.protocol.session_labels import (
             SIDE_CHAT_LABEL_KEY,
             SIDE_CHAT_SOURCE_LABEL_KEY,
         )

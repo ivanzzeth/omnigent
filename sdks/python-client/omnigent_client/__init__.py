@@ -60,6 +60,12 @@ from ._errors import (
     ToolCallDenied,
 )
 from ._events import MCP_ELICITATION_METHOD, ElicitationRequest
+from ._execution_input import (
+    ExecutionInput,
+    ExecutionInputResponse,
+    ExecutionInputTerminal,
+    ExecutionInputWindow,
+)
 from ._query import QueryResult, QueryStream
 from ._server import LocalServer
 from ._session import Session
@@ -93,6 +99,10 @@ __all__ = [
     "ElicitationRequest",
     "ElicitationRequestCtx",
     "ErrorBlock",
+    "ExecutionInput",
+    "ExecutionInputResponse",
+    "ExecutionInputTerminal",
+    "ExecutionInputWindow",
     "File",
     "FileBlock",
     "LaunchHost",

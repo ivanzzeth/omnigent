@@ -1,0 +1,13 @@
+[
+  "omnigent/onboarding/agent/skills/build-omnigent/SKILL.md",
+  "omnigent/resources/pi/gateway_auth.cjs",
+  "omnigent/resources/pi_gateway/omnigent_gateway.js",
+  "omnigent/resources/pi_native/auth_command.cjs",
+  "omnigent/resources/pi_native/omnigent_pi_native_extension.js",
+  "omnigent/resources/pi_native/omnigent_pi_native_extension.test.js",
+  "omnigent/resources/pi_native/resolve_model_scope.cjs",
+  "omnigent/resources/skills/gadget/SKILL.md",
+  "omnigent/resources/skills/import-memory/SKILL.md",
+  "omnigent/resources/skills/save-workflow/SKILL.md",
+  "omnigent/resources/skills/workflow/SKILL.md"
+]

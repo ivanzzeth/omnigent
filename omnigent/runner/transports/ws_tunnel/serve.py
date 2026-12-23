@@ -1568,6 +1568,12 @@ async def _serve_tunnel_once(
                 await suspend_task
             await _cancel_dispatch_tasks(dispatch_tasks)
             await _cancel_ws_channels(ws_channels)
+            # Settling the tasks above also absorbs a cancellation of this one.
+            # A stop usually arrives together with the server closing the socket;
+            # losing it would reconnect forever and never clean up the harness.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
     # Read after the context closed the socket: a clean 1000/1001 close ends
     # the iteration without an exception, and only the connection knows its frames.
     details = _CloseDetails.from_connection(ws)
@@ -1667,7 +1673,9 @@ async def _send_hello(
     from omnigent.host.frames import (
         CAP_CODEX_SIDE_CHAT_RESUME,
         CAP_MCP_REGISTRY,
+        CAP_NATIVE_MCP_STARTUP,
         CAP_NATIVE_TASK_PERMISSIONS,
+        CAP_NATIVE_TURN_RECEIPT,
         CAP_TCP_EGRESS,
     )
     from omnigent.inner.native_attachments import (
@@ -1686,6 +1694,8 @@ async def _send_hello(
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
                     CAP_NATIVE_TASK_PERMISSIONS,
+                    CAP_NATIVE_MCP_STARTUP,
+                    CAP_NATIVE_TURN_RECEIPT,
                     CAP_TCP_EGRESS,
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,

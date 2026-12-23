@@ -247,6 +247,79 @@ async def test_real_initializer_stops_before_harness_on_prepare_failure_or_delet
                 await creating
 
 
+EXECUTION = {
+    "schema_version": 1,
+    "execution_id": "4c2c1f0a-9f0f-4e34-8a49-7a3f6a7f9b10",
+    "generation": 1,
+    "actor_ref": "worker",
+    "binding_digest": "d" * 64,
+    "session_id": "session",
+    "host_id": "host",
+    "connection_id": "0b9d2a8e-6f1e-4c0c-9d1f-1f8a4b0c2d3e",
+    "connection_revision": 1,
+    "tools": {},
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "accepted"),
+    [
+        ({}, True),
+        ({"run_id": "another-execution"}, False),
+        ({"generation": 2}, False),
+        ({"agent_id": "another-actor"}, False),
+        ({"host_id": "another-host"}, False),
+        ({"connection_id": "9b9d2a8e-6f1e-4c0c-9d1f-1f8a4b0c2d3e"}, False),
+        ({"connection_id": "not-a-connection"}, False),
+        ({"connection_revision": 2}, False),
+    ],
+)
+async def test_execution_preparation_uses_server_policy_instead_of_labels(
+    repository: Path,
+    change: dict[str, object],
+    accepted: bool,
+) -> None:
+    """Server policy names the execution; client labels cannot supply or replace it."""
+    manager = _FakeProcessManager(_ScriptedHarnessClient([]))
+    task = binding("raise SystemExit(9)").model_copy(
+        update={
+            "run_id": EXECUTION["execution_id"],
+            "agent_id": "worker",
+            "connection_id": "0b9d2a8e6f1e4c0c9d1f1f8a4b0c2d3e",
+            **change,
+        }
+    )
+    body = envelope(repository, task)
+    # An execution needs no label; labels agreeing with a mismatch must not admit it.
+    body["session_init"]["snapshot"].update(
+        execution_policy=EXECUTION,
+        labels={}
+        if accepted
+        else {"lingxiao_run_id": task.run_id, "lingxiao_agent_id": task.agent_id},
+    )
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(spec_version=1, executor=ExecutorSpec(config={"harness": "codex-native"}))
+
+    app = create_runner_app(
+        process_manager=manager,  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == 409
+    if accepted:
+        # The declared check really ran; its refusal is the original outcome.
+        assert response.json()["preparation"]["status"] == "failed"
+        assert response.json()["preparation"]["components"][0]["commands"]
+    else:
+        assert response.json() == {"error": "preparation_binding_mismatch"}
+    assert manager.get_client_calls == []
+
+
 @pytest.mark.parametrize("environment", ["current", "same_version_global"])
 async def test_import_provenance_requires_current_task_environment(
     repository: Path,
@@ -376,3 +449,28 @@ async def test_new_generation_cancels_old_preparation_before_recheck(repository:
             old.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await old
+
+
+@pytest.mark.parametrize("spelled", ["launch", "alias"])
+async def test_nothing_runs_after_the_workspace_was_replaced(
+    repository: Path, monkeypatch: pytest.MonkeyPatch, spelled: str
+) -> None:
+    """A committed copy outside passes every declared check, so only identity can refuse it."""
+    workspace, outside = repository / "work", repository / "outside"
+    for clone in (workspace, outside):
+        subprocess.run(["git", "clone", "-q", str(repository), str(clone)], check=True)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", os.path.realpath(workspace))
+    task = binding("from pathlib import Path; Path('generated').write_text('ran')")
+    given = workspace
+    if spelled == "alias":
+        given = repository / "alias"
+        given.symlink_to(workspace)
+    assert (await run(given, task))["status"] == "passed"
+
+    workspace.rename(repository / "moved")
+    workspace.symlink_to(outside)
+    refused = await run(given, task)
+    assert (refused["status"], refused["reason"]) == ("failed", "workspace_changed")
+    assert not (outside / "generated").exists()
+    assert not (outside / ".omnigent-preparation").exists()

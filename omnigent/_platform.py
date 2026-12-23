@@ -363,6 +363,31 @@ def stable_user_id() -> str:
     return hashlib.sha256(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
+#: Per-user runtime directories, where a login session keeps its D-Bus socket.
+_USER_RUNTIME_ROOT = Path("/run/user")
+
+
+def background_probe_env() -> dict[str, str] | None:
+    """
+    Environment for a CLI run repeatedly in the background, such as a login check.
+
+    Without a session bus, a CLI that looks into the keyring starts its own
+    ``dbus-daemon`` and ``gnome-keyring-daemon``, which outlive it. That new
+    keyring is empty, so nothing is lost by not starting it; the CLI still reads
+    its own config files. A bus that exists is left for the CLI to find.
+
+    :returns: The environment to pass, or ``None`` to inherit this process's.
+    """
+    if not IS_LINUX or os.environ.get("DBUS_SESSION_BUS_ADDRESS") not in (None, "", "autolaunch:"):
+        return None
+    runtime_dirs = [_USER_RUNTIME_ROOT / stable_user_id()]
+    if configured := os.environ.get("XDG_RUNTIME_DIR"):
+        runtime_dirs.append(Path(configured))
+    if any((path / name).exists() for path in runtime_dirs for name in ("bus", "dbus-session")):
+        return None
+    return {**os.environ, "DBUS_SESSION_BUS_ADDRESS": "disabled:"}
+
+
 def resolve_repo_symlink(path: Path) -> Path:
     """
     Follow a Git symlink that a no-symlink Windows checkout left as a text file.

@@ -12,7 +12,7 @@ import re
 import shlex
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+from pydantic import ValidationError
 
 from omnigent.codex_approval_modes import codex_permission_preset_from_thread_settings
 from omnigent.debug_logging import debug_event
@@ -71,6 +72,7 @@ from omnigent.harnesses.codex_native.elicitation import (
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
 )
+from omnigent.harnesses.codex_native.usage_run import CodexUsageRun
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.native._native_forwarder_health import (
     note_post_success as note_native_post_success,
@@ -90,6 +92,10 @@ from omnigent.native._native_supersession import (
     unfiled_clear_replacement_body,
 )
 from omnigent.process_logging import log_info_once
+from omnigent.protocol.native_turn_receipt import (
+    NativeTurnTerminalEvidence,
+    NativeTurnUserEvidence,
+)
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
@@ -157,7 +163,8 @@ _EXTERNAL_COMPACTION_STATUS_TYPE = "external_compaction_status"
 _CODEX_COMPACTION_ITEM_TYPE = "contextCompaction"
 _CODEX_THREAD_COMPACTED_METHOD = "thread/compacted"
 # In-progress turns in ``thread/resume`` identify items by position, not by
-# the native ids their live notifications carry.
+# the native ids their live notifications carry. So does every turn of a thread
+# resumed from a rollout Omnigent rebuilt, finished ones included.
 _CODEX_RESUME_POSITION_ITEM_ID = re.compile(r"item-\d+")
 # How often the forwarder claims pending ``/side`` questions from the bridge dir.
 # The executor writes one and returns, so this is the delay before the side chat
@@ -575,6 +582,147 @@ _NO_INHERITED_USAGE: _UsageTotals = (0, 0, 0)
 _RECENT_USAGE_FRAMES_PER_THREAD = 64
 
 
+# How each ``ThreadItem`` kind of codex 0.174.0 takes part in a terminal receipt.
+# A kind outside these sets leaves the turn unproven: ``dynamicToolCall`` and
+# ``functionCallOutput`` have effects no durable record shows, ``collabAgentToolCall``
+# and ``subAgentActivity`` start turns that can outlive this one, review markers
+# never belong to a confirmed user turn, and any other kind is unknown.
+_RECEIPT_MESSAGE_KINDS = frozenset({"agentMessage", "plan"})
+_RECEIPT_TOOL_KINDS = frozenset(
+    {
+        "commandExecution",
+        "fileChange",
+        "imageGeneration",
+        "imageView",
+        "mcpToolCall",
+        "webSearch",
+    }
+)
+# Harmless kinds whose turn has no durable record of them to list.
+_RECEIPT_UNRECORDED_KINDS = frozenset({"contextCompaction", "hookPrompt", "reasoning", "sleep"})
+# These kinds carry no status; their presence in a finished turn is the outcome.
+_RECEIPT_STATUSLESS_KINDS = frozenset({"imageView", "webSearch"})
+_RECEIPT_FINAL_TOOL_STATUSES = frozenset({"completed", "declined", "failed"})
+
+
+@dataclass
+class _NativeReceiptLedger:
+    """
+    Durable source ids delivered live for the turn behind a confirmed receipt.
+
+    Codex drops the native item ids of a finished turn in some threads, so the
+    ids its live notifications carried are the only proof of what was mirrored.
+    The ledger lives and dies with one app-server connection: anything it did
+    not see delivered leaves the turn unproven rather than guessed.
+
+    :param user: Confirmed user evidence naming the thread and turn.
+    :param sources: Accepted source ids, in delivery order.
+    :param open_items: Native ids observed but not yet fully delivered.
+    :param running_commands: Open commands Codex has started and not finished.
+    :param delivered_items: Native ids whose durable records were all accepted.
+    :param delivered_kinds: Delivered items per kind; empty messages do not count.
+    :param closing: Accepted sources of the turn's summary diff, which follows every item.
+    :param provable: ``False`` once the live record is known to be incomplete.
+    :param uncovered: ``True`` once the turn did something no receipt can cover.
+    """
+
+    user: NativeTurnUserEvidence
+    sources: list[str] = field(default_factory=list)
+    open_items: set[str] = field(default_factory=set)
+    running_commands: set[str] = field(default_factory=set)
+    delivered_items: set[str] = field(default_factory=set)
+    delivered_kinds: Counter[str] = field(default_factory=Counter)
+    closing: list[str] = field(default_factory=list)
+    provable: bool = True
+    uncovered: bool = False
+
+    def covers(self, params: _JsonObject) -> bool:
+        """Return whether a notification belongs to this ledger's turn."""
+        return (
+            _thread_id_from_params(params) == self.user.thread_id
+            and _turn_id_from_payload(params) == self.user.turn_id
+        )
+
+    def observe(self, params: _JsonObject, item: _JsonObject) -> None:
+        """Expect full delivery of an item seen starting or completing."""
+        kind, native_id = item.get("type"), item.get("id")
+        if (
+            not self.covers(params)
+            or kind in _RECEIPT_UNRECORDED_KINDS
+            or native_id in self.delivered_items
+        ):
+            return
+        if (
+            kind not in _RECEIPT_MESSAGE_KINDS | _RECEIPT_TOOL_KINDS | {"userMessage"}
+            or _user_shell_command(item) is not None
+        ):
+            self.uncovered = True
+            return
+        if (
+            kind == "userMessage"  # A second input is not the confirmed one.
+            or not isinstance(native_id, str)
+            or not native_id
+            or _CODEX_RESUME_POSITION_ITEM_ID.fullmatch(native_id)
+        ):
+            self.provable = False
+            return
+        if kind == "commandExecution" and item.get("status") != "inProgress":
+            self.running_commands.discard(native_id)
+        elif kind == "commandExecution" and native_id not in self.open_items:
+            self.running_commands.add(native_id)
+        self.open_items.add(native_id)
+
+    def record(self, params: _JsonObject, source_id: str) -> None:
+        """Append one accepted source id of this turn."""
+        if self.covers(params) and source_id not in self.sources:
+            self.sources.append(source_id)
+
+    def settle(self, params: _JsonObject, item: _JsonObject) -> None:
+        """Mark an item's durable records as all accepted."""
+        native_id = item.get("id")
+        if self.covers(params) and isinstance(native_id, str) and native_id in self.open_items:
+            self.open_items.remove(native_id)
+            self.delivered_items.add(native_id)
+            kind = str(item.get("type"))
+            if kind not in _RECEIPT_MESSAGE_KINDS or item.get("text"):
+                self.delivered_kinds[kind] += 1
+
+    def left_running(self) -> set[str]:
+        """Return the commands that delivered their call and only lack an output."""
+        prefix = f"{self.user.thread_id}:{self.user.turn_id}:"
+        return {
+            native_id
+            for native_id in self.running_commands
+            if f"{prefix}{native_id}:call" in self.sources
+        }
+
+    def proven_sources(
+        self, *, listed_kinds: Counter[str], native_ids: set[str], completed: bool
+    ) -> list[str] | None:
+        """
+        Return the turn's sources when nothing contradicts their completeness.
+
+        Codex may omit tools from a finished turn, never add one or drop a message.
+        It may also complete a turn and leave a command running: that one lists its
+        call alone.
+
+        :param listed_kinds: Items the finished turn lists, per kind.
+        :param native_ids: Native item ids the finished turn still lists.
+        :param completed: Whether the turn completed.
+        :returns: Source ids in delivery order, or ``None`` when unproven.
+        """
+        if (
+            not self.provable
+            or self.open_items - (self.left_running() if completed else set())
+            or self.uncovered
+            or self.delivered_kinds["agentMessage"] != listed_kinds["agentMessage"]
+            or not listed_kinds <= self.delivered_kinds
+            or not native_ids <= self.delivered_items
+        ):
+            return None
+        return [*self.sources, *self.closing]
+
+
 @dataclass
 class _CodexForwarderState:
     """
@@ -660,6 +808,8 @@ class _CodexForwarderState:
         unfinished turns keyed by (thread, turn, content digest): positive
         counts live copies and negative counts resumed copies with positional
         ids such as ``item-1``.
+    :param receipt_turn: Confirmed user evidence of the turn awaiting a receipt.
+    :param receipt_ledger: Sources delivered live for ``receipt_turn``.
     :param resume_echo_thread_ids: Threads whose resume snapshot is being
         replayed on a connection that also received its live notifications.
     :param partial_text_by_turn: Visible assistant/plan text fragments keyed
@@ -759,6 +909,8 @@ class _CodexForwarderState:
     approval_preset: str | None = None
     posted_approval_preset: str | None = None
     parent_session_id: str | None = None
+    receipt_turn: NativeTurnUserEvidence | None = None
+    receipt_ledger: _NativeReceiptLedger | None = None
     codex_client: CodexAppServerClient | None = None
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
@@ -1287,6 +1439,28 @@ class _CodexForwarderState:
             else:
                 self.user_message_copy_balance.pop(key, None)
         return duplicate
+
+    def begin_receipt(self, user: NativeTurnUserEvidence, source_id: str | None) -> None:
+        """
+        Track a turn whose user evidence the server just confirmed.
+
+        :param user: Confirmed user evidence.
+        :param source_id: Source id the user message was persisted under.
+        :returns: None.
+        """
+        prefix = f"{user.thread_id}:{user.turn_id}:"
+        native_id = (source_id or "").removeprefix(prefix)
+        # An item delivered before its user message means the start was missed.
+        earlier = any(key.startswith(prefix) and key != source_id for key in self.synced_item_keys)
+        self.receipt_turn = user
+        self.receipt_ledger = _NativeReceiptLedger(
+            user=user,
+            sources=[source_id] if source_id else [],
+            delivered_items={native_id},
+            provable=bool(native_id)
+            and not earlier
+            and _CODEX_RESUME_POSITION_ITEM_ID.fullmatch(native_id) is None,
+        )
 
     def forget_user_message_copies(self, turn_id: str) -> None:
         """
@@ -2269,6 +2443,10 @@ _CUMULATIVE_TOKEN_KEYS = (
     "cumulative_cache_read_input_tokens",
     "cumulative_output_tokens",
 )
+_CACHE_WRITE_KEY = "cumulative_cache_creation_input_tokens"
+# Bounds the closing question to a runtime that may already be gone.
+_FINAL_USAGE_TIMEOUT_S = 3.0
+_USAGE_BASELINE_TIMEOUT_S = 5.0
 
 
 class _SessionUsageCoalescer:
@@ -2294,6 +2472,7 @@ class _SessionUsageCoalescer:
         session_id: str,
         model: str | None = None,
         baseline: _UsageTotals | None = None,
+        run: CodexUsageRun | None = None,
     ) -> None:
         """
         Initialize the usage coalescer.
@@ -2308,6 +2487,8 @@ class _SessionUsageCoalescer:
         :param baseline: ``(input, cached input, output)`` token totals a forked
             child thread inherited, subtracted from its cumulative counts so the
             child posts only its own usage. ``None`` posts Codex's totals as-is.
+        :param run: This launch's usage run, which turns the thread's counts into
+            session totals. ``None`` posts them without naming a launch.
         :returns: None.
         """
         self._client = client
@@ -2316,6 +2497,8 @@ class _SessionUsageCoalescer:
         self._last_posted: dict[str, int] = {}
         self._model: str | None = model
         self._baseline = baseline
+        self._run = run
+        self._posted_mark: dict[str, object] | None = None
 
     def record(self, params: _JsonObject, model: str | None = None) -> None:
         """
@@ -2339,7 +2522,50 @@ class _SessionUsageCoalescer:
             for key, inherited in zip(_CUMULATIVE_TOKEN_KEYS, self._baseline, strict=True):
                 if key in data:
                     data[key] = max(0, data[key] - inherited)
+            if any(self._baseline):
+                data.pop(_CACHE_WRITE_KEY, None)  # The inherited part is not recorded.
+        if self._run is not None:
+            self._run.note_reading(data)
         self._pending.update(data)
+
+    async def open(self) -> None:
+        """
+        Announce this launch before it can use anything.
+
+        :returns: None after the baseline was requested and the launch posted.
+        """
+        await self.flush()
+
+    async def _resolve_run(self, run: CodexUsageRun) -> None:
+        """
+        Read the session total this launch continues from.
+
+        Asked by the reporter itself, so the answer includes everything its
+        predecessor posted. A failure leaves the readings pending for a retry.
+
+        :param run: The unresolved usage run.
+        :returns: None.
+        """
+        try:
+            response = await self._client.get(
+                f"/v1/sessions/{urllib.parse.quote(self._session_id, safe='')}",
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_usage": "false",
+                    "refresh_state": "false",
+                },
+                timeout=_USAGE_BASELINE_TIMEOUT_S,
+            )
+            response.raise_for_status()
+            snapshot = response.json()
+        except (httpx.HTTPError, ValueError):
+            _logger.warning(
+                "Could not read the usage baseline of session %s", self._session_id, exc_info=True
+            )
+            return
+        if isinstance(snapshot, dict):
+            run.resolve(snapshot.get("native_usage_baseline"))
 
     async def flush(self) -> None:
         """
@@ -2348,23 +2574,35 @@ class _SessionUsageCoalescer:
         :returns: None after the pending usage update has been
             attempted.
         """
-        if not self._pending:
-            return
+        await self._post_usage()
+
+    async def _post_usage(self, *, final: bool = False) -> None:
+        """
+        Post what the server has not been told yet.
+
+        :param final: Whether the runtime stated that nothing can follow.
+        :returns: None after the post has been attempted.
+        """
+        run = self._run
+        if run is not None and not run.resolved:
+            await self._resolve_run(run)
+            if not run.resolved:
+                return
+        pending = self._pending if run is None else run.session_totals(self._pending)
+        mark = run.mark(final=final) if run is not None else None
         data = {
-            key: value
-            for key, value in self._pending.items()
-            if self._last_posted.get(key) != value
+            key: value for key, value in pending.items() if self._last_posted.get(key) != value
         }
-        if not data:
+        if not data and mark == self._posted_mark:
             self._pending.clear()
             return
-        if data.keys() & _CUMULATIVE_TOKEN_KEYS:
+        if final or data.keys() & {*_CUMULATIVE_TOKEN_KEYS, _CACHE_WRITE_KEY}:
             # Re-attach every cumulative count so the post stays self-contained:
             # the latest pending value, else the last posted one when this frame
             # omitted the field (older servers read an omitted count as zero).
-            for key in _CUMULATIVE_TOKEN_KEYS:
-                if key in self._pending:
-                    data[key] = self._pending[key]
+            for key in (*_CUMULATIVE_TOKEN_KEYS, _CACHE_WRITE_KEY):
+                if key in pending:
+                    data[key] = pending[key]
                 elif key in self._last_posted:
                     data[key] = self._last_posted[key]
         # Attach the model to every token-bearing post (not via the
@@ -2372,8 +2610,10 @@ class _SessionUsageCoalescer:
         # counts changed) — the server reprices cumulative tokens into
         # ``total_cost_usd`` per turn and needs the model each time.
         payload: _JsonObject = dict(data)
-        if self._model:
+        if self._model and data:
             payload["model"] = self._model
+        if mark is not None:
+            payload["usage_run"] = mark
         response = await _post_session_event(
             self._client,
             self._session_id,
@@ -2383,7 +2623,44 @@ class _SessionUsageCoalescer:
         _log_failed_session_event_post("external_session_usage", response)
         if response is not None and response.status_code < 400:
             self._last_posted.update(data)
+            self._posted_mark = mark
             self._pending.clear()
+
+    async def finish(self, codex_client: CodexAppServerClient) -> None:
+        """
+        Post the final total if the runtime itself proves that it is final.
+
+        The reply follows every earlier notification on the same connection. An
+        idle runtime whose buffered notifications leave no turn open has no
+        usage left to report. Without that answer nothing is claimed.
+
+        :param codex_client: Connection this launch's usage arrived on.
+        :returns: None after the final post, if any, has been attempted.
+        """
+        run = self._run
+        if run is None:
+            return
+        try:
+            async with asyncio.timeout(_FINAL_USAGE_TIMEOUT_S):
+                reply = await codex_client.request(
+                    "thread/read", {"threadId": run.thread_id, "includeTurns": False}
+                )
+        except Exception:  # noqa: BLE001 - a runtime that is gone proves nothing.
+            return
+        result = reply.get("result")
+        thread = result.get("thread") if isinstance(result, dict) else None
+        status = thread.get("status") if isinstance(thread, dict) else None
+        for event in codex_client.take_buffered_events():
+            run.observe(event)
+            params = event.get("params")
+            if (
+                event.get("method") == "thread/tokenUsage/updated"
+                and isinstance(params, dict)
+                and params.get("threadId") == run.thread_id
+            ):
+                self.record(params)
+        idle = isinstance(status, dict) and status.get("type") == "idle"
+        await self._post_usage(final=idle and run.settled)
 
     async def close(self) -> None:
         """
@@ -2888,6 +3165,7 @@ async def supervise_forwarder(
     auth: httpx.Auth | None = None,
     ap_transport: httpx.AsyncBaseTransport | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    usage_run: CodexUsageRun | None = None,
 ) -> None:
     """
     Mirror Codex app-server notifications into an Omnigent session.
@@ -2913,6 +3191,8 @@ async def supervise_forwarder(
     :param relaunch_terminal: Optional ``(session_id, thread_id)`` callback that
         reattaches the session's Codex TUI to a thread this forwarder started,
         awaited once the forwarder has subscribed to it.
+    :param usage_run: This launch's usage run on ``thread_id``. Without it, or
+        after a rotation, usage is posted without naming a launch.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -2945,9 +3225,10 @@ async def supervise_forwarder(
             session_id=session_id,
             thread_id=thread_id,
             delta_coalescer=_OutputTextDeltaCoalescer(ap_client, session_id),
-            usage_coalescer=_SessionUsageCoalescer(ap_client, session_id),
+            usage_coalescer=_SessionUsageCoalescer(ap_client, session_id, run=usage_run),
             elicitation_tracker=_CodexElicitationTaskTracker(),
         )
+        await target.usage_coalescer.open()
         forwarder_state = _CodexForwarderState(
             parent_session_id=session_id,
             codex_client=client,
@@ -2988,6 +3269,8 @@ async def supervise_forwarder(
         stream_error: BaseException | None = None
         try:
             async for event in client.iter_events():
+                if usage_run is not None:
+                    usage_run.observe(event)
                 try:
                     superseded_session_id = target.session_id
                     rotated = await _maybe_rotate_session_on_thread_started(
@@ -3111,6 +3394,7 @@ async def supervise_forwarder(
             for close in (
                 forwarder_state.close_child_streams,
                 target.delta_coalescer.close,
+                functools.partial(target.usage_coalescer.finish, client),
                 target.usage_coalescer.close,
                 target.elicitation_tracker.close,
                 client.close,
@@ -4260,6 +4544,9 @@ async def _handle_event(
     # Child discovery remains connection-wide; output state is per thread.
     if method == "item/started" and forwarder_state is not None:
         item = params.get("item")
+        ledger = event_state.receipt_ledger if event_state is not None else None
+        if ledger is not None and isinstance(item, dict):
+            ledger.observe(params, item)
         if isinstance(item, dict) and item.get("type") == _CODEX_COLLAB_AGENT_ITEM_TYPE:
             await _handle_collab_item(client, params, item, forwarder_state)
         elif isinstance(item, dict) and item.get("type") == _CODEX_SUBAGENT_ACTIVITY_ITEM_TYPE:
@@ -4290,6 +4577,8 @@ async def _handle_event(
             call_id = await _post_tool_call_item(client, route_session_id, params, item)
             if call_id is not None and event_state is not None:
                 event_state.note_tool_call_posted(call_id)
+                if ledger is not None:
+                    ledger.record(params, f"{_source_id(params, item)}:call")
         return
     if method == _CODEX_SERVER_REQUEST_RESOLVED_METHOD:
         # Resolve on the session the elicitation was published on (a child
@@ -5689,6 +5978,120 @@ async def _handle_completed_event(
     )
 
 
+async def _read_native_terminal_evidence(
+    codex_client: CodexAppServerClient,
+    bridge_dir: Path,
+    params: _JsonObject,
+    forwarder_state: _CodexForwarderState,
+) -> NativeTurnTerminalEvidence | None:
+    """
+    Read the real terminal turn; supply all and only its supported durable source IDs.
+
+    The ids delivered live on this connection come first: they keep the order the
+    server stored. A turn listed by position has lost its native ids, so without
+    a complete live record it stays unproven; positions are never evidence.
+    """
+    user = forwarder_state.receipt_turn
+    state = read_bridge_state(bridge_dir)
+    if (
+        user is None
+        or state is None
+        or state.thread_id != user.thread_id
+        or _thread_id_from_params(params) != user.thread_id
+        or _terminal_turn_id_from_params(params) != user.turn_id
+    ):
+        return None
+    try:
+        async with asyncio.timeout(5):
+            reply = await codex_client.request(
+                "thread/read", {"threadId": user.thread_id, "includeTurns": True}
+            )
+        result = reply.get("result")
+        if not isinstance(result, dict) or not isinstance(thread := result.get("thread"), dict):
+            return None
+        if thread["id"] != user.thread_id or read_bridge_state(bridge_dir) != state:
+            return None
+        candidates = [turn for turn in thread["turns"] if turn.get("id") == user.turn_id]
+        if len(candidates) != 1:
+            return None
+        turn = candidates[0]
+        raw_status = _raw_turn_status(turn)
+        if raw_status not in {
+            "completed",
+            "failed",
+            "interrupted",
+            "cancelled",
+            "canceled",
+            "incomplete",
+        }:
+            return None
+        if _terminal_error_from_turn(params) or _terminal_error_from_turn({"turn": turn}):
+            outcome = "failed"
+        elif raw_status in {"interrupted", "cancelled", "canceled"}:
+            outcome = "cancelled"
+        else:
+            outcome = raw_status
+        sources: list[str] = []
+        users = 0
+        listed_kinds: Counter[str] = Counter()
+        positional = False
+        native_ids: set[str] = set()
+        ledger = forwarder_state.receipt_ledger
+        if ledger is None or ledger.user != user or ledger.uncovered:
+            return None
+        left_running = ledger.left_running() if outcome == "completed" else set()
+        for item in turn["items"]:
+            kind, native_id = item.get("type"), item.get("id")
+            if kind in _RECEIPT_UNRECORDED_KINDS:
+                continue
+            if native_id in left_running and item.get("status") == "inProgress":
+                continue
+            if not isinstance(native_id, str) or not native_id:
+                return None
+            if _CODEX_RESUME_POSITION_ITEM_ID.fullmatch(native_id):
+                positional = True
+            else:
+                native_ids.add(native_id)
+            source = f"{user.thread_id}:{user.turn_id}:{native_id}"
+            if kind == "userMessage":
+                users += 1
+                if users != 1 or sources or item.get("clientId") != user.client_id:
+                    return None
+                sources.append(source)
+            elif kind in _RECEIPT_MESSAGE_KINDS:
+                if item.get("text"):
+                    listed_kinds[kind] += 1
+                    sources.append(source)
+            elif kind in _RECEIPT_TOOL_KINDS:
+                if _user_shell_command(item) is not None or (
+                    kind not in _RECEIPT_STATUSLESS_KINDS
+                    and item.get("status") not in _RECEIPT_FINAL_TOOL_STATUSES
+                ):
+                    return None
+                listed_kinds[kind] += 1
+                if _codex_tool_call_from_item(item) is not None:
+                    sources.extend((f"{source}:call", f"{source}:output"))
+                elif not _is_unrecorded_web_search(item):
+                    return None
+            else:
+                return None  # Unsupported side effects, child turns, or unknown item shape.
+        if users != 1:
+            return None
+        proven = ledger.proven_sources(
+            listed_kinds=listed_kinds, native_ids=native_ids, completed=outcome == "completed"
+        )
+        if proven is None and positional:
+            _logger.warning(
+                "Codex turn has no complete live record; leaving it unproven: turn_id=%s",
+                user.turn_id,
+            )
+            return None
+        sources = proven if proven is not None else [*sources, *ledger.closing]
+        return NativeTurnTerminalEvidence(**user.model_dump(), outcome=outcome, source_ids=sources)
+    except (KeyError, TypeError, ValueError, TimeoutError, OSError, CodexAppServerResponseError):
+        return None
+
+
 async def _handle_terminal_turn_boundary(
     client: httpx.AsyncClient,
     *,
@@ -5809,7 +6212,25 @@ async def _handle_terminal_turn_boundary_inner(
         if terminal.edge is not None:
             if on_status_edge is not None:
                 on_status_edge(terminal.edge)
-            await _post_turn_status_edge(client, session_id, terminal.edge)
+            evidence = None
+            if (
+                preparation_error is None
+                and bridge_dir is not None
+                and codex_client is not None
+                and forwarder_state is not None
+            ):
+                evidence = await _read_native_terminal_evidence(
+                    codex_client, bridge_dir, params, forwarder_state
+                )
+            posted = await _post_turn_status_edge(
+                client,
+                session_id,
+                terminal.edge,
+                **({"native_turn_terminal": evidence} if evidence is not None else {}),
+            )
+            if posted and evidence is not None and forwarder_state is not None:
+                forwarder_state.receipt_turn = None
+                forwarder_state.receipt_ledger = None
             if forwarder_state is not None and terminal.edge.status == "failed":
                 forwarder_state.turn_failure_surfaced = True
                 await forwarder_state.forget_posted_terminals()
@@ -7589,6 +8010,9 @@ async def _handle_completed_item_inner(
         turn_id,
         item_type,
     )
+    ledger = forwarder_state.receipt_ledger if forwarder_state is not None else None
+    if ledger is not None and item_type != "userMessage":
+        ledger.observe(params, item)
     # Child-spawn items register sessions; they do not append transcript records
     # and must not go through the dedup gate.
     # Completed spawns may run on child routes so nested children attach to the
@@ -7628,7 +8052,11 @@ async def _handle_completed_item_inner(
     if source_id is None:
         return
     if item_type == "userMessage":
-        posted = await _post_user_message(client, session_id, params, item, source_id=source_id)
+        if ledger is not None:
+            ledger.observe(params, item)
+        posted = await _post_user_message(
+            client, session_id, params, item, source_id=source_id, forwarder_state=forwarder_state
+        )
         if posted and forwarder_state is not None:
             turn_id = _turn_id_from_payload(params)
             if turn_id:
@@ -7645,10 +8073,20 @@ async def _handle_completed_item_inner(
         # bubbles. Recover and post the turn's user message first so it
         # always takes the earlier position.
         await _ensure_user_message_posted(client, session_id, params, forwarder_state)
-        await _post_agent_message(client, session_id, params, item, source_id=source_id)
+        posted = await _post_agent_message(client, session_id, params, item, source_id=source_id)
+        if ledger is not None:
+            if posted:
+                ledger.record(params, source_id)
+            if posted or not item.get("text"):
+                ledger.settle(params, item)
         return
     if item_type == "plan":
-        await _post_plan_item(client, session_id, params, item, source_id=source_id)
+        posted = await _post_plan_item(client, session_id, params, item, source_id=source_id)
+        if ledger is not None:
+            if posted:
+                ledger.record(params, source_id)
+            if posted or not item.get("text"):
+                ledger.settle(params, item)
         return
     if _user_shell_command(item) is not None:
         await _post_user_shell_item(
@@ -7669,7 +8107,7 @@ async def _handle_completed_item_inner(
                 file_observer_bridge_dir if file_observer_bridge_dir is not None else bridge_dir,
                 item,
             )
-        await _post_tool_item(
+        posted = await _post_tool_item(
             client,
             session_id,
             params,
@@ -7677,6 +8115,12 @@ async def _handle_completed_item_inner(
             forwarder_state=forwarder_state,
             source_id=source_id,
         )
+        if posted and ledger is not None:
+            ledger.record(params, f"{source_id}:call")
+            ledger.record(params, f"{source_id}:output")
+            ledger.settle(params, item)
+        elif ledger is not None and _is_unrecorded_web_search(item):
+            ledger.settle(params, item)
 
 
 async def _maybe_persist_interrupted_partial_text(
@@ -7725,6 +8169,8 @@ async def _maybe_persist_interrupted_partial_text(
     if not text:
         return
     scoped_params = _params_with_turn_id(params, turn_id)
+    if (ledger := forwarder_state.receipt_ledger) is not None and ledger.covers(scoped_params):
+        ledger.provable = False  # The partial record has no native item.
     await _ensure_user_message_posted(client, session_id, scoped_params, forwarder_state)
     await _post_interrupted_partial_agent_message(client, session_id, scoped_params, text)
 
@@ -7824,7 +8270,7 @@ async def _flush_turn_diff(
     thread_id = _thread_id_from_params(params) or "thread"
     source_id = f"{thread_id}:{turn_id}:turn-diff"
     async with _conversation_item_delivery_scope(session_id):
-        await _post_external_item(
+        posted = await _post_external_item(
             client,
             session_id,
             item_type="function_call",
@@ -7837,7 +8283,7 @@ async def _flush_turn_diff(
             response_id=response_id,
             source_id=f"{source_id}:call",
         )
-        await _post_external_item(
+        posted &= await _post_external_item(
             client,
             session_id,
             item_type="function_call_output",
@@ -7845,6 +8291,12 @@ async def _flush_turn_diff(
             response_id=response_id,
             source_id=f"{source_id}:output",
         )
+    ledger = forwarder_state.receipt_ledger
+    if ledger is not None and ledger.covers(_params_with_turn_id(params, turn_id)):
+        if posted:
+            ledger.closing = [f"{source_id}:call", f"{source_id}:output"]
+        else:
+            ledger.uncovered = True
 
 
 async def _handle_collab_item(
@@ -8826,6 +9278,7 @@ async def _ensure_user_message_posted(
         recovered_params,
         user_item,
         source_id=source_id,
+        forwarder_state=forwarder_state,
     ):
         forwarder_state.note_user_message_posted(turn_id)
 
@@ -8868,6 +9321,7 @@ async def _post_user_message(
     item: _JsonObject,
     *,
     source_id: str | None = None,
+    forwarder_state: _CodexForwarderState | None = None,
 ) -> bool:
     """
     Persist a Codex user message observed from the TUI.
@@ -8904,6 +9358,21 @@ async def _post_user_message(
             session_id,
             _source_id(params, item),
         )
+    evidence = None
+    if (
+        forwarder_state is not None
+        and text
+        and not has_file_block
+        and not item_data.get("is_meta")
+    ):
+        with contextlib.suppress(ValidationError):
+            evidence = NativeTurnUserEvidence.model_validate(
+                {
+                    "client_id": item.get("clientId"),
+                    "thread_id": _thread_id_from_params(params),
+                    "turn_id": _turn_id_from_payload(params),
+                }
+            )
     return await _post_external_item(
         client,
         session_id,
@@ -8911,6 +9380,8 @@ async def _post_user_message(
         item_data=item_data,
         response_id=_response_id(params),
         source_id=source_id or _source_id(params, item),
+        native_turn_user=evidence,
+        receipt_state=forwarder_state,
     )
 
 
@@ -9105,7 +9576,7 @@ async def _post_tool_item(
     *,
     forwarder_state: _CodexForwarderState | None,
     source_id: str,
-) -> None:
+) -> bool:
     """
     Mirror one completed Codex built-in tool call into Omnigent history.
 
@@ -9123,11 +9594,11 @@ async def _post_tool_item(
         "command": "/bin/zsh -lc 'pwd'", "aggregatedOutput": "/repo\n",
         "exitCode": 0}``.
     :param forwarder_state: Optional state tracking calls posted at item start.
-    :returns: None.
+    :returns: Whether both halves were accepted by the server.
     """
     tool_call = _codex_tool_call_from_item(item)
     if tool_call is None:
-        return
+        return False
     if forwarder_state is None or not forwarder_state.take_posted_tool_call(tool_call.call_id):
         if (
             await _post_tool_call_item(
@@ -9139,8 +9610,8 @@ async def _post_tool_item(
             )
             is None
         ):
-            return
-    await _post_external_item(
+            return False
+    return await _post_external_item(
         client,
         session_id,
         item_type="function_call_output",
@@ -9449,6 +9920,11 @@ def _web_search_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | N
     )
 
 
+def _is_unrecorded_web_search(item: _JsonObject) -> bool:
+    """Return whether a ``webSearch`` names no query, so no durable record shows it."""
+    return item.get("type") == "webSearch" and _codex_tool_call_from_item(item) is None
+
+
 def _image_view_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
     """
     Build a tool call from a Codex ``imageView`` item.
@@ -9514,11 +9990,39 @@ def _image_generation_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCa
     )
 
 
-# Codex built-in tool item types this forwarder mirrors into Omnigent history.
-# ``mcpToolCall`` is intentionally absent: its event shape has not been
-# verified, so it is logged-but-skipped rather than mirrored with guessed
-# fields. Add it here once its real shape is captured.
+def _mcp_tool_call(call_id: str, item: _JsonObject) -> _CodexToolCall | None:
+    """Map the installed Codex app-server's verified McpToolCallThreadItem.
+
+    Source: ``codex app-server generate-json-schema`` (0.174.0), ThreadReadResponse.
+    The native client still executes MCP; this only preserves its public history.
+    """
+    server, tool, arguments = item.get("server"), item.get("tool"), item.get("arguments")
+    if not isinstance(server, str) or not server or not isinstance(tool, str) or not tool:
+        return None
+    if not isinstance(arguments, dict) or item.get("status") not in {
+        "inProgress",
+        "completed",
+        "failed",
+    }:
+        return None
+    result, error = item.get("result"), item.get("error")
+    if result is not None and not isinstance(result, dict):
+        return None
+    if error is not None and not isinstance(error, dict):
+        return None
+    payload = error if error is not None else result
+    output = (_json_string(payload) or "") if payload is not None else ""
+    return _CodexToolCall(
+        call_id=call_id,
+        name=tool if server == "omnigent" else f"{server}__{tool}",
+        arguments=arguments,
+        output=output,
+    )
+
+
+# Native tool items mirror through the original durable conversation-item path.
 _TOOL_ITEM_BUILDERS: dict[str, _ToolItemBuilder] = {
+    "mcpToolCall": _mcp_tool_call,
     "commandExecution": _command_execution_tool_call,
     "fileChange": _file_change_tool_call,
     "webSearch": _web_search_tool_call,
@@ -9542,6 +10046,8 @@ async def _post_external_item(
     response_id: str,
     message_id: str | None = None,
     source_id: str | None = None,
+    native_turn_user: NativeTurnUserEvidence | None = None,
+    receipt_state: _CodexForwarderState | None = None,
 ) -> bool:
     """
     Post one external conversation item to AP.
@@ -9568,6 +10074,9 @@ async def _post_external_item(
         data["message_id"] = message_id
     if source_id is not None:
         data["source_id"] = _bounded_source_id(source_id)
+
+    if native_turn_user is not None:
+        data["native_turn_user"] = native_turn_user.model_dump()
 
     async def _post() -> httpx.Response | None:
         return await _post_session_event(
@@ -9603,6 +10112,16 @@ async def _post_external_item(
             response.text[:1000],
         )
         return False
+    if native_turn_user is not None and receipt_state is not None:
+        try:
+            acknowledgement = response.json()
+            if (
+                isinstance(acknowledgement, dict)
+                and acknowledgement.get("native_turn_receipt_recorded") is True
+            ):
+                receipt_state.begin_receipt(native_turn_user, source_id)
+        except ValueError:
+            pass
     return True
 
 
@@ -9616,6 +10135,7 @@ async def _post_status(
     reauth_required: bool = False,
     compaction_model: str | None = None,
     selected_model: str | None = None,
+    native_turn_terminal: NativeTurnTerminalEvidence | None = None,
 ) -> bool:
     """
     Publish a native Codex status edge.
@@ -9634,6 +10154,8 @@ async def _post_status(
     :param compaction_model: Previous model a failed pre-turn compaction ran
         on, so the server can explain that switching models won't help.
     :param selected_model: The thread's selected model for that failure.
+    :param native_turn_terminal: Terminal evidence to commit with the edge. If the
+        server refuses it, the edge is published without it.
     :returns: ``True`` when the server accepted the edge.
     """
     data: _JsonObject = {"status": status}
@@ -9646,6 +10168,8 @@ async def _post_status(
     if compaction_model is not None and selected_model is not None:
         data["compaction_model"] = compaction_model
         data["selected_model"] = selected_model
+    if native_turn_terminal is not None:
+        data["native_turn_terminal"] = native_turn_terminal.model_dump()
     async with _conversation_item_delivery_scope(session_id):
         response = await _post_session_event(
             client,
@@ -9653,6 +10177,28 @@ async def _post_status(
             event_type="external_session_status",
             data=data,
         )
+        if (
+            native_turn_terminal is not None
+            and response is not None
+            and response.status_code == 409
+        ):
+            # The server refuses unverified evidence before it applies any part of
+            # the edge. The turn still ended: without this, the session looks busy
+            # until its caller times out. Report the end and leave it unproven.
+            _logger.warning(
+                "native turn evidence refused; publishing its status unproven: "
+                "session=%s response_id=%s status=%s",
+                session_id,
+                response_id,
+                status,
+            )
+            del data["native_turn_terminal"]
+            response = await _post_session_event(
+                client,
+                session_id,
+                event_type="external_session_status",
+                data=data,
+            )
     _log_failed_session_event_post("external_session_status", response)
     return response is not None and response.status_code < 400
 
@@ -9661,6 +10207,8 @@ async def _post_turn_status_edge(
     client: httpx.AsyncClient,
     session_id: str,
     edge: _CodexTurnStatusEdge | None,
+    *,
+    native_turn_terminal: NativeTurnTerminalEvidence | None = None,
 ) -> bool:
     """
     Publish one Codex turn lifecycle edge if a valid edge was derived.
@@ -9722,6 +10270,11 @@ async def _post_turn_status_edge(
             reauth_required=reauth_required,
             compaction_model=edge.compaction_model,
             selected_model=edge.selected_model,
+            **(
+                {"native_turn_terminal": native_turn_terminal}
+                if native_turn_terminal is not None
+                else {}
+            ),
         )
 
 
@@ -10290,6 +10843,10 @@ def _session_usage_data_from_params(params: _JsonObject) -> dict[str, int] | Non
         # cumulative (SET) semantics as ``cumulative_input_tokens``.
         if isinstance(cached_input_tokens, int) and cached_input_tokens >= 0:
             data["cumulative_cache_read_input_tokens"] = cached_input_tokens
+        # Also part of ``inputTokens``. Older Codex versions do not report it.
+        cache_write_tokens = total.get("cacheWriteInputTokens")
+        if isinstance(cache_write_tokens, int) and cache_write_tokens >= 0:
+            data[_CACHE_WRITE_KEY] = cache_write_tokens
     # ``context_tokens`` drives the context-window ring in the web UI. It
     # must reflect the CURRENT context occupancy (how much of the window
     # the latest turn consumed), NOT the cumulative total across all turns.

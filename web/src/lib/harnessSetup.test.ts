@@ -268,6 +268,26 @@ describe("harnessReadinessOnHost", () => {
     expect(harnessWarningBadgeText("cli-unresponsive")).toBe("not responding");
   });
 
+  it("blocks a harness its host is still preparing without asking for setup", () => {
+    const host = hostWith({ "codex-native": "preparing" });
+    expect(harnessReadinessOnHost("codex-native", host)).toMatchObject({
+      state: "unavailable",
+      reason: "preparing",
+      selectable: false,
+      explanation: { label: "Preparing Codex" },
+    });
+    expect(harnessUnavailableReasonOnHost("codex-native", host)).toBe("preparing");
+    // Not "needs setup", even where the setup feature collapses other reasons.
+    expect(harnessWarningBadgeText("preparing", true)).toBe("preparing");
+
+    const failed = hostWith({ "codex-native": "preparation-failed" });
+    expect(harnessReadinessOnHost("codex-native", failed)).toMatchObject({
+      reason: "preparation-failed",
+      selectable: false,
+    });
+    expect(harnessWarningBadgeText("preparation-failed", true)).toBe("preparation failed");
+  });
+
   it("marks host-wide unavailability as irrelevant to harness fallback", () => {
     expect(
       harnessReadinessOnHost("codex-native", {

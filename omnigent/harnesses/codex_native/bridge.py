@@ -15,7 +15,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -179,6 +179,66 @@ CODEX_APP_SERVER_STOPPED = CodexStartupFailure(
 
 
 @dataclass(frozen=True)
+class CodexReceiptProcessBinding:
+    """Local process identity for one version-verified direct Codex launch."""
+
+    instance: str
+    executable: str
+    identity: tuple[int, int, int, int]
+    pid: int
+    created_at: float
+
+    def is_live(self) -> bool:
+        import psutil
+
+        from omnigent.harnesses.codex_native.executable import process_executable
+        from omnigent.inner.codex_executor import _codex_binary_identity
+
+        try:
+            proc = psutil.Process(self.pid)
+            return (
+                proc.create_time() == self.created_at
+                and proc.is_running()
+                and _codex_binary_identity(self.executable) == self.identity
+                and _codex_binary_identity(process_executable(self.pid)) == self.identity
+            )
+        except (psutil.Error, OSError):
+            return False
+
+    @classmethod
+    def parse(cls, raw: object) -> CodexReceiptProcessBinding | None:
+        if not isinstance(raw, dict):
+            return None
+        instance, executable, identity, pid, created_at = (
+            raw.get("instance"),
+            raw.get("executable"),
+            raw.get("identity"),
+            raw.get("pid"),
+            raw.get("created_at"),
+        )
+        if (
+            not isinstance(instance, str)
+            or not instance
+            or not isinstance(executable, str)
+            or not Path(executable).is_absolute()
+            or not isinstance(identity, list)
+            or len(identity) != 4
+            or any(type(x) is not int for x in identity)
+            or type(pid) is not int
+            or pid <= 0
+            or not isinstance(created_at, (int, float))
+        ):
+            return None
+        return cls(
+            instance,
+            executable,
+            (identity[0], identity[1], identity[2], identity[3]),
+            pid,
+            created_at,
+        )
+
+
+@dataclass(frozen=True)
 class CodexNativeBridgeState:
     """
     Runtime state shared by the native Codex wrapper and harness.
@@ -212,6 +272,19 @@ class CodexNativeBridgeState:
     pending_shell_parent_turn_id: str | None = None
     active_shell_turn_id: str | None = None
     active_turn_revision: int = 0
+    receipt_process: CodexReceiptProcessBinding | None = None
+
+    def receipt_instance(self) -> str | None:
+        if self.receipt_process is None or not self.receipt_process.is_live():
+            return None
+        binding = (
+            self.receipt_process.instance,
+            self.session_id,
+            self.thread_id,
+            self.socket_path,
+            self.codex_home,
+        )
+        return hashlib.sha256(json.dumps(binding).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1088,6 +1161,9 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: CodexNativeBridgeState
                     "pending_shell_parent_turn_id": state.pending_shell_parent_turn_id,
                     "active_shell_turn_id": state.active_shell_turn_id,
                     "active_turn_revision": state.active_turn_revision,
+                    "receipt_process": asdict(state.receipt_process)
+                    if state.receipt_process
+                    else None,
                 },
                 handle,
                 sort_keys=True,
@@ -1755,6 +1831,7 @@ def read_bridge_state_result(bridge_dir: Path) -> CodexNativeBridgeStateRead:
             active_turn_revision=(
                 value if isinstance(value := raw.get("active_turn_revision"), int) else 0
             ),
+            receipt_process=CodexReceiptProcessBinding.parse(raw.get("receipt_process")),
         ),
         "ready",
     )

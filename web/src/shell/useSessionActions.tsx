@@ -35,6 +35,7 @@ import {
 import { automationDeletedWith, useDeleteSourceAutomations } from "@/lib/automationFromSession";
 import type { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useNavigate } from "@/lib/routing";
+import { isStillStopping } from "@/lib/sessionsApi";
 import { useArchivePrompt } from "./ArchivePrompt";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import { ForkSessionDialog } from "./ForkSessionDialog";
@@ -416,6 +417,10 @@ export function useSessionActions({
                   // surfaces as a toast since the dialog is already gone.
                   setStopOpen(false);
                   const reportFailure = (err: unknown) => {
+                    if (isStillStopping(err)) {
+                      showToast(err.message);
+                      return;
+                    }
                     const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
                     showToast(`Couldn't stop the session${detail}`);
                   };

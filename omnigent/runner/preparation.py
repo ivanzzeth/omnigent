@@ -11,6 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from omnigent.errors import OmnigentError
 from omnigent.host.identity_env import HOST_ID_ENV_VAR
 from omnigent.inner._proc import remember_process_group, spawn_kwargs
 from omnigent.inner._subprocess_lifecycle import (
@@ -24,6 +25,7 @@ from omnigent.runner.preparation_protocol import (
     preparation_digest,
 )
 from omnigent.runner.project_prepare import run_prepare_command
+from omnigent.runner.workspace import approved_workspace
 
 
 def local_path(root: Path, relative: str) -> Path:
@@ -158,7 +160,8 @@ async def prepare_session(
                 status="unsupported", reason="restricted_native_boundary_requires_adapter"
             )
             return result
-        root = workspace.resolve(strict=True)
+        phase = "workspace"
+        root = approved_workspace(workspace).resolve(strict=True)
         result["workspace"] = str(root)
         # The task owns these cache/home directories. Do not borrow a shared
         # writable environment or a user's global package configuration.
@@ -300,6 +303,8 @@ async def prepare_session(
             result.update(
                 status="passed", validation_status="passed", reason="current_target_checked"
             )
+    except OmnigentError:
+        result.update(reason="workspace_changed")
     except TimeoutError:
         result.update(reason="preparation_timeout")
     except PermissionError:

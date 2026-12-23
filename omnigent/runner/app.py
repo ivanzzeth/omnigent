@@ -3268,10 +3268,10 @@ def create_runner_app(
             snapshot = init_context.envelope.snapshot
             binding = snapshot.preparation
             assert binding is not None
-            if (
-                snapshot.workspace is None
-                or binding.run_id != snapshot.labels.get("lingxiao_run_id")
-                or binding.agent_id != snapshot.labels.get("lingxiao_agent_id")
+            from omnigent.runner.preparation_protocol import preparation_matches_session
+
+            if snapshot.workspace is None or not preparation_matches_session(
+                binding, labels=snapshot.labels, policy=snapshot.execution_policy
             ):
                 return JSONResponse(
                     status_code=409, content={"error": "preparation_binding_mismatch"}
@@ -4405,10 +4405,16 @@ def create_runner_app(
                     ),
                 },
             )
+        binding = await asyncio.to_thread(_native_runtime.native_turn_receipt_binding, session_id)
         return JSONResponse(
             status_code=200,
             content={
                 "id": session_id,
+                **(
+                    {"native_turn_receipt": {"instance": binding[0], "thread_id": binding[1]}}
+                    if binding
+                    else {}
+                ),
                 "agent_id": agent_id,
                 "status": status,
                 "created_at": int(created_at),
@@ -6138,13 +6144,18 @@ def create_runner_app(
     ) -> None:
         import json as _json
 
+        cached_init = _session_init_envelopes.get(session_id)
+        native_policy = cached_init[1].snapshot.execution_policy if cached_init else None
+        if native_policy is not None:
+            required_tools = frozenset(native_policy.tools.required)
+
         from omnigent.harnesses.claude_native.bridge import (
             BRIDGE_ID_LABEL_KEY,
             TOOLS_CHANGED_READY_TIMEOUT_S,
             ClaudeBridgeNotReady,
             bridge_dir_for_bridge_id,
-            cursor_issue_relay_id,
             post_tools_changed,
+            required_tool_relay_id,
             start_tool_relay,
         )
 
@@ -6218,7 +6229,12 @@ def create_runner_app(
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.bridge_dir == bridge_dir
-            and (not required_tools or cursor_issue_relay_id(bridge_dir, session_id=session_id))
+            and (
+                not required_tools
+                or required_tool_relay_id(
+                    bridge_dir, session_id=session_id, required_tools=required_tools
+                )
+            )
         ):
             return
 
@@ -6260,7 +6276,10 @@ def create_runner_app(
                 and current.routing_available == routing_stamp()
                 and current.bridge_dir == bridge_dir
                 and (
-                    not required_tools or cursor_issue_relay_id(bridge_dir, session_id=session_id)
+                    not required_tools
+                    or required_tool_relay_id(
+                        bridge_dir, session_id=session_id, required_tools=required_tools
+                    )
                 )
             ):
                 return
@@ -6268,6 +6287,8 @@ def create_runner_app(
         if required_tools and not required_tools <= {
             str(tool.get("name")) for tool in relay_schemas
         }:
+            if native_policy is not None:
+                raise RuntimeError("native_mcp_required_tools_missing")
             return  # Do not cache a failed managed discovery as a valid relay.
 
         _captured_session_id = session_id
@@ -6982,6 +7003,12 @@ def create_runner_app(
             await _ensure_comment_relay_started(
                 conv, explicit_bridge_dir=codex_bdir, await_notify=False
             )
+            cached_init = _session_init_envelopes.get(conv)
+            native_policy = cached_init[1].snapshot.execution_policy if cached_init else None
+            if native_policy is not None and native_policy.tools.required:
+                from omnigent.harnesses.native_tool_startup import require_discovery
+
+                await require_discovery(codex_bdir, conv)
         elif harness_name == "antigravity-native":
             from omnigent.harnesses.antigravity_native.bridge import (
                 ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -8364,6 +8391,18 @@ def create_runner_app(
                 authorized_command = shell_command_from_input(body.get("content"))
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
+        if isinstance(body, dict) and body.get("native_turn_receipt_version") == 1:
+            binding = await asyncio.to_thread(
+                _native_runtime.native_turn_receipt_binding, conversation_id
+            )
+            if (
+                binding is None
+                or binding[0] != body.get("native_turn_receipt_instance")
+                or body.get("type") != "message"
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "native_turn_receipt_unavailable"}
+                )
         body_type = body.get("type") if isinstance(body, dict) else None
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "

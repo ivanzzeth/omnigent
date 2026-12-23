@@ -19,8 +19,10 @@ parameterization produces additional collected cases.
 | [test_settings.py](test_settings.py) | Settings | 20 |
 | [test_side_chat.py](test_side_chat.py) | Side chat | 1 |
 | [test_subagents.py](test_subagents.py) | Subagents | 16 |
+| [test_terminal_receipt.py](test_terminal_receipt.py) | Terminal receipts | 21 |
 | [test_turn_errors.py](test_turn_errors.py) | Turn errors | 50 |
 | [test_usage.py](test_usage.py) | Usage | 2 |
+| [test_usage_run.py](test_usage_run.py) | Usage across launches | 9 |
 | [test_user_messages.py](test_user_messages.py) | User messages | 6 |
 
 Helpers shared by multiple modules live in `_support.py`; helpers used by one

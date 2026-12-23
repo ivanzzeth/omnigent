@@ -1686,3 +1686,39 @@ async def test_explicit_mcp_approval_precedes_start_return_and_failure_tears_dow
         client.close.assert_awaited_once()
     finally:
         await server.close()
+
+
+@pytest.mark.parametrize(
+    ("native", "reason"), [(False, "is a script"), (True, "is version 0.156.1")]
+)
+async def test_codex_without_receipts_still_starts_and_says_why(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    native: bool,
+    reason: str,
+) -> None:
+    """Only a caller that needs a receipt depends on the exact Codex version."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    codex = tmp_path / "codex"
+    codex.write_text(
+        '#!/bin/sh\n[ "$1" = --version ] && echo codex-cli 0.156.1 && exit\nexec sleep 60\n'
+    )
+    codex.chmod(0o755)
+    if native:
+        monkeypatch.setattr(codex_native_app_server, "is_native_executable", lambda _path: True)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", workspace)
+    server.codex_path = str(codex)
+
+    with caplog.at_level(logging.INFO):
+        await server._spawn_app_server_process("unix:///tmp/codex.sock")
+    try:
+        assert server.proc is not None
+        assert server.proc.returncode is None
+        assert server.receipt_process is None
+        assert reason in caplog.text
+    finally:
+        await server.close()

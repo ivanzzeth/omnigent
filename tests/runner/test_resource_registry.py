@@ -42,6 +42,7 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 from tests.runner.helpers import make_test_terminal_instance
 
 # Stands in for Claude: completes OSC negotiation, reports working, then one report per key.
@@ -207,13 +208,16 @@ async def test_claude_program_status_real_launch_and_fallback(
         # Real elapsed time, longer than the pane idle threshold.
         # custom-lint: disable-next=sleep-then-assert -- the fixed window is what's tested
         await asyncio.sleep(1.4)
-        assert statuses == [("running", None)]
+        # A slow launch may report the quiet screen as idle, but only before the turn runs.
+        turn = statuses.index(("running", None))
+        assert statuses[turn:] == [("running", None)]
+        assert set(statuses[:turn]) <= {("idle", None)}
         # Child and other-app reports are ignored. The permission report arrives on the
         # same stream after them, so once it is published they have all been read.
         for key in ("x", "o", "a", "y", "b"):
             await instance.send(keys=key)
         await wait_status("running", "permission prompt")
-        assert statuses == [("running", None), ("running", "permission prompt")]
+        assert statuses[turn:] == [("running", None), ("running", "permission prompt")]
         for source in ("reconnect", "forwarded_idle"):
             before = len(statuses)
             if source == "reconnect":
@@ -364,12 +368,12 @@ async def test_claude_osc_error_is_not_failed_again_once_the_hook_lands(
         poller = registry._status_pollers["osc-test"]
         raw_status = Mock(wraps=poller._on_status)
         monkeypatch.setattr(poller, "_on_status", raw_status)
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(budget(5.0)):
             while instance.program_status.child_pid is None:
                 await asyncio.sleep(0.02)
         await _wait_for_status_edge(statuses, ("running", None))
         await instance.send(keys="e")
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(budget(5.0)):
             while instance.program_status.status is None or (
                 instance.program_status.status.state != "error"
             ):
@@ -383,7 +387,7 @@ async def test_claude_osc_error_is_not_failed_again_once_the_hook_lands(
         epoch = registry.session_activity_epoch("osc-test")
         before = len(statuses)
         await instance.send(keys="w")
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(budget(5.0)):
             while len(statuses) == before:
                 await asyncio.sleep(0.02)
         assert statuses[-1] == ("running", None)

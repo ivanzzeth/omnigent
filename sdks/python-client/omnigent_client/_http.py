@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from typing import Literal
 from urllib.parse import quote, urlsplit
 
 
@@ -39,9 +40,14 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
-def session_url(base_url: str, session_id: str, *subpath: str) -> str:
+def session_url(
+    base_url: str,
+    session_id: str,
+    *subpath: str,
+    route_prefix: Literal["/v1/sessions", "/org/v2/sessions"] = "/v1/sessions",
+) -> str:
     """
-    Build ``{base_url}/v1/sessions/{session_id}[/segment...]``.
+    Build a session URL, using ``/v1/sessions`` by default.
 
     Every segment must be one opaque path component. Empty strings,
     ``.``, ``..`` and anything containing ``/`` are rejected before a
@@ -58,6 +64,7 @@ def session_url(base_url: str, session_id: str, *subpath: str) -> str:
         ``"conv_abc123"``.
     :param subpath: Further segments after the id, e.g. ``"items"`` or
         a caller-supplied elicitation id.
+    :param route_prefix: Session route family.
     :returns: The absolute URL, e.g.
         ``"http://localhost:8000/v1/sessions/conv_abc123/items"``.
     :raises ValueError: If any segment is not a single path component.
@@ -67,4 +74,4 @@ def session_url(base_url: str, session_id: str, *subpath: str) -> str:
         if not segment or segment in (".", "..") or "/" in segment:
             raise ValueError(f"invalid session URL segment {segment!r}")
     encoded = (quote(segment, safe="") for segment in segments)
-    return "/".join((f"{base_url}/v1/sessions", *encoded))
+    return "/".join((f"{base_url}{route_prefix}", *encoded))

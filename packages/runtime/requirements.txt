@@ -1,0 +1,37 @@
+omnigent-protocol==0.24.0.post6
+omnigent-client==0.24.0.post6
+pyyaml>=6.0,<7
+json5>=0.10,<1
+openai>=1.0,<2.45
+rich>=14,<16
+prompt_toolkit>=3.0,<4
+mcp>=1.0,<2
+jsonschema>=4.20,<5
+starlette>=1.0.1,<2
+uvicorn[standard]>=0.30,<1
+websockets>=10.4,<15
+httpx>=0.27,<1
+ftfy>=6.0
+psutil>=5.9,<8
+frizbee>=0.13,<1
+cel-python>=0.5
+google-re2<1.1.20261208; sys_platform == 'darwin' and ('Version 22.' in platform_version or 'Version 23.' in platform_version)
+keyring>=24,<26
+pillow>=12.2,<14
+tomlkit>=0.12,<1
+anyio>=4.0,<5
+cachetools>=5.0,<8
+filelock>=3.0
+click>=8.0,<10
+fastapi>=0.100,<1
+pexpect>=4.9,<5; platform_system != 'Windows'
+pyte>=0.8,<1; platform_system != 'Windows'
+pydantic>=2.0,<3
+zstandard>=0.22,<1
+tiktoken>=0.7,<1
+opentelemetry-api>=1.20,<2
+claude-agent-sdk>=0.1.62
+openai-agents>=0.0.17
+packaging>=23,<27
+certifi>=2026.10.19
+protobuf>=6,<8

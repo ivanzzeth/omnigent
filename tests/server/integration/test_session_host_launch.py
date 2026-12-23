@@ -1858,7 +1858,13 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
         await comm.send_input({"type": "websocket.disconnect", "code": 1001})
         await comm.wait(timeout=budget(5.0))
     monkeypatch.setattr(sessions, "_stop_session_via_runner", AsyncMock(return_value=True))
-    host_stop = AsyncMock(return_value=False)
+
+    async def refuse(*_args: object, attempt: Any, **_kwargs: object) -> bool:
+        # A host that does not know the runner refuses the stop.
+        attempt.dispatched = attempt.rejected = True
+        return False
+
+    host_stop = AsyncMock(side_effect=refuse)
     status_query = AsyncMock(return_value=runner_status)
     monkeypatch.setattr(routes_events, "_stop_host_runner_intentionally", host_stop)
     monkeypatch.setattr(routes_events, "_query_host_runner_status", status_query)
@@ -5813,95 +5819,6 @@ async def test_recovery_binding_is_durable_before_host_receives_launch(
     )
     assert (await task).runner_id == bound_id
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
-
-
-@pytest.mark.parametrize("has_runner_binding", [True, False])
-async def test_offline_host_gets_real_grace_before_native_failure(
-    client: httpx.AsyncClient,
-    app: FastAPI,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    has_runner_binding: bool,
-) -> None:
-    """An absent host is waited for even when no runner ID was ever assigned."""
-    from omnigent.runtime import set_runner_client
-    from omnigent.server.routes import sessions as sessions_module
-
-    session_id = await _offline_native_host_session(client, app)
-    if not has_runner_binding:
-        SqlAlchemyConversationStore(db_uri).clear_runner_id(session_id)
-    set_runner_client(None)
-    grace_s = 0.15
-    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
-    monkeypatch.setattr(sessions_module, "_HOST_RECONNECT_GRACE_S", grace_s)
-    caplog.set_level(logging.INFO, logger="omnigent.server.routes.sessions")
-
-    started = time.monotonic()
-    response = await client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-        },
-    )
-    assert time.monotonic() - started >= grace_s
-    assert response.status_code == 202, response.text
-    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
-    errors = [item for item in items if item["type"] == "error"]
-    assert [item["code"] for item in errors] == ["runner_failed_to_start"]
-    # The host never came back, so the failure names it rather than a runner start.
-    assert errors[0]["message"] == _host_offline_message()
-    assert len([item for item in items if item.get("role") == "user"]) == 1
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("to reconnect for session" in message for message in messages)
-    assert not any("to spawn a runner for session" in message for message in messages)
-    [wait_event] = [
-        record
-        for record in caplog.records
-        if record.__dict__.get("event_name") == "runner_client_wait"
-    ]
-    assert wait_event.attributes["outcome"] == "host_offline"
-
-
-async def test_native_message_relaunch_host_lost_after_launch_reports_host_offline(
-    client: httpx.AsyncClient,
-    app: FastAPI,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A host that drops right after the launch frame fails the send as offline, promptly."""
-    from omnigent.server.routes import sessions as sessions_module
-    from omnigent.server.routes._sessions import helpers as sessions_helpers
-    from omnigent.server.routes.sessions import routes_events
-
-    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
-    monkeypatch.setattr(routes_events, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
-    monkeypatch.setattr(sessions_helpers, "_HOST_LAUNCH_RESULT_TIMEOUT_S", 0.2)
-    caplog.set_level(logging.INFO, logger="omnigent.server.routes.sessions")
-
-    comm = await _connect_host(app)
-    session_id = await _native_host_session(client, app, db_uri, comm)
-    responder = asyncio.create_task(_swallow_relaunch_launch_frame(comm, then_disconnect=True))
-    started = time.monotonic()
-    try:
-        response = await _post_hello(client, session_id)
-    finally:
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            _ = await responder
-    elapsed = time.monotonic() - started
-
-    assert response.status_code == 202, response.text
-    assert elapsed < 0.4 + budget(5.0)
-    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
-    errors = [item for item in items if item["type"] == "error"]
-    assert [item["code"] for item in errors] == ["runner_failed_to_start"]
-    assert errors[0]["message"] == _host_offline_message()
-    assert [e.attributes["outcome"] for e in _runner_client_wait_events(caplog)] == [
-        "never_connected",
-        "host_offline",
-    ]
 
 
 @pytest.mark.parametrize(

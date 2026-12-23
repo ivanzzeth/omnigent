@@ -27,8 +27,10 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, SupportsIndex, SupportsInt, TypeVar, cast
+from urllib.parse import quote
 
 import click
 import httpx
@@ -66,7 +68,13 @@ from omnigent.harness_aliases import (
     harness_account_key,
     is_claude_sdk_harness_name,
 )
-from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
+from omnigent.harness_availability import (
+    HARNESS_BINARY_MISSING,
+    HARNESS_PREPARATION_FAILED,
+    HARNESS_PREPARING,
+    HarnessAvailability,
+)
+from omnigent.harnesses.codex_native.executable import CodexUnavailableError, ManagedCodex
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
@@ -168,7 +176,20 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.identity_env import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.managed_worktree import ManagedWorktree, WorktreeLease, acquire_workspace
-from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.paths import _local_data_dir
+from omnigent.host.runner_exit import (
+    RunnerExitRecords,
+    RunnerLaunchRecords,
+    execution_ended,
+    runner_exit_confirmed,
+    runner_exit_status,
+)
+from omnigent.host.runner_zygote import (
+    RUNNER_STOP_GRACE_S,
+    ZygoteManager,
+    ZygoteRunnerProc,
+    ZygoteUnavailable,
+)
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
@@ -228,6 +249,7 @@ from omnigent.runner.identity import (
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
+    RUNNER_WORKSPACE_TARGET_ENV_VAR,
     runner_sign_in_is_pending,
     token_bound_runner_id,
 )
@@ -258,7 +280,7 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
 )
-from omnigent.version import VERSION
+from omnigent.version import VERSION, client_release_problem
 
 if TYPE_CHECKING:
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -336,6 +358,12 @@ HARNESS_LOGIN_COMPLETION_TIMEOUT_S = 15 * 60.0
 # cadence so quick-probe staleness never exceeds a full-refresh window.
 HARNESS_READINESS_QUICK_PROBE_CACHE_TTL_S = 60.0
 _quick_probe_cache: dict[str, float] = {}
+
+_NATIVE_CODEX = frozenset({"codex-native", "native-codex"})
+_CODEX_FIRST_CHECK_S = 10.0
+_CODEX_RECHECK_S = 60.0
+_CODEX_RETRY_BASE_S = 30.0
+_CODEX_RETRY_MAX_S = 600.0
 _quick_probe_cached: dict[str, bool] = {}
 
 
@@ -964,11 +992,64 @@ _RETRYABLE_UPGRADE_STATUSES: frozenset[int] = frozenset({408, 429})
 # kills a live host with running sessions.
 _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 
+# How long a runner may take to disappear after it was killed.
+_RUNNER_KILL_WAIT_S = 5.0
+
 # Max chars of a rejected-upgrade response body surfaced in the operator-facing
 # error. The server's own refusals (_refuse_upgrade) are short plain text, but
 # an edge/proxy can answer with a multi-KB HTML error page; cap it so a legit
 # refusal reason stays readable and a stray HTML blob can't flood the terminal.
 _UPGRADE_BODY_MAX_CHARS = 300
+
+
+# The service's own statement that this host's connection is over for good.
+_HOST_CONNECTION_ENDED_CODE = "host_connection_ended"
+
+
+def _refusal_code(body: bytes) -> str | None:
+    """Return the service's machine-readable ``code`` from a refused upgrade, if any."""
+    try:
+        refusal = json.loads(body)
+    except ValueError:
+        return None
+    code = refusal.get("code") if isinstance(refusal, dict) else None
+    return code if isinstance(code, str) else None
+
+
+_WORKSPACE_LEAVES_ROOT = "path links outside this machine's workspace root"
+
+
+def _is_inside(root: Path, path: Path) -> bool:
+    """Whether *path* or one of its parents is the directory *root*.
+
+    Directories are compared by identity: one volume can accept several spellings
+    of the same name, for example another case or Unicode form on macOS.
+    """
+    try:
+        expected = os.stat(root)
+    except OSError:
+        return False
+    for parent in (path, *path.parents):
+        try:
+            if os.path.samestat(os.stat(parent), expected):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _leaves_repository_root(root: Path | None, path: str) -> bool:
+    """Whether *path* goes through the owner's root but links to somewhere outside it.
+
+    An alias of the root itself (such as macOS ``/tmp``) counts as the root. A path
+    that never enters the root is a separate choice this check does not restrict.
+
+    :param root: Resolved local-owner root, or ``None`` when none was chosen.
+    :param path: Absolute path on this machine, e.g. ``"/srv/work/project"``.
+    """
+    if root is None:
+        return False
+    return _is_inside(root, Path(path)) and not _is_inside(root, Path(os.path.realpath(path)))
 
 
 class HostConnectError(Exception):
@@ -986,7 +1067,14 @@ class HostConnectError(Exception):
 
     The message is the full, user-facing explanation including the
     suggested fix; it is printed verbatim by :func:`run_host_process`.
+
+    :param status: HTTP status of the refusal when the server answered, e.g.
+        ``410``; lets callers that must not print server text pick their own.
     """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _build_runner_env(
@@ -1260,6 +1348,7 @@ class _RunnerHandle:
         or superseded launches, even after the exit watcher pops them.
     :param create_time: Process start time recorded while the runner was
         alive, used to reject a reused PID before signalling a forked runner.
+    :param status_superseded: A new same-ID launch invalidated this observation target.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1268,6 +1357,7 @@ class _RunnerHandle:
     connect_marker: Path | None = None
     stop_requested: bool = False
     create_time: float | None = None
+    status_superseded: bool = False
 
 
 @dataclass(frozen=True)
@@ -1323,6 +1413,10 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+class _MixedClientReleaseError(click.ClickException):
+    exit_code = 78
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1342,6 +1436,7 @@ class HostProcess:
         interactive_shells: list[str] | None = None,
         repository_root: Path | None = None,
         server_still_ours: Callable[[], bool] | None = None,
+        managed_codex: ManagedCodex | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1353,10 +1448,16 @@ class HostProcess:
         :param repository_root: Optional local-owner repository root; never read from a frame.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
+        :param managed_codex: Provides native Codex on a host whose callers need
+            its turns proven finished. Without it, any installed Codex is used.
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
         """
+        release_problem = client_release_problem()
+        if release_problem is not None:
+            # Also reached from a host client too old to check this itself.
+            raise _MixedClientReleaseError(release_problem)
         self._repository_root = (
             repository_root.expanduser().resolve() if repository_root is not None else None
         )
@@ -1384,6 +1485,11 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._runner_exits: RunnerExitRecords[_RunnerHandle] = RunnerExitRecords()
+        self._runner_launches = RunnerLaunchRecords(
+            _local_data_dir() / "runner-launches" / quote(identity.host_id, safe="")
+        )
+        self._runner_launches.prune()
         self._worktree_leases: dict[int, WorktreeLease] = {}
         from omnigent.onboarding.provider_config import load_config
 
@@ -1557,6 +1663,58 @@ class HostProcess:
         self._lifecycle_lock = lifecycle_lock
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lifecycle_lost = asyncio.Event()
+        # Why native Codex cannot run here yet; only a host that manages it says so.
+        self._managed_codex = managed_codex
+        self._codex_problem = None if managed_codex is None else "it is still being checked"
+        self._codex_failed = False
+        self._codex_checked = asyncio.Event()
+        self._codex_state_changed = False
+        self._codex_task: asyncio.Task[None] | None = None
+
+    def _codex_unavailable_reason(self) -> str | None:
+        """Say why this host cannot run native Codex now, when it manages its own."""
+        if self._managed_codex is None or self._codex_problem is not None:
+            return self._codex_problem
+        if not self._managed_codex.unchanged():
+            return "the Codex this host uses was replaced and is being checked again"
+        return None
+
+    async def _prepare_codex_loop(self, codex: ManagedCodex) -> None:
+        """Keep a Codex ready whose turns can be proven finished."""
+        loop = asyncio.get_running_loop()
+
+        def report(message: str, *, failed: bool = False) -> None:
+            if failed != self._codex_failed:
+                self._codex_failed = failed
+                self._codex_state_changed = True
+            if message != self._codex_problem:
+                self._codex_problem = message
+                _logger.info("Codex: %s", message)
+                _print_host_status(f"Codex: {message}")
+            loop.call_soon_threadsafe(self._codex_checked.set)
+
+        retry_s = _CODEX_RETRY_BASE_S
+        while True:
+            try:
+                path = await self._run_host_subprocess_in_thread(lambda: codex.select(report))
+            except Exception as error:
+                if not isinstance(error, CodexUnavailableError):
+                    _logger.exception("Could not prepare Codex")
+                report(str(error), failed=True)
+                await asyncio.sleep(retry_s)
+                retry_s = min(retry_s * 2, _CODEX_RETRY_MAX_S)
+                continue
+            if self._codex_problem is not None or os.environ.get("OMNIGENT_CODEX_PATH") != path:
+                # Runners, sign-in and readiness all resolve Codex from this name.
+                os.environ["OMNIGENT_CODEX_PATH"] = path
+                self._codex_problem, self._codex_failed = None, False
+                _invalidate_quick_probe_cache()
+                self._codex_state_changed = True
+                _logger.info("Codex: using %s", path)
+                _print_host_status(f"Codex: ready ({path})")
+            self._codex_checked.set()
+            retry_s = _CODEX_RETRY_BASE_S
+            await asyncio.sleep(_CODEX_RECHECK_S)
 
     def _tracked_runner_pids(self) -> set[int]:
         """Return child PIDs whose exit status still belongs to a process handle.
@@ -1704,12 +1862,7 @@ class HostProcess:
         return await asyncio.shield(task)
 
     def _release_worktree_lease(self, proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
-        exited = (
-            proc.physical_exit_confirmed()
-            if isinstance(proc, ZygoteRunnerProc)
-            else proc.poll() is not None
-        )
-        if exited:
+        if runner_exit_confirmed(proc):
             lease = self._worktree_leases.pop(id(proc), None)
             if lease is not None:
                 lease.release()
@@ -1860,6 +2013,10 @@ class HostProcess:
         body = " ".join(raw_body.decode("utf-8", "replace").split())
         if len(body) > _UPGRADE_BODY_MAX_CHARS:
             body = body[:_UPGRADE_BODY_MAX_CHARS] + "…"
+        if exc.response.status_code == 410 and (
+            _refusal_code(raw_body) != _HOST_CONNECTION_ENDED_CODE
+        ):
+            return None
         return self._classify_http_status(exc.response.status_code, body)
 
     def _classify_http_status(self, status: int, body: str = "") -> HostConnectError | None:
@@ -1965,6 +2122,15 @@ class HostProcess:
                 f"`{cli_invocation()} host reset-id` to mint a fresh host id "
                 "for this machine and retry, or ask an administrator to "
                 "remove the existing host registration. " + self._login_fix_hint()
+            )
+        if status == 410:
+            # The caller has matched the service's own code, which a proxy in
+            # front of it cannot produce; a connected host stops too.
+            return HostConnectError(
+                "Connection ended (HTTP 410): this host's connection was revoked or "
+                "has expired. Retrying will not help; ask the organization for a new "
+                "claim code and enroll again.",
+                status=status,
             )
         # Any other permanent 4xx (e.g. a 400 for a malformed host id, or an
         # edge/proxy rejection): the server's own body is the authoritative
@@ -2121,6 +2287,11 @@ class HostProcess:
                     harness=frame.harness,
                 ),
             )
+            # Again at launch: a directory may have become a link since the create.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, frame.workspace
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
             try:
                 lease = acquire_workspace(
                     self._repository_root, self._identity.host_id, frame.workspace
@@ -2179,6 +2350,14 @@ class HostProcess:
                     error_code=str(exc).partition(":")[0],
                     error_category=ErrorCategory.CONFIG,
                 )
+
+        codex_problem = self._codex_unavailable_reason()
+        if codex_problem is not None and frame.harness in _NATIVE_CODEX:
+            return self._launch_failed(
+                frame,
+                f"Codex is not ready on host {self._identity.name!r}: {codex_problem}",
+                error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
+            )
 
         has_binding = (
             frame.harness is not None
@@ -2310,6 +2489,28 @@ class HostProcess:
         # The connected Host owns identity; caller passthrough cannot replace it.
         env[HOST_ID_ENV_VAR] = self._identity.host_id
         env[HOST_NAME_ENV_VAR] = self._identity.name
+        env.pop(RUNNER_WORKSPACE_TARGET_ENV_VAR, None)
+        if self._repository_root is not None:
+            target = await asyncio.to_thread(os.path.realpath, workspace)
+            # Read the target first: a swap in between is then refused right here.
+            if await asyncio.to_thread(
+                _leaves_repository_root, self._repository_root, str(workspace)
+            ):
+                return self._launch_failed(frame, _WORKSPACE_LEAVES_ROOT)
+            env[RUNNER_WORKSPACE_TARGET_ENV_VAR] = target
+            if not await asyncio.to_thread(_is_inside, self._repository_root, Path(target)):
+                _logger.warning(
+                    "Launching session %r in %r, outside the workspace root %r",
+                    frame.session_id or "<unknown>",
+                    target,
+                    str(self._repository_root),
+                )
+                print(
+                    "  ! Session runs outside the workspace root\n"
+                    f"    workspace: {target!r}\n"
+                    f"    workspace root: {str(self._repository_root)!r}",
+                    flush=True,
+                )
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -2353,10 +2554,16 @@ class HostProcess:
         # abandoned fork would never be watched, stopped, or reaped, and the
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
+        self._invalidate_runner_exit(runner_id)
+
+        def spawn_and_record() -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
+            self._runner_launches.discard(runner_id)
+            spawned, output = self._spawn_runner_proc(env, _session_slug, workspace)
+            self._runner_launches.remember(runner_id, spawned.pid)
+            return spawned, output
+
         with self._host_subprocess_op():
-            spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
-            )
+            spawn = asyncio.ensure_future(asyncio.to_thread(spawn_and_record))
             try:
                 proc, log_path = await asyncio.shield(spawn)
                 # A runner now exists and may connect on its own.
@@ -2397,7 +2604,7 @@ class HostProcess:
         # The pops run under the _runner_lifecycle_lock the frame
         # dispatcher holds (mirroring _handle_stop, so the watcher reads
         # the exit as intentional); the SIGTERM/SIGKILL round itself is
-        # detached so a stop that waits out its 5s grace cannot
+        # detached so a stop that waits out its grace cannot
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
@@ -2414,8 +2621,10 @@ class HostProcess:
             superseded = []
         for rid, handle in superseded:
             self._runners.pop(rid, None)
+            self._runner_exits.remember(rid, handle)
             handle.stop_requested = True
             self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+        self._runner_exits.discard(runner_id)
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
@@ -2658,6 +2867,7 @@ class HostProcess:
         """
         handle = self._runners.pop(frame.runner_id, None)
         if handle is not None:
+            self._runner_exits.remember(frame.runner_id, handle)
             handle.stop_requested = True
         return handle
 
@@ -2676,6 +2886,31 @@ class HostProcess:
         :param handle: The handle from :meth:`_claim_runner_for_stop`.
         :returns: Result frame with status.
         """
+        stopping = self._runner_exits.get(frame.runner_id) if handle is None else None
+        if stopping is not None:
+            # An earlier stop is on it, or it exited; signalling again would cut it short.
+            deadline = time.monotonic() + RUNNER_STOP_GRACE_S + _RUNNER_KILL_WAIT_S
+            while time.monotonic() < deadline:
+                if await asyncio.to_thread(runner_exit_confirmed, stopping.proc):
+                    return await self._acknowledge_stop(
+                        frame, partial(execution_ended, frame.runner_id, stopping.proc.pid)
+                    )
+                await asyncio.sleep(0.05)
+        elif handle is None:
+
+            def recorded_end() -> bool:
+                return self._runner_launches.status(frame.runner_id) == "dead"
+
+            # A runner can outlive the host that launched it and keep working.
+            if frame.runner_id not in self._runners and await asyncio.to_thread(
+                self._runner_launches.stop, frame.runner_id, timeout=RUNNER_STOP_GRACE_S
+            ):
+                _logger.info("Stopped runner %s of an earlier host", frame.runner_id)
+                return await self._acknowledge_stop(frame, recorded_end)
+            if await asyncio.to_thread(self._runner_launches.status, frame.runner_id) == (
+                "leftover"
+            ):
+                return await self._acknowledge_stop(frame, recorded_end)
         if handle is None:
             return HostStopRunnerResultFrame(
                 request_id=frame.request_id,
@@ -2693,10 +2928,32 @@ class HostProcess:
             runner_id=frame.runner_id,
             session_id=handle.session_id,
         )
-        return HostStopRunnerResultFrame(
-            request_id=frame.request_id,
-            status="stopped",
+        return await self._acknowledge_stop(
+            frame, partial(execution_ended, frame.runner_id, handle.proc.pid)
         )
+
+    async def _acknowledge_stop(
+        self, frame: HostStopRunnerFrame, ended: Callable[[], bool]
+    ) -> HostStopRunnerResultFrame:
+        """Answer a stop once nothing the exited runner started is left running.
+
+        Without an answer the server says the session is still stopping. Answering
+        early would pass a Codex that is still at work off as stopped.
+
+        :param frame: The stop request frame.
+        :param ended: Blocking check whether everything the runner started is gone.
+        """
+        deadline = time.monotonic() + RUNNER_STOP_GRACE_S + _RUNNER_KILL_WAIT_S
+        while not await asyncio.to_thread(ended):
+            if time.monotonic() > deadline:
+                return HostStopRunnerResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error=f"processes of runner {frame.runner_id} are still running",
+                )
+            self._trigger_maintenance("runner_stopped")
+            await asyncio.sleep(0.2)
+        return HostStopRunnerResultFrame(request_id=frame.request_id, status="stopped")
 
     def _spawn_superseded_stop(
         self, runner_id: str, handle: _RunnerHandle, session_id: str
@@ -2765,13 +3022,13 @@ class HostProcess:
         :param proc: The runner process handle (Popen or zygote shim).
         """
         if isinstance(proc, ZygoteRunnerProc):
-            proc.stop()
+            proc.stop(RUNNER_STOP_GRACE_S)
             return
         if proc.poll() is not None:
             return
         proc.terminate()
         try:
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=RUNNER_STOP_GRACE_S)
         except subprocess.TimeoutExpired:
             proc.kill()
             # Bounded: a bare wait() would hang if the handle can't observe the
@@ -2780,6 +3037,11 @@ class HostProcess:
             # window, then move on.
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
+
+    def _invalidate_runner_exit(self, runner_id: str) -> None:
+        self._runner_exits.discard(runner_id)
+        if handle := self._runners.get(runner_id):
+            handle.status_superseded = True
 
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]
@@ -2807,9 +3069,11 @@ class HostProcess:
         status queries remain independent.
 
         A tracked running process is ``alive`` (booting or serving), an
-        exited process is ``dead``, and an untracked runner with no pending
-        launch is ``unknown``. The server can recover promptly in the latter
-        two cases.
+        exited original process is ``dead``, including a recently retired handle
+        and one whose recorded launch identity is gone after a Host restart, once
+        everything it registered is gone too. Until then it is ``unknown``, and
+        cleanup is requested without waiting for it.
+        Without an original identity or a pending launch it is ``unknown``.
 
         :param frame: The status query frame.
         :returns: Liveness, or ``sign_in_pending`` for an exact bounded startup wait.
@@ -2817,16 +3081,28 @@ class HostProcess:
         while pending := self._pending_runner_launches.get(frame.runner_id):
             # Shield shared completions from a status request's cancellation.
             await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
-        handle = self._runners.get(frame.runner_id)
+        handle = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
         if handle is None:
+            # A restarted Host has no handle but may still know the runner.
+            recorded = await asyncio.to_thread(self._runner_launches.status, frame.runner_id)
+            relaunched = (
+                frame.runner_id in self._runners
+                or self._runner_exits.get(frame.runner_id) is not None
+                or frame.runner_id in self._pending_runner_launches
+            )
+            # It has no tunnel to this Host's launch, so a live one is not "coming".
+            status = "unknown" if relaunched or recorded == "alive" else recorded
+        elif handle.status_superseded:
             status = "unknown"
         else:
-            # poll() is a lock-free waitpid for a direct-Popen runner, but a
-            # blocking control-socket round-trip (bounded only by the 30s
-            # control timeout, and contended against a booting zygote) for a
-            # zygote-forked one — so run it off the loop, matching
-            # _watch_runner / _handle_stop, lest a slow zygote stall the daemon.
-            status = "alive" if await asyncio.to_thread(handle.proc.poll) is None else "dead"
+            # Keep process observation off the control loop and use the same
+            # physical-exit primitive as worktree lease release.
+            status = await asyncio.to_thread(runner_exit_status, handle.proc)
+            if status == "dead" and not await asyncio.to_thread(
+                execution_ended, frame.runner_id, handle.proc.pid
+            ):
+                # The server takes "dead" as proof that the execution ended.
+                status = "leftover"
             if (
                 status == "alive"
                 and not handle.stop_requested
@@ -2838,6 +3114,16 @@ class HostProcess:
                 and not handle.stop_requested
             ):
                 status = "sign_in_pending"
+            current = self._runners.get(frame.runner_id) or self._runner_exits.get(frame.runner_id)
+            if (
+                current is not handle
+                or handle.status_superseded
+                or self._pending_runner_launches.get(frame.runner_id)
+            ):
+                status = "unknown"
+        if status == "leftover":
+            self._trigger_maintenance("runner_status")
+            status = "unknown"
         return HostRunnerStatusResultFrame(
             request_id=frame.request_id,
             status=status,
@@ -2878,6 +3164,7 @@ class HostProcess:
             # an intentional termination, not a crash to report.
             return
         self._runners.pop(runner_id)
+        self._runner_exits.remember(runner_id, handle)
         self._release_worktree_lease(handle.proc)
         self._trigger_maintenance("runner_exited")
         had_connected = None
@@ -3175,6 +3462,13 @@ class HostProcess:
                 status="failed",
                 exists=False,
                 error=f"realpath failed: {exc.strerror or str(exc)}",
+            )
+        if _leaves_repository_root(self._repository_root, expanded):
+            return HostStatResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                exists=False,
+                error=_WORKSPACE_LEAVES_ROOT,
             )
         from stat import S_ISDIR, S_ISREG
 
@@ -4353,8 +4647,6 @@ class HostProcess:
 
     def _fetch_skill_bundle(self, frame: HostSkillsFrame) -> httpx.Response:
         """Read the bound session bundle using this host's existing credentials."""
-        from urllib.parse import quote
-
         from omnigent.automations_availability import (
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
@@ -5158,8 +5450,16 @@ class HostProcess:
         startup: bool,
     ) -> dict[str, HarnessAvailability] | None:
         """Collect harness readiness without letting a probe break the channel."""
+        if startup and self._managed_codex is not None:
+            # Usually an instant check; a download reports itself and is not waited for.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._codex_checked.wait(), _CODEX_FIRST_CHECK_S)
         try:
-            return await self._run_host_subprocess_in_thread(configured_harness_map)
+            configured = await self._run_host_subprocess_in_thread(configured_harness_map)
+            if self._codex_unavailable_reason() is not None:
+                state = HARNESS_PREPARATION_FAILED if self._codex_failed else HARNESS_PREPARING
+                configured.update({h: state for h in _NATIVE_CODEX if h in configured})
+            return configured
         except Exception as exc:
             _logger.exception("Host harness readiness probe failed")
             if startup:
@@ -5398,6 +5698,10 @@ class HostProcess:
         self._reaper_task = asyncio.create_task(
             self._orphan_reaper_loop(), name="host-orphan-reaper"
         )
+        if self._managed_codex is not None:
+            self._codex_task = asyncio.create_task(
+                self._prepare_codex_loop(self._managed_codex), name="host-codex"
+            )
         # Bind this daemon's lifetime to its registry record before starting
         # host-owned cleanup. The previous daemon holds this lock until its
         # runners have been terminated, so the delayed startup pass cannot
@@ -5647,6 +5951,12 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._capability_init_task
                 self._capability_init_task = None
+            if self._codex_task is not None and self._managed_codex is not None:
+                self._managed_codex.cancel()
+                self._codex_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._codex_task
+                self._codex_task = None
             if self._zygote_prestart_task is not None:
                 self._zygote_prestart_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5720,12 +6030,17 @@ class HostProcess:
             if handle.proc.poll() is None:
                 _logger.info("Terminating runner %s on shutdown", runner_id)
                 handle.proc.terminate()
+        # One shared budget: a runner killed mid-shutdown leaves its terminals behind.
+        # This runs on Ctrl-C and fatal errors. A service manager's SIGTERM ends the
+        # process at once, and each runner then cleans up when it sees its parent gone.
+        deadline = time.monotonic() + RUNNER_STOP_GRACE_S
         for handle in self._runners.values():
             try:
-                handle.proc.wait(timeout=5.0)
+                handle.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 handle.proc.kill()
-        for handle in self._runners.values():
+        for runner_id, handle in self._runners.items():
+            self._runner_exits.remember(runner_id, handle)
             self._release_worktree_lease(handle.proc)
         self._runners.clear()
 
@@ -6207,13 +6522,17 @@ class HostProcess:
             generation = self._capability_generation
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            refresh_full = configured is None or now >= next_full
+            refresh_full = configured is None or now >= next_full or self._codex_state_changed
+            self._codex_state_changed = False
             if now >= next_quick:
                 next_quick = now + HARNESS_READINESS_REFRESH_INTERVAL_S
                 if not refresh_full and configured is not None:
                     try:
                         refresh_full = await asyncio.to_thread(
-                            _unavailable_harness_became_ready, configured
+                            _unavailable_harness_became_ready,
+                            configured
+                            if self._codex_unavailable_reason() is None
+                            else {k: v for k, v in configured.items() if k not in _NATIVE_CODEX},
                         )
                     except Exception:
                         _logger.exception("Host harness quick readiness probe failed")

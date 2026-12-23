@@ -10,7 +10,9 @@ import time
 from queue import Empty, Queue
 from typing import Any, cast
 
+from omnigent._platform import background_probe_env
 from omnigent.harness_accounts import HarnessAccount, HarnessAccounts
+from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner import _proc
 from omnigent.onboarding.opencode_auth import _ENV_PROVIDER_VARS, opencode_auth_summary
 
@@ -30,7 +32,7 @@ class _StdioJsonRpc:
         timeout_s: float = _PROBE_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        codex = shutil.which("codex")
+        codex = shutil.which(resolve_harness_path("codex") or "codex")
         if codex is None:
             raise FileNotFoundError("codex is not installed")
         self._deadline = time.monotonic() + timeout_s
@@ -39,6 +41,7 @@ class _StdioJsonRpc:
         self._lines: Queue[str | None] = Queue()
         self._proc = subprocess.Popen(
             [codex, "app-server"],
+            env=background_probe_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -125,7 +128,7 @@ def _codex_account(
     deadline: float,
     cancel_event: threading.Event | None,
 ) -> HarnessAccount | None:
-    if shutil.which("codex") is None:
+    if shutil.which(resolve_harness_path("codex") or "codex") is None:
         return None
     rpc: _StdioJsonRpc | None = None
     try:
@@ -183,6 +186,7 @@ def _run_json_command(
     try:
         process = subprocess.Popen(
             argv,
+            env=background_probe_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

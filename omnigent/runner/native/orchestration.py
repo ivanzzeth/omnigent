@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         CodexNativeAppServer,
     )
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.usage_run import UsageCounts
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
@@ -94,6 +95,7 @@ from omnigent.native.native_coding_agents import (
 from omnigent.native.native_dispatch import resolve_hook
 from omnigent.pi_prompt import pi_prompt_args
 from omnigent.process_logging import process_log_reference
+from omnigent.protocol.execution_policy import NativeExecutionPolicy, execution_policy_for_session
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runner.memory_guidance import (
     claude_memory_import_note,
@@ -122,6 +124,7 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.workspace import approved_workspace, require_approved
 from omnigent.spec.types import AgentSpec
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -334,6 +337,9 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
     if app_server is None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         return
+    # First: closing the forwarder waits for Codex, which would work on meanwhile.
+    with contextlib.suppress(Exception):
+        await app_server.stop_turns()
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
     if registered_server is app_server:
@@ -361,16 +367,18 @@ async def teardown_all_codex_native_app_servers() -> None:
     ``DELETE /v1/sessions``, but a host stop tears the runner down without
     deleting each session first, so those never fire.
 
-    Iterates a snapshot of the registered session ids and delegates to
+    Takes a snapshot of the registered session ids and delegates to
     :func:`teardown_codex_native_app_server` (which cancels the forwarder and
     closes the server). Best-effort and idempotent: a session already torn
     down is a no-op.
 
     :returns: None.
     """
-    for session_id in list(_AUTO_CODEX_APP_SERVERS):
-        with contextlib.suppress(Exception):
-            await teardown_codex_native_app_server(session_id)
+    # Together, so that no session works on while another one is being closed.
+    await asyncio.gather(
+        *(teardown_codex_native_app_server(session_id) for session_id in _AUTO_CODEX_APP_SERVERS),
+        return_exceptions=True,
+    )
 
 
 async def teardown_opencode_native_server(session_id: str) -> None:
@@ -512,6 +520,32 @@ _AUTO_CODEX_APP_SERVERS: dict[str, CodexNativeAppServer] = {}
 # differs from the session id's, and the terminal-reuse check reads the app-server's
 # stop record there once the server is gone.
 _AUTO_CODEX_BRIDGE_DIRS: dict[str, Path] = {}
+
+
+def native_turn_receipt_binding(session_id: str) -> tuple[str, str] | None:
+    """Read only the live registered app-server and exact published bridge."""
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+
+    server = _AUTO_CODEX_APP_SERVERS.get(session_id)
+    bridge_dir = _AUTO_CODEX_BRIDGE_DIRS.get(session_id)
+    if (
+        server is None
+        or bridge_dir is None
+        or server.proc is None
+        or server.proc.returncode is not None
+    ):
+        return None
+    state = read_bridge_state(bridge_dir)
+    if (
+        state is None
+        or state.session_id != session_id
+        or state.receipt_process is None
+        or state.receipt_process != server.receipt_process
+        or state.socket_path != server.listen_url
+    ):
+        return None
+    instance = state.receipt_instance()
+    return (instance, state.thread_id) if instance else None
 
 
 def codex_native_bridge_dir(session_id: str) -> Path:
@@ -837,6 +871,7 @@ class _CodexNativeLaunchConfig:
     reasoning_effort: str | None = None
     bridge_id: str | None = None
     git_metadata_grant: GitMetadataGrant | None = None
+    execution_policy: NativeExecutionPolicy | None = None
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
@@ -1113,6 +1148,7 @@ def _runner_workspace_dir() -> str:
     """
     workspace = os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
     if workspace:
+        require_approved(workspace)
         return workspace
     try:
         return str(Path.cwd())
@@ -1138,6 +1174,7 @@ def _claude_session_workspace(session_workspace: str | None) -> Path:
         raise OmnigentError(
             "The session workspace is not a directory.", code=ErrorCode.WORKSPACE_MISSING
         )
+    require_approved(workspace)
     return workspace
 
 
@@ -1173,7 +1210,7 @@ def _codex_session_workspace(session_workspace: str | None) -> Path:
         session snapshot nor ``OMNIGENT_RUNNER_WORKSPACE``).
     """
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return Path(raw.strip()).expanduser().resolve()
+    return approved_workspace(raw)
 
 
 def _pi_session_workspace(session_workspace: str | None) -> Path:
@@ -1184,13 +1221,13 @@ def _pi_session_workspace(session_workspace: str | None) -> Path:
     :returns: Workspace path for the terminal cwd.
     """
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return Path(raw.strip()).expanduser().resolve()
+    return approved_workspace(raw)
 
 
 def _kiro_session_workspace(session_workspace: str | None) -> Path:
     """Resolve the cwd for a runner-owned Kiro terminal."""
     raw = session_workspace or _required_runner_env("OMNIGENT_RUNNER_WORKSPACE")
-    return Path(raw.strip()).expanduser().resolve()
+    return approved_workspace(raw)
 
 
 # A runner->server ``GET /v1/sessions/<id>`` launch-config read can time out
@@ -1666,6 +1703,9 @@ async def _codex_native_launch_config(
     ):
         raise RuntimeError("Git metadata grant no longer matches the session binding")
     return _CodexNativeLaunchConfig(
+        execution_policy=execution_policy_for_session(
+            snapshot.get("execution_policy"), session_id
+        ),
         git_metadata_grant=grant,
         workspace=_codex_session_workspace(session_workspace),
         policy_server_url=_required_runner_env("RUNNER_SERVER_URL"),
@@ -5646,6 +5686,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.usage_run import rollout_usage_start
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6111,11 +6152,22 @@ async def _auto_create_codex_terminal(
     )
 
     write_mcp_bridge_config(bridge_dir)
+    from omnigent.harnesses.native_tool_startup import EPOCH_ENV, begin
+
+    policy = launch_config.execution_policy
+    startup_epoch = (
+        begin(bridge_dir, session_id, policy.tools.required)
+        if policy and policy.tools.required
+        else None
+    )
     # Codex snapshots MCP tools when loading a thread. Refresh the relay left
     # by a previous launch before app-server startup or thread/resume discovers it.
+    # Keep notification asynchronous: the lazy MCP server may not exist yet.
     if ensure_comment_relay is not None:
         await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
     mcp_overrides = codex_mcp_config_overrides(bridge_dir)
+    if startup_epoch:
+        mcp_overrides.append(f"mcp_servers.omnigent.env.{EPOCH_ENV}={json.dumps(startup_epoch)}")
 
     # Omnigent coordinates for the codex-native policy hook. The hook runs as a
     # separate subprocess that POSTs tool calls to /policies/evaluate, so
@@ -6240,11 +6292,6 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         turn_routing=launch_config.turn_routing,
     )
-    # Codex can list tools during startup or resume, before the first turn.
-    # Keep notification asynchronous: its lazy MCP server may not exist yet.
-    if ensure_comment_relay is not None:
-        await ensure_comment_relay(session_id, explicit_bridge_dir=bridge_dir, await_notify=False)
-
     app_server.listen_url = codex_ws_url
     await app_server.start()
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
@@ -6256,6 +6303,7 @@ async def _auto_create_codex_terminal(
     )
     retained_resume_client: CodexAppServerClient | None = None
     terminal_cli: _CodexTerminalCli | None = None
+    thread_usage_start: UsageCounts | None = None
     if launch_config.external_session_id is not None:
         from omnigent.harnesses.codex_native.main import _find_codex_rollout
 
@@ -6263,6 +6311,8 @@ async def _auto_create_codex_terminal(
             resume_rollout = await asyncio.to_thread(
                 _find_codex_rollout, codex_home, launch_config.external_session_id
             )
+            # Read before Codex appends to it: this is where its counter continues.
+            thread_usage_start = await asyncio.to_thread(rollout_usage_start, resume_rollout)
             terminal_cli = await _resolve_codex_terminal_cli(
                 workspace=workspace, app_server=app_server, resume=True
             )
@@ -6406,6 +6456,7 @@ async def _auto_create_codex_terminal(
                     socket_path=codex_ws_url,
                     thread_id=launch_config.external_session_id,
                     codex_home=str(codex_home),
+                    receipt_process=app_server.receipt_process,
                     # The session workspace: without it the executor falls back
                     # to the runner process's own cwd when starting turns.
                     cwd=workspace,
@@ -6499,6 +6550,7 @@ async def _auto_create_codex_terminal(
                 subagent_router=_codex_router,
                 turn_router=_codex_turn_router,
                 relaunch_terminal=relaunch_terminal,
+                thread_usage_start=thread_usage_start,
             )
         ),
         name=f"codex-forwarder-{session_id}",
@@ -6844,8 +6896,10 @@ async def _codex_discover_thread_and_forward(
         supervise_forwarder,
         wait_for_thread_started,
     )
+    from omnigent.harnesses.codex_native.usage_run import CodexUsageRun, zero_usage
     from omnigent.runner._entry import (
         _make_auth_token_factory,
+        _runner_tunnel_binding_token_from_env,
         _RunnerDatabricksAuth,
     )
 
@@ -7081,9 +7135,8 @@ async def _codex_discover_thread_and_forward(
             _logger.exception("Codex permission initialization failed for %s", session_id)
             return
 
-        if login_required or startup_pending_recorded:
-            # The user signed in (or the TUI otherwise started a thread):
-            # the pre-recorded fail-fast cause no longer applies.
+        if login_required or sign_in_recorded:
+            # The sign-in is done: a turn arriving during Plan setup waits for the state.
             clear_bridge_startup_error(bridge_dir)
         if apply_plan_mode is not None:
             await apply_plan_mode(thread_id)
@@ -7094,6 +7147,7 @@ async def _codex_discover_thread_and_forward(
                 socket_path=codex_ws_url,
                 thread_id=thread_id,
                 codex_home=str(codex_home),
+                receipt_process=app_server.receipt_process if app_server is not None else None,
                 # The session workspace: without it the executor falls back
                 # to the runner process's own cwd when starting turns.
                 cwd=workspace,
@@ -7151,6 +7205,13 @@ async def _codex_discover_thread_and_forward(
                 exc_info=True,
             )
 
+        # Keep callback authority on the runner's own HTTP client. The native
+        # app-server and model subprocess do not receive this binding header.
+        from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+        binding_token = _runner_tunnel_binding_token_from_env()
+        if binding_token:
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
         await supervise_forwarder(
             base_url=server_url,
             headers=headers,
@@ -7161,6 +7222,7 @@ async def _codex_discover_thread_and_forward(
             client=event_client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            usage_run=CodexUsageRun(thread_id=thread_id, thread_start=zero_usage()),
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -7210,6 +7272,7 @@ async def _codex_forward_known_thread(
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    thread_usage_start: UsageCounts | None = None,
 ) -> None:
     """
     Forward a runner-owned Codex terminal that resumes an existing thread.
@@ -7231,13 +7294,17 @@ async def _codex_forward_known_thread(
     :param turn_router: First-message routing endpoint this launch
         started, torn down alongside the subagent one.
     :param relaunch_terminal: Forwarded to :func:`supervise_forwarder`.
+    :param thread_usage_start: Count the resumed thread continues from. ``None``
+        leaves this launch's usage unknown instead of guessing it.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
     from omnigent.harnesses.codex_native.bridge import record_app_server_stopped
     from omnigent.harnesses.codex_native.forwarder import supervise_forwarder
+    from omnigent.harnesses.codex_native.usage_run import CodexUsageRun
     from omnigent.runner._entry import (
         _make_auth_token_factory,
+        _runner_tunnel_binding_token_from_env,
         _RunnerDatabricksAuth,
     )
 
@@ -7247,6 +7314,13 @@ async def _codex_forward_known_thread(
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
         headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        # Keep callback authority on the runner's own HTTP client. The native
+        # app-server and model subprocess do not receive this binding header.
+        from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+        binding_token = _runner_tunnel_binding_token_from_env()
+        if binding_token:
+            headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
         await supervise_forwarder(
             base_url=server_url,
             headers=headers,
@@ -7257,6 +7331,9 @@ async def _codex_forward_known_thread(
             client=client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            usage_run=CodexUsageRun(
+                thread_id=thread_id, thread_start=thread_usage_start, resumed=True
+            ),
         )
     except asyncio.CancelledError:
         cancelled = True

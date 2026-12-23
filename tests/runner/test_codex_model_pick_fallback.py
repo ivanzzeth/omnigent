@@ -30,6 +30,7 @@ from tests.runner.conftest import (
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
     REAL_DATABRICKS_PROFILE_CODEX_MODELS,
 )
+from tests.runner.helpers import CodexAppServerDefaults
 
 _CODEX_PATH = "/missing-test-bin/codex"
 _SESSION_ID = "c91a9d508b344ad59c65628ed80b5230"
@@ -205,6 +206,8 @@ async def codex_launch_harness(
         listen_url=None,
         start=AsyncMock(side_effect=lambda: events.append("app-server-start")),
         close=AsyncMock(),
+        receipt_process=CodexAppServerDefaults.receipt_process,
+        git_metadata_grant=CodexAppServerDefaults.git_metadata_grant,
     )
 
     def build_server(**kwargs: Any) -> SimpleNamespace:

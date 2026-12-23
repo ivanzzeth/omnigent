@@ -51,7 +51,7 @@ from typing import NamedTuple
 
 from packaging.version import InvalidVersion, Version
 
-from omnigent._platform import resolve_cli_binary
+from omnigent._platform import background_probe_env, resolve_cli_binary
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.cli_invocation import cli_invocation
 from omnigent.harness_install_spec import HarnessInstallSpec, SetupStep
@@ -986,7 +986,19 @@ def harness_cli_binary(key: str) -> str | None:
         from omnigent.harness_startup_config import resolve_harness_path
 
         command = resolve_harness_path("pi") or command
+    if key == OPENAI_FAMILY and os.environ.get("OMNIGENT_CODEX_PATH", "").strip():
+        return resolve_cli_binary(command, env_var="OMNIGENT_CODEX_PATH")  # As a launch does.
     return resolve_cli_binary(command)
+
+
+def _login_cli_binary(key: str, spec: HarnessInstallSpec) -> str | None:
+    if key == GEMINI_FAMILY:
+        return resolve_cli_binary(spec.binary)
+    if key == OPENAI_FAMILY:
+        from omnigent.harness_startup_config import resolve_harness_path
+
+        return shutil.which(resolve_harness_path(spec.binary) or spec.binary)
+    return shutil.which(spec.binary)
 
 
 def harness_cli_version_satisfies(key: str) -> bool:
@@ -1439,7 +1451,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     spec = harness_install_spec(key)
     if spec is None or spec.status_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    binary = _login_cli_binary(key, spec)
     if binary is None:
         return False
     probe_cwd = _cli_probe_cwd()
@@ -1460,6 +1472,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
         result = run_isolated(
             [binary, *spec.status_args],
             timeout=timeout,
+            env=background_probe_env(),
             # Concurrent probes must not change or restore a shared terminal's input mode.
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -1513,10 +1526,11 @@ def harness_login(key: str) -> bool:
     spec = harness_install_spec(key)
     if spec is None or spec.login_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    binary = _login_cli_binary(key, spec)
     if binary is None:
         return False
-    argv_binary = binary if key == GEMINI_FAMILY else spec.binary
+    on_path = key != GEMINI_FAMILY and binary == shutil.which(spec.binary)
+    argv_binary = spec.binary if on_path else binary
     if harness_cli_logged_in(key):
         return True
     try:

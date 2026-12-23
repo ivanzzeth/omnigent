@@ -29,6 +29,9 @@ RUNNER_ADOPT_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR1", None)
 # in-flight work before exiting on orphaning. ``None`` where undefined.
 RUNNER_FINISH_WORK_SIGNAL: signal.Signals | None = getattr(signal, "SIGUSR2", None)
 RUNNER_WORKSPACE_ENV_VAR = "OMNIGENT_RUNNER_WORKSPACE"
+# Real directory the host approved at launch, set only when its owner chose a
+# workspace root. A native terminal starts later and must not follow a new link.
+RUNNER_WORKSPACE_TARGET_ENV_VAR = "OMNIGENT_RUNNER_WORKSPACE_TARGET"
 RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR = "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN"
 # Exit code of a runner whose tunnel the server refused on credentials before
 # it ever connected, so the launching host reports a sign-in problem rather

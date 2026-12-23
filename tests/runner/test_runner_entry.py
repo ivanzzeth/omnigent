@@ -851,6 +851,8 @@ def test_managed_mint_factory_serves_cached_token_when_refresh_fails(
     :returns: None.
     """
     calls: list[int] = []
+    clock = [time.time()]
+    monkeypatch.setattr("omnigent.runner._entry.time.time", lambda: clock[0])
 
     def _fake_mint(
         mint_url: str, server_url: str, binding_token: str, **_kw: object
@@ -858,7 +860,7 @@ def test_managed_mint_factory_serves_cached_token_when_refresh_fails(
         """First call mints a near-expiry token; the refresh attempt fails."""
         calls.append(1)
         if len(calls) == 1:
-            # Expiry within the refresh skew → the next call attempts a re-mint.
+            # A short lifetime still gets a useful cache window.
             return ("jwt-1", time.time() + 250)
         raise httpx.ConnectError("mint endpoint unreachable")
 
@@ -869,9 +871,61 @@ def test_managed_mint_factory_serves_cached_token_when_refresh_fails(
     assert factory is not None
     assert len(calls) == 1
 
-    # The token is within the refresh skew, so this call attempts a re-mint,
+    clock[0] += 210
+    # The token is now within the refresh skew, so this call attempts a re-mint,
     # which fails — the still-valid cached token is served instead of erroring.
     assert factory() == "jwt-1"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_managed_mint_factory_does_not_return_a_token_expired_during_mint(
+    monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    clock = [1000.0]
+    calls = []
+    monkeypatch.setattr("omnigent.runner._entry.time.time", lambda: clock[0])
+
+    def mint(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return "cached", 1120.0
+        clock[0] += 30
+        if failure:
+            raise httpx.ConnectError("transient failure")
+        return "expired-in-transit", 1120.0
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", mint)
+    factory = _make_managed_mint_factory("https://s.example.com", "btok")
+    assert factory is not None
+    clock[0] = 1100.0
+    assert factory() is None
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("lifetime,margin", [(300, 60), (1800, 300), (120, 24)])
+def test_managed_mint_factory_uses_the_issued_lifetime_for_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    lifetime: int,
+    margin: int,
+) -> None:
+    clock = [time.time()]
+    calls: list[int] = []
+    monkeypatch.setattr("omnigent.runner._entry.time.time", lambda: clock[0])
+
+    def mint(*_args: object, **_kwargs: object) -> tuple[str, float]:
+        calls.append(1)
+        return f"jwt-{len(calls)}", clock[0] + lifetime
+
+    monkeypatch.setattr("omnigent.runner._entry._mint_managed_owner_token", mint)
+    factory = _make_managed_mint_factory("https://server.example.test", "binding-token")
+    assert factory is not None
+    assert factory() == "jwt-1"
+    clock[0] += lifetime - margin - 1
+    assert factory() == "jwt-1"
+    assert len(calls) == 1
+    clock[0] += 2
+    assert factory() == "jwt-2"
     assert len(calls) == 2
 
 
@@ -1195,6 +1249,8 @@ def test_managed_mint_factory_5xx_after_prior_mint_keeps_cached_token(
     :param monkeypatch: Pytest environment patch fixture.
     :returns: None.
     """
+    clock = [time.time()]
+    monkeypatch.setattr("omnigent.runner._entry.time.time", lambda: clock[0])
     calls: list[int] = []
 
     def _mint_then_5xx(
@@ -1203,7 +1259,7 @@ def test_managed_mint_factory_5xx_after_prior_mint_keeps_cached_token(
         """Mint a near-expiry token once, then answer 502 to refreshes."""
         calls.append(1)
         if len(calls) == 1:
-            # Within the refresh skew → the next call attempts a re-mint.
+            # Advance into this token's refresh window below.
             return ("jwt-1", time.time() + 250)
         request = httpx.Request("POST", mint_url)
         raise httpx.HTTPStatusError(
@@ -1218,6 +1274,7 @@ def test_managed_mint_factory_5xx_after_prior_mint_keeps_cached_token(
     assert factory is not None
     assert isinstance(factory, _ManagedMintTokenFactory)
 
+    clock[0] += 210
     # Refresh attempt gets the 502; the still-valid cached token is served.
     assert factory() == "jwt-1"
     assert factory.declined is False
@@ -2735,6 +2792,33 @@ def test_run_parent_death_killer_requests_shutdown_then_hard_exits() -> None:
 
     assert events == ["shutdown", "exit"]
     assert exit_calls == [0]
+
+
+def test_parent_death_leaves_time_to_close_terminals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default budget outlasts a native CLI that takes seconds to exit.
+
+    Terminals close after the CLI. A hard exit before that leaves them, and the
+    agent inside, running until the next host start.
+    """
+    clock = 0.0
+    teardown_s = 8.0  # A native server's own close bound plus the terminal after it.
+
+    class ProcessGone(BaseException):
+        """The runner exited normally, taking its watchdog thread with it."""
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        clock += seconds
+        if clock >= teardown_s:
+            raise ProcessGone
+
+    monkeypatch.setattr("omnigent.runner._entry.time.sleep", sleep)
+    hard_exits: list[int] = []
+
+    with pytest.raises(ProcessGone):
+        _run_parent_death_killer(os.getppid() + 100000, lambda: None, exit_fn=hard_exits.append)
+
+    assert hard_exits == []
 
 
 def test_run_parent_death_killer_stands_down_when_adopted() -> None:

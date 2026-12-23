@@ -1847,6 +1847,46 @@ async def test_managed_token_authenticates_as_record_owner(
     assert host.sandbox_id == "sb-tunnel-1"
 
 
+async def test_only_a_users_own_computer_refuses_an_older_duplicate_by_token(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    """Two clients sharing one enrolled connection must not take it from each other."""
+    app, registry, store = host_app
+    store.register_managed_host(
+        host_id=_HOST_ID,
+        name="computer",
+        user_id="alice@example.com",
+        token="enrolled-token",
+        provider=None,
+        sandbox_id=None,
+        token_expires_at=now_epoch() + 3600,
+    )
+    peers = []
+    for _ in range(2):
+        peer = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, "enrolled-token"))
+        await peer.send_input({"type": "websocket.connect"})
+        assert (await peer.receive_output(timeout=budget(1.0)))["type"] == "websocket.accept"
+        peers.append(peer)
+    current, older = peers
+    try:
+        await _send_hello_and_wait(
+            current, registry, connection_id="current", version="0.24.0.post3"
+        )
+        hello = _make_hello(connection_id="older", version="0.24.0.post2")
+        await older.send_input({"type": "websocket.receive", "text": hello})
+        error = decode_host_frame((await older.receive_output(timeout=budget(1.0)))["text"])
+        assert isinstance(error, HostConnectionErrorFrame)
+        assert (error.stage, error.retryable) == ("duplicate_host", False)
+        assert (await older.receive_output(timeout=budget(1.0)))["code"] == 4009
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and conn.hello.connection_id == "current"
+    finally:
+        await current.send_input({"type": "websocket.disconnect", "code": 1000})
+        await current.wait(timeout=budget(2.0))
+        older.stop(exceptions=False)
+        await asyncio.gather(older.future, return_exceptions=True)
+
+
 async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -615,3 +615,34 @@ async def test_slow_usage_request_does_not_hold_session_metadata(
         usage_response = await usage_task
     assert usage_response.status_code == 200, usage_response.text
     assert usage_response.json()["total_cost_usd"] == 7.75
+
+
+async def test_codex_launch_reads_its_own_recorded_total(
+    usage_app: _UsageApp,
+    usage_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resumed Codex thread restarts its counter, so it needs the recorded total."""
+    monkeypatch.setattr(orchestration, "_resolve_harness", lambda *_a, **_k: "codex-native")
+    usage_app.conversations.set_session_usage(
+        usage_app.parent_id,
+        {
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 7,
+        },
+    )
+    usage_app.conversations.set_session_usage(usage_app.child_id, {"input_tokens": 9000})
+    response = await usage_client.get(
+        f"/v1/sessions/{usage_app.parent_id}",
+        params={**_USAGE_SNAPSHOT_PARAMS, "include_usage": "false"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["native_usage_baseline"] == {
+        "cumulative_input_tokens": 137,
+        "cumulative_output_tokens": 20,
+        "cumulative_cache_read_input_tokens": 30,
+        "cumulative_cache_creation_input_tokens": 7,
+        "cumulative_cost_usd": None,
+    }

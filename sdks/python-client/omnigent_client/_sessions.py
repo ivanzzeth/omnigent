@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from omnigent.harness_availability import harness_launch_availability
 from omnigent.server.schemas import ServerStreamEvent
@@ -45,6 +45,7 @@ from ._errors import (
     require_json_object,
     response_body,
 )
+from ._execution_input import ExecutionInputResponse
 from ._http import session_url
 from ._timeouts import _HOST_LAUNCH_READ_TIMEOUT_S, _SSE_TIMEOUT
 from ._types import PaginatedList
@@ -452,7 +453,9 @@ class SessionsNamespace:
         reasoning_effort: str | None = None,
         workspace: str | None = None,
         host_type: str = "external",
+        host_id: str | None = None,
         sandbox_provider: str | None = None,
+        project_id: str | None = None,
     ) -> Session:
         """
         Create a new session from an uploaded agent bundle.
@@ -481,16 +484,23 @@ class SessionsNamespace:
         :param host_type: ``"external"`` (default) uploads the bundle and
             runs it on a caller-managed runner; ``"managed"`` uploads the
             bundle and has the server provision a sandbox host to run it.
+        :param host_id: Select an existing external Host explicitly. Managed
+            creates provision a new Host and cannot accept this selector.
         :param sandbox_provider: With ``host_type="managed"``, which
             configured sandbox provider to provision (e.g. ``"lakebox"``);
             ``None`` takes the server's first. Ignored for external hosts.
             A managed create names its new host's id (see
             :meth:`_new_managed_host_id`), so the session routes by it.
+        :param project_id: Existing native project owning this session, when selected.
         :returns: The newly created :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx
             status.
         """
+        if host_id is not None and host_type != "external":
+            raise ValueError("host_id selects an existing external Host")
         metadata: dict[str, Any] = {}
+        if project_id is not None:
+            metadata["project_id"] = project_id
         if title is not None:
             metadata["title"] = title
         if labels is not None:
@@ -503,7 +513,9 @@ class SessionsNamespace:
             metadata["host_type"] = host_type
         if sandbox_provider is not None:
             metadata["sandbox_provider"] = sandbox_provider
-        requested_host_id = await self._new_managed_host_id() if host_type == "managed" else None
+        requested_host_id = (
+            await self._new_managed_host_id() if host_type == "managed" else host_id
+        )
         extensions: dict[str, Any] = {}
         if requested_host_id is not None:
             metadata["host_id"] = requested_host_id
@@ -1102,6 +1114,38 @@ class SessionsNamespace:
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
 
+    async def get_execution_input(self, session_id: str) -> ExecutionInputResponse:
+        """Read the current Hosted execution's capability and version 1 input receipt.
+
+        Check ``supported`` before opting into a new input. An absent input or
+        terminal does not prove that an input can be resubmitted or a turn is
+        still running. The caller owns input submission and observation.
+
+        :raises OmnigentError: On a rejected request, unknown schema version,
+            or malformed response.
+        """
+        endpoint = "GET /org/v2/sessions/{session_id}/execution-input"
+        resp = await self._http.get(
+            session_url(
+                self._base, session_id, "execution-input", route_prefix="/org/v2/sessions"
+            ),
+        )
+        raise_for_status(resp.status_code, response_body(resp))
+        body = require_json_object(resp, endpoint)
+        version = body.get("schema_version")
+        if type(version) is not int or version != 1:
+            raise OmnigentError(
+                f"{endpoint} returned an unsupported schema version", resp.status_code
+            )
+        try:
+            return ExecutionInputResponse.model_validate(body)
+        except ValidationError as exc:
+            raise OmnigentError(
+                f"{endpoint} returned an unexpected body "
+                f"({exc.error_count()} validation error(s))",
+                resp.status_code,
+            ) from exc
+
     async def list_items(
         self,
         session_id: str,
@@ -1378,6 +1422,8 @@ class SessionsNamespace:
         self,
         session_id: str,
         event: dict[str, Any],
+        *,
+        turn_receipt_version: Literal[1] | None = None,
     ) -> dict[str, Any]:
         """
         Post an event/input item to a running session.
@@ -1395,14 +1441,26 @@ class SessionsNamespace:
             "content": [{"type": "input_text",
             "text": "Hello"}]}}``. Must contain a ``type`` key;
             ``data`` shape is validated server-side per ``type``.
+        :param turn_receipt_version: Require Hosted turn receipt version 1 for
+            this request. The caller must first confirm support via
+            :meth:`get_execution_input`.
         :raises OmnigentError: If the server returns a non-2xx
             status (404 when the session does not exist).
         """
+        if turn_receipt_version is not None and (
+            type(turn_receipt_version) is not int or turn_receipt_version != 1
+        ):
+            raise ValueError("unsupported turn receipt version")
+        headers = {"Omnigent-Turn-Receipt-Version": "1"} if turn_receipt_version == 1 else None
         resp = await self._http.post(
             session_url(self._base, session_id, "events"),
             json=event,
+            headers=headers,
+            follow_redirects=False if turn_receipt_version == 1 else httpx.USE_CLIENT_DEFAULT,
         )
         raise_for_status(resp.status_code, response_body(resp))
+        if turn_receipt_version == 1 and resp.status_code != 202:
+            raise OmnigentError("turn receipt input requires HTTP 202", resp.status_code)
         return require_json_object(resp, "POST /v1/sessions/{session_id}/events")
 
     async def resolve_elicitation(

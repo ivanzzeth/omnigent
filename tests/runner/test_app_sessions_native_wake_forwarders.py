@@ -20,7 +20,7 @@ from omnigent.runner import app as runner_app_mod
 from omnigent.runner import subagent_work
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import CodexAppServerDefaults, NullServerClient
 
 
 @dataclass
@@ -438,6 +438,10 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
 
     class _FakeAppServer:
         closed = False
+        turns_stopped_first = False
+
+        async def stop_turns(self) -> None:
+            self.turns_stopped_first = not run.cancelled
 
         async def close(self) -> None:
             self.closed = True
@@ -458,6 +462,8 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
         assert run.cancelled is True
         assert replacement_server.closed is False
         assert original_server.closed is True, "registered codex app-server must be closed"
+        # The forwarder's own cleanup waits for Codex, which would work on meanwhile.
+        assert original_server.turns_stopped_first
         if replaced:
             if scenario == "live-replacement":
                 assert runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] is replacement_server
@@ -978,7 +984,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
                 request=httpx.Request("GET", url),
             )
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -1322,7 +1328,7 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
 
     closed: list[str] = []
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server recording whether it was closed."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -1518,7 +1524,7 @@ async def test_auto_create_codex_terminal_retries_refused_resume_on_same_thread(
             posted.append(url)
             return httpx.Response(202, json={}, request=httpx.Request("POST", url))
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -1801,7 +1807,7 @@ async def test_auto_create_codex_terminal_unreadable_thread_starts_fresh(
 
     closed: list[str] = []
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server recording whether it was closed."""
 
         codex_path = "/opt/codex/bin/codex"

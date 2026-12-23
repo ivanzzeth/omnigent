@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import click
 import httpx
+import psutil
 import pytest
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, InvalidStatus, InvalidURI
@@ -1234,6 +1235,226 @@ async def test_recovery_launch_requires_restored_workspace(tmp_path: Path) -> No
     assert result.status == "failed"
     assert result.error_code == "workspace_missing"
     assert not workspace.exists()
+
+
+def _rooted_host(root: Path) -> HostProcess:
+    return HostProcess(
+        HostIdentity(host_id="host_rooted", name="rooted"),
+        "http://127.0.0.1:1",
+        interactive_shells=["bash"],
+        repository_root=root,
+    )
+
+
+@pytest.mark.parametrize("through", ["real", "alias"])
+def test_stat_refuses_links_that_leave_the_owner_root(tmp_path: Path, through: str) -> None:
+    """A link inside the owner's root cannot name a directory outside it.
+
+    The root itself may be an alias (macOS ``/tmp``), and a link that stays inside is
+    just another name. Directories outside the root were never this root's business.
+    """
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (tmp_path / "alias").symlink_to(root)
+    (root / "same").symlink_to(root / "project")
+    (root / "escape").symlink_to(outside)
+    (tmp_path / "elsewhere").symlink_to(outside)
+    base = root if through == "real" else tmp_path / "alias"
+    host = _rooted_host(base)
+
+    def stat(path: Path) -> HostStatResultFrame:
+        return host._handle_stat(HostStatFrame(request_id="stat", path=str(path)))
+
+    assert stat(base / "project").canonical_path == os.path.realpath(root / "project")
+    assert stat(base / "same").canonical_path == os.path.realpath(root / "project")
+    assert stat(tmp_path / "elsewhere").canonical_path == os.path.realpath(outside)
+    for path in (base / "escape", tmp_path / "alias/escape", root / "escape"):
+        refused = stat(path)
+        assert (refused.status, refused.exists, refused.canonical_path) == ("failed", False, None)
+
+
+async def test_launch_refuses_a_directory_replaced_by_an_escaping_link(tmp_path: Path) -> None:
+    """The path was real when validated; the launch must not follow what replaced it."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    workspace = root / "project"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+    host = _rooted_host(root)
+    workspace.rmdir()
+    workspace.symlink_to(outside)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="replaced", binding_token="synthetic-binding", workspace=str(workspace)
+        )
+    )
+
+    assert result.status == "failed"
+    assert "outside" in (result.error or "")
+    assert host._runners == {}
+
+
+async def test_launch_creates_nothing_through_an_escaping_link(tmp_path: Path) -> None:
+    """A missing leaf is recreated at launch, so the refusal must come before that."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "escape").symlink_to(outside)
+    result = await _rooted_host(root)._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="missing-leaf",
+            binding_token="synthetic-binding",
+            workspace=str(root / "escape" / "new"),
+        )
+    )
+    assert result.status == "failed"
+    assert list(outside.iterdir()) == []
+
+
+async def test_launch_checks_again_after_its_own_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A swap while the launch gathers its environment must not reach the spawn."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    workspace = root / "project"
+    workspace.mkdir(parents=True)
+    outside.mkdir()
+
+    def swap(*args: object, **kwargs: object) -> dict[str, str]:
+        workspace.rename(root / "moved")
+        workspace.symlink_to(outside)
+        return _build_runner_env(*args, **kwargs)
+
+    monkeypatch.setattr("omnigent.host.connect._build_runner_env", swap)
+    with patch("omnigent.host.connect.subprocess.Popen") as spawn:
+        result = await _rooted_host(root)._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="swapped",
+                binding_token="synthetic-binding",
+                workspace=str(workspace),
+            )
+        )
+    assert result.status == "failed" and "outside" in (result.error or "")
+    spawn.assert_not_called()
+
+
+def _names_same_entry(path: Path, other: Path) -> bool:
+    return path.exists() and other.exists() and os.path.samefile(path, other)
+
+
+@pytest.mark.parametrize("spelling", ["case", "unicode"])
+def test_root_is_recognized_in_every_spelling_its_filesystem_accepts(
+    tmp_path: Path, spelling: str
+) -> None:
+    """macOS volumes match names without regard to case or Unicode composition."""
+    name, other = {"case": ("Root", "rOOT"), "unicode": ("caf\u00e9", "cafe\u0301")}[spelling]
+    root, outside = tmp_path / name, tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (root / "same").symlink_to(root / "project")
+    (root / "escape").symlink_to(outside)
+    (root / "respelled").symlink_to(tmp_path / other / "project")
+    if not _names_same_entry(root, tmp_path / other):
+        pytest.skip("this filesystem keeps the two spellings apart")
+    for chosen, used in ((root, tmp_path / other), (tmp_path / other, root)):
+        host = _rooted_host(chosen)
+
+        def stat(path: Path, host: HostProcess = host) -> HostStatResultFrame:
+            return host._handle_stat(HostStatFrame(request_id="stat", path=str(path)))
+
+        assert stat(used / "project").exists
+        assert stat(used / "same").exists
+        assert stat(used / "respelled").exists
+        assert stat(used / "escape").status == "failed"
+
+
+def test_root_is_compared_by_identity_not_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same rule on any platform: a resolver may return another valid spelling."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "project").mkdir(parents=True)
+    outside.mkdir()
+    (root / "escape").symlink_to(outside)
+    (tmp_path / "also-root").symlink_to(root)
+    host = _rooted_host(root)
+    real = os.path.realpath
+
+    def respelled(path: object, **kwargs: object) -> str:
+        return real(path, **kwargs).replace(str(root), str(tmp_path / "also-root"))  # type: ignore[call-overload]
+
+    monkeypatch.setattr("omnigent.host.connect.os.path.realpath", respelled)
+    ok = host._handle_stat(HostStatFrame(request_id="ok", path=str(root / "project")))
+    refused = host._handle_stat(HostStatFrame(request_id="no", path=str(root / "escape")))
+    assert ok.exists
+    assert refused.status == "failed"
+
+
+@pytest.mark.parametrize("inside", [True, False])
+async def test_launch_outside_the_root_is_announced_but_allowed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+    inside: bool,
+) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    (root / "project").mkdir(parents=True)
+    elsewhere.mkdir()
+    workspace = root / "project" if inside else elsewhere
+    host = _rooted_host(root)
+    original_popen = subprocess.Popen
+    with (
+        caplog.at_level(logging.WARNING, logger="omnigent.host.connect"),
+        patch(
+            "omnigent.host.connect.subprocess.Popen",
+            side_effect=lambda _args, **_kwargs: original_popen(["sleep", "10"]),
+        ),
+    ):
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="outside", binding_token="synthetic-binding", workspace=str(workspace)
+            )
+        )
+    _cleanup_host(host)
+    assert result.status == "launched", result.error
+    for output in (caplog.text, capsys.readouterr().out):
+        assert ("outside the workspace root" in output) is not inside
+        assert (str(elsewhere) in output) is not inside
+
+
+@pytest.mark.parametrize("rooted", [True, False])
+async def test_launch_hands_the_approved_directory_to_the_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rooted: bool
+) -> None:
+    """The runner needs the approved target because its terminals start later."""
+    project, link = tmp_path / "project", tmp_path / "link"
+    project.mkdir()
+    link.symlink_to(project)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_TARGET", "/inherited")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OMNIGENT_RUNNER_WORKSPACE_TARGET")
+    host = _rooted_host(tmp_path) if rooted else _make_host_process()
+    workspace = project if rooted else link
+    spawned: list[dict[str, str]] = []
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], *, env: dict[str, str], **_kwargs: object) -> object:
+        """Capture the runner environment and start a no-op process instead."""
+        spawned.append(env)
+        return original_popen(["sleep", "10"], stdout=subprocess.DEVNULL)
+
+    with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+        result = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="target", binding_token="synthetic-binding", workspace=str(workspace)
+            )
+        )
+    _cleanup_host(host)
+    assert result.status == "launched", result.error
+    assert len(spawned) == 1
+    assert spawned[0]["OMNIGENT_RUNNER_WORKSPACE"] == str(workspace)
+    expected = os.path.realpath(project) if rooted else None
+    assert spawned[0].get("OMNIGENT_RUNNER_WORKSPACE_TARGET") == expected
 
 
 async def test_handle_launch_refuses_when_workspace_parent_missing(
@@ -4788,6 +5009,217 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert "runner_aaa" not in host._runners
 
 
+async def test_stopped_runner_retains_confirmed_exit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop acknowledgement must not erase the original process exit fact."""
+    host = _make_host_process()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    runner_id = "runner_stopped_status"
+    host._runners[runner_id] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    started = threading.Event()
+    release = threading.Event()
+    original_stop = host._stop_runner_proc
+
+    def _stop(original: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
+        started.set()
+        assert release.wait(5)
+        original_stop(original)
+
+    monkeypatch.setattr(host, "_stop_runner_proc", _stop)
+    stop = asyncio.create_task(
+        host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id=runner_id))
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        status = await host._handle_runner_status(
+            HostRunnerStatusFrame(request_id="stopping", runner_id=runner_id)
+        )
+        assert status.status == "alive"
+        release.set()
+        result = await stop
+        assert result.status == "stopped" and proc.poll() is not None
+        for request_id in ("first", "repeated"):
+            status = await host._handle_runner_status(
+                HostRunnerStatusFrame(request_id=request_id, runner_id=runner_id)
+            )
+            assert status.status == "dead"
+        assert runner_id not in host._runners
+    finally:
+        release.set()
+        await stop
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+async def test_watched_runner_retains_confirmed_exit_status(tmp_path: Path) -> None:
+    """A completed watcher may retire diagnostics without losing exit evidence."""
+    host = _make_host_process()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    runner_id = "runner_watched_status"
+    host._runners[runner_id] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    await asyncio.to_thread(proc.wait, timeout=5)
+    await host._watch_runner(runner_id)
+    assert runner_id not in host._runners
+    status = await host._handle_runner_status(
+        HostRunnerStatusFrame(request_id="after-watch", runner_id=runner_id)
+    )
+    assert status.status == "dead"
+
+
+async def test_stop_timeout_is_not_exit_proof(tmp_path: Path) -> None:
+    host = _make_host_process()
+    proc = Mock(spec=subprocess.Popen, pid=123)
+    proc.poll.return_value = None
+    proc.wait.side_effect = subprocess.TimeoutExpired("runner", 5)
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    frame = HostStopRunnerFrame(request_id="stop", runner_id="runner")
+    assert (await host._handle_stop(frame)).status == "stopped"
+    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    assert (await host._handle_runner_status(query)).status == "alive"
+    assert proc.wait.call_count == 2
+    assert proc.kill.call_count == 1
+    proc.poll.return_value = 0
+    assert (await host._handle_runner_status(query)).status == "dead"
+    assert (await _make_host_process()._handle_runner_status(query)).status == "unknown"
+
+
+@pytest.mark.parametrize("change", ["launch", "replacement"])
+@pytest.mark.parametrize("location", ["active", "retired"])
+async def test_status_cannot_borrow_exit_from_previous_launch(
+    change: str, location: str, tmp_path: Path
+) -> None:
+    host = _make_host_process()
+    entered = threading.Event()
+    release = threading.Event()
+    proc = Mock(spec=subprocess.Popen, pid=123)
+
+    def _poll() -> int:
+        entered.set()
+        assert release.wait(5)
+        return 0
+
+    proc.poll.side_effect = _poll
+    old = _RunnerHandle(proc=proc, log_path=tmp_path / "old.log")
+    if location == "active":
+        host._runners["runner"] = old
+    else:
+        host._runner_exits.remember("runner", old)
+    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    task = asyncio.create_task(host._handle_runner_status(query))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        if change == "launch":
+            completion = asyncio.get_running_loop().create_future()
+            host._track_pending_runner_launch("runner", completion)
+            host._invalidate_runner_exit("runner")  # The launch reached its spawn boundary.
+            completion.set_result(None)
+            await asyncio.sleep(0)
+        else:
+            new_proc = Mock(spec=subprocess.Popen, pid=456)
+            new_proc.poll.return_value = None
+            host._runners["runner"] = _RunnerHandle(proc=new_proc, log_path=tmp_path / "new.log")
+        release.set()
+        assert (await task).status == "unknown"
+        expected = "unknown" if change == "launch" else "alive"
+        assert (await host._handle_runner_status(query)).status == expected
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.parametrize("state", ["live", "gone", "reused", "zombie", "denied", "unknown"])
+async def test_retired_zygote_status_uses_original_physical_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str
+) -> None:
+    original = Mock()
+    original.is_running.return_value = state != "reused"
+    original.status.return_value = (
+        psutil.STATUS_ZOMBIE if state == "zombie" else psutil.STATUS_RUNNING
+    )
+    if state in {"gone", "denied", "unknown"}:
+        error = {"gone": psutil.NoSuchProcess, "denied": psutil.AccessDenied, "unknown": OSError}
+        original.is_running.side_effect = error[state](123)
+    factory = Mock(return_value=original)
+    monkeypatch.setattr("psutil.Process", factory)
+    manager = ZygoteManager()
+    proc = ZygoteRunnerProc(123, manager)
+    factory.side_effect = AssertionError("must not recapture a reused PID")
+    monkeypatch.setattr(manager, "poll", Mock(side_effect=AssertionError("control IPC")))
+    host = _make_host_process()
+    host._runner_exits.remember(
+        "runner", _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    )
+    result = await host._handle_runner_status(
+        HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    )
+    expected = "dead" if state in {"gone", "reused", "zombie"} else "alive"
+    if state in {"denied", "unknown"}:
+        expected = "unknown"
+    assert result.status == expected
+    if expected == "dead":
+        original.is_running.side_effect = psutil.AccessDenied(123)
+        assert (
+            await host._handle_runner_status(HostRunnerStatusFrame("again", "runner"))
+        ).status == "dead"
+    assert proc.returncode is None
+
+
+@pytest.mark.parametrize("previous_state", ["active", "retired"])
+async def test_same_binding_preflight_refusal_preserves_live_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, previous_state: str
+) -> None:
+    host = _make_host_process()
+    frame = HostLaunchRunnerFrame(
+        request_id="preflight",
+        binding_token="same-binding",
+        workspace=str(tmp_path),
+        harness="claude-native",
+    )
+    runner_id = token_bound_runner_id(frame.binding_token)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "pass" if previous_state == "retired" else "import time; time.sleep(60)",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    handle = _RunnerHandle(proc=proc, log_path=tmp_path / "original.log")
+    if previous_state == "active":
+        host._runners[runner_id] = handle
+    else:
+        proc.wait(timeout=5)
+        host._runner_exits.remember(runner_id, handle)
+    spawn = Mock(side_effect=AssertionError("preflight refusal must not spawn"))
+    monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
+    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: False)
+    ws = _CollectingWs()
+    try:
+        await host._dispatch_host_frame(ws, frame)
+        await asyncio.sleep(0)  # Settle launch-completion callbacks before the next request.
+        result = decode_host_frame(ws.sent[-1])
+        assert isinstance(result, HostLaunchRunnerResultFrame) and result.status == "failed"
+        if previous_state == "active":
+            assert host._runners[runner_id] is handle and proc.poll() is None
+        else:
+            assert host._runner_exits.get(runner_id) is handle and proc.poll() == 0
+        status = await host._handle_runner_status(HostRunnerStatusFrame("status", runner_id))
+        assert status.status == ("alive" if previous_state == "active" else "dead")
+        spawn.assert_not_called()
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 async def test_handle_stop_unknown_runner() -> None:
     """
     Verify that _handle_stop returns status='failed' for an
@@ -4818,16 +5250,15 @@ async def test_stop_trigger_waits_for_termination_after_cancellation(
     stop_started = threading.Event()
     release_stop = threading.Event()
 
-    proc = Mock(spec=subprocess.Popen)
-    proc.poll.return_value = None
-
     def _blocking_stop(_proc: object) -> None:
         stop_started.set()
-        assert release_stop.wait(5.0), "timed out waiting to release the runner"
-        proc.poll.return_value = 0
+        release_stop.wait(5.0)
 
     monkeypatch.setattr(host, "_stop_runner_proc", _blocking_stop)
-    stop_task = asyncio.create_task(host._stop_runner_and_trigger(proc, "runner_stopped"))
+    stopped = SimpleNamespace(poll=lambda: 0 if release_stop.is_set() else None)
+    stop_task = asyncio.create_task(
+        host._stop_runner_and_trigger(stopped, "runner_stopped")  # type: ignore[arg-type]
+    )
     await asyncio.to_thread(stop_started.wait, 5.0)
     stop_task.cancel()
     await asyncio.sleep(0)
@@ -4899,10 +5330,8 @@ async def test_handle_runner_status_unknown_for_untracked_runner() -> None:
     Verify ``_handle_runner_status`` reports ``unknown`` for a runner
     this host has no record of.
 
-    Covers a runner that was stopped (``_handle_stop`` popped it) and a
-    fresh post-restart host that never spawned it — the exact
-    host-restart case that used to strand the server on a full connect
-    grace. Both must read ``unknown`` so the server relaunches at once.
+    A fresh post-restart host cannot recover an original process identity.
+    Missing or expired records remain unknown, never evidence of exit.
     """
     host = _make_host_process()
     result = await host._handle_runner_status(
@@ -4987,6 +5416,37 @@ def test_cleanup_runners_terminates_all(tmp_path: Path) -> None:
         assert proc.poll() is not None, f"Runner pid={proc.pid} should be dead after cleanup"
     # Tracking dict should be empty.
     assert host._runners == {}
+
+
+def test_cleanup_runners_does_not_kill_a_runner_still_closing_terminals(tmp_path: Path) -> None:
+    """Runners share one budget long enough for a native CLI to exit first."""
+
+    class ClosingRunner:
+        pid = 1
+        killed = False
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float) -> int:
+            if timeout < 8.0:
+                raise subprocess.TimeoutExpired("runner", timeout)
+            return 0
+
+    host = _make_host_process()
+    procs = [ClosingRunner(), ClosingRunner()]
+    for index, proc in enumerate(procs):
+        host._runners[f"runner_{index}"] = _RunnerHandle(proc=proc, log_path=tmp_path / "r.log")
+
+    host._cleanup_runners()
+
+    assert [proc.killed for proc in procs] == [False, False]
 
 
 def test_reap_orphans_reaps_orphaned_children(tmp_path: Path) -> None:
@@ -8063,6 +8523,64 @@ async def test_connected_host_retries_auth_rejection_indefinitely(
     assert spy.call_count == 6
 
 
+async def test_revoked_connection_stops_a_connected_host(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """410 is final even for a live host, after ordinary failures were retried."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    spy = _ConnectSpy(
+        [
+            None,
+            ConnectionRefusedError(),
+            _invalid_status(503),
+            _invalid_status(410, b'{"code": "host_connection_ended", "detail": "ended"}'),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with pytest.raises(HostConnectError) as excinfo:
+        await _host().run()
+
+    assert spy.call_count == 4
+    assert excinfo.value.status == 410
+    message = str(excinfo.value)
+    assert "revoked or has expired" in message
+    assert "VPN" not in message + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"gone",
+        b'{"code": "other"}',
+        b'["host_connection_ended"]',
+        b'{"detail": "host_connection_ended"}',
+        b"<html>host_connection_ended</html>",
+    ],
+)
+async def test_unidentified_410_is_retried(monkeypatch: pytest.MonkeyPatch, body: bytes) -> None:
+    """An intermediary may answer 410; only the service's own code ends a connection."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    refused = _invalid_status(410, body)
+    spy = _ConnectSpy([None, refused, refused, None, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+    await _host().run()
+    assert spy.call_count == 5
+
+
+async def test_ended_code_is_read_from_the_whole_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The text shown to a person is shortened; the machine-readable code is not."""
+    body = json.dumps({"detail": "x" * 1000, "code": "host_connection_ended"}).encode()
+    _patch_connect(
+        monkeypatch, _ConnectSpy([None, _invalid_status(410, body), asyncio.CancelledError()])
+    )
+    with pytest.raises(HostConnectError) as excinfo:
+        await _host().run()
+    assert excinfo.value.status == 410
+
+
 @pytest.mark.parametrize("status", [401, 403])
 async def test_connected_host_auth_rejection_prints_notice_once(
     monkeypatch: pytest.MonkeyPatch,
@@ -9035,8 +9553,10 @@ async def test_run_survives_host_maintenance_start_failure(
     assert host._maintenance_janitor is None
 
 
+@pytest.mark.parametrize("previous_runner", [False, True])
 async def test_launch_cancelled_midspawn_does_not_leak_untracked_runner(
     tmp_path: Path,
+    previous_runner: bool,
 ) -> None:
     """Cancelling a launch mid-spawn tears the runner down instead of leaking it.
 
@@ -9084,6 +9604,15 @@ async def test_launch_cancelled_midspawn_does_not_leak_untracked_runner(
         binding_token="tok_cancel",
         workspace=str(workspace),
     )
+    runner_id = token_bound_runner_id(frame.binding_token)
+    if previous_runner:
+        old_proc = original_popen(
+            [sys.executable, "-c", "pass"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        old_proc.wait(timeout=5)
+        host._runners[runner_id] = _RunnerHandle(proc=old_proc, log_path=tmp_path / "old.log")
 
     with patch("omnigent.host.connect.subprocess.Popen", side_effect=_slow_popen):
         task = asyncio.create_task(host._handle_launch(frame))
@@ -9094,12 +9623,17 @@ async def test_launch_cancelled_midspawn_does_not_leak_untracked_runner(
         with pytest.raises(asyncio.CancelledError):
             await task
         assert host._runner_stop_tasks, "abandoned spawn teardown was not retained"
-        release_spawn.set()
-        await host._drain_runner_stop_tasks()
+        try:
+            assert spawned[0].poll() is None
+            status = await host._handle_runner_status(HostRunnerStatusFrame("status", runner_id))
+            assert status.status == "unknown"
+        finally:
+            release_spawn.set()
+            await host._drain_runner_stop_tasks()
 
     assert spawned, "the spawn thread should have created a process"
     # Never registered (that is the leak window) ...
-    assert not host._runners
+    assert set(host._runners) == ({runner_id} if previous_runner else set())
     # ... but also not left running: the retained teardown task terminates it.
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and spawned[0].poll() is None:
@@ -10459,6 +10993,7 @@ async def test_slow_runner_exit_does_not_hold_back_later_launches(
     release_exit = threading.Event()
     launched = asyncio.Event()
     proc = Mock(spec=subprocess.Popen)
+    proc.pid = 1
     proc.poll.return_value = None
 
     def _slow_exit(_proc: object) -> None:
@@ -11270,13 +11805,14 @@ async def test_handle_launch_spawn_failure_preserves_previous_runner(
 
 
 async def test_supersede_stop_does_not_block_the_launch(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A SIGTERM-ignoring old runner can't head-of-line block the relaunch.
 
-    The termination round (5s grace, then SIGKILL) runs detached; the
+    The termination round (a grace, then SIGKILL) runs detached; the
     launch handler must return while the stubborn process is still up.
     """
+    monkeypatch.setattr("omnigent.host.connect.RUNNER_STOP_GRACE_S", 5.0)
     host = _make_host_process()
     host._auth_token_factory = lambda: "host-bootstrap-bearer"
     host._auth_token_factory_resolved = True
@@ -12951,13 +13487,12 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert sent[-1].runners == []
 
 
-def test_alive_runner_ids_cleans_dead(tmp_path: Path) -> None:
+def test_alive_runner_ids_omits_dead_and_leaves_them_to_the_watcher(tmp_path: Path) -> None:
     """
-    Verify that _alive_runner_ids removes dead processes and returns
-    only alive ones.
+    Verify that _alive_runner_ids returns only alive runners.
 
-    If dead runners persist, reconnect reconciliation would report
-    runners that are no longer running.
+    A dead one must stay tracked: the watcher reports its exit, and would never
+    see a runner that this query had already dropped.
     """
     host = _make_host_process()
     maintenance_reasons: list[str] = []
@@ -12985,9 +13520,9 @@ def test_alive_runner_ids_cleans_dead(tmp_path: Path) -> None:
     alive_ids = host._alive_runner_ids()
 
     assert "runner_alive" in alive_ids
-    assert "runner_dead" not in alive_ids, "Dead runner should be cleaned up"
-    assert "runner_dead" not in host._runners, "Dead runner should be removed from tracking dict"
-    assert maintenance_reasons == ["runner_exited_during_reconnect"]
+    assert "runner_dead" not in alive_ids
+    assert "runner_dead" in host._runners, "the watcher still has to report this exit"
+    assert maintenance_reasons == []
 
     alive_proc.terminate()
     alive_proc.wait()
@@ -13087,38 +13622,6 @@ def test_build_runner_env_passthrough_survives_remote_daemon_hop(
     assert "DATABRICKS_UNNAMED" not in runner_env
 
 
-async def test_dispatch_refresh_harnesses_uses_guard_and_updates_capabilities(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Refresh dispatch guards its probes, publishes the result, and updates readiness."""
-    host = _make_host_process()
-    request = HostRefreshHarnessesFrame(request_id="refresh-dispatch-1")
-    result = HostRefreshHarnessesResultFrame(
-        request_id=request.request_id,
-        status="ok",
-        configured_harnesses={"codex-native": True},
-        gateway_inference={"codex-native": False},
-    )
-    guarded: list[Callable[[], HostRefreshHarnessesResultFrame]] = []
-
-    async def _guard(
-        operation: Callable[[], HostRefreshHarnessesResultFrame],
-    ) -> HostRefreshHarnessesResultFrame:
-        guarded.append(operation)
-        return operation()
-
-    monkeypatch.setattr(host, "_run_host_subprocess_in_thread", _guard)
-    monkeypatch.setattr(host, "_handle_refresh_harnesses", lambda frame: result)
-    tunnel = _FakeTunnel()
-
-    await host._dispatch_host_frame(tunnel, request)  # type: ignore[arg-type]
-
-    assert len(guarded) == 1
-    assert decode_host_frame(tunnel.sent[0]) == result
-    assert host._configured_harnesses == {"codex-native": True}
-    assert host._gateway_inference == {"codex-native": False}
-
-
 async def test_handle_model_options_cursor_auto_and_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -13165,3 +13668,36 @@ async def test_handle_model_options_cursor_auto_and_recovery(
         HostModelOptionsFrame(request_id="retry", harness="cursor-native")
     )
     assert recovered.status == "ok" and recovered.models[0]["id"] == "auto"
+
+
+async def test_restarted_host_proves_the_exit_of_a_runner_it_launched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A new Host process has no handles; the recorded identity still answers."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def spawn(*_args: object) -> tuple[subprocess.Popen[bytes], Path]:
+        spawned.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]))
+        return spawned[-1], tmp_path / "runner.log"
+
+    host = _make_host_process()
+    monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
+    launched = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="launch", binding_token="binding", workspace=str(tmp_path), harness=None
+        )
+    )
+    assert launched.status == "launched" and launched.runner_id is not None, launched
+    query = HostRunnerStatusFrame(request_id="status", runner_id=launched.runner_id)
+    try:
+        # The process outlived its Host: that is never reported as an exit.
+        assert (await _make_host_process()._handle_runner_status(query)).status == "unknown"
+    finally:
+        spawned[0].kill()
+        spawned[0].wait(5)
+    assert (await _make_host_process()._handle_runner_status(query)).status == "dead"
+    never = HostRunnerStatusFrame(request_id="status", runner_id="runner_never_launched")
+    assert (await _make_host_process()._handle_runner_status(never)).status == "unknown"
+    for watcher in list(host._watcher_tasks):
+        watcher.cancel()

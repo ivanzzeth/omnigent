@@ -14,6 +14,10 @@ HARNESS_VERSION_TOO_LOW: Final[Literal["version-too-low"]] = "version-too-low"
 # missing, too old, or of unknown version. Older servers drop it from a hello and
 # reject a live readiness refresh that contains it.
 HARNESS_TMUX_UNAVAILABLE: Final[Literal["tmux-unavailable"]] = "tmux-unavailable"
+# The host provides this harness itself and is getting it ready, or could not and
+# keeps retrying. Neither needs anything installed by the user.
+HARNESS_PREPARING: Final[Literal["preparing"]] = "preparing"
+HARNESS_PREPARATION_FAILED: Final[Literal["preparation-failed"]] = "preparation-failed"
 
 HarnessUnavailableReason = Literal[
     "binary-missing",
@@ -21,6 +25,8 @@ HarnessUnavailableReason = Literal[
     "needs-auth",
     "version-too-low",
     "tmux-unavailable",
+    "preparing",
+    "preparation-failed",
 ]
 HarnessAvailability = Literal[
     True,
@@ -30,6 +36,8 @@ HarnessAvailability = Literal[
     "needs-auth",
     "version-too-low",
     "tmux-unavailable",
+    "preparing",
+    "preparation-failed",
 ]
 
 # Readiness and model-family checks must agree on every Codex spelling.
@@ -46,6 +54,8 @@ def is_harness_availability(value: object) -> TypeGuard[HarnessAvailability]:
         HARNESS_NEEDS_AUTH,
         HARNESS_VERSION_TOO_LOW,
         HARNESS_TMUX_UNAVAILABLE,
+        HARNESS_PREPARING,
+        HARNESS_PREPARATION_FAILED,
     )
 
 

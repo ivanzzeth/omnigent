@@ -42,8 +42,9 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import GitMetadataGrant, StartupInputOptions
-from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.protocol.attachment_notices import reject_authored_framework_notices
+from omnigent.protocol.execution_policy import NativeExecutionPolicy
 from omnigent.runner.preparation_protocol import PreparationBinding, PreparationResult
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -1262,6 +1263,8 @@ class CreateResponseRequest(BaseModel):
     pending_id: str | None = None
     delivery_attempt_id: str | None = None
     input_enqueued_at_ms: int | None = None
+    native_turn_receipt_version: Literal[1] | None = None
+    native_turn_receipt_instance: str | None = None
     # Runner-validated authorization for one delivery, separate from user content/history.
     authorized_native_shell_command: str | None = None
     conversation: ConversationRef | None = None
@@ -1910,7 +1913,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         # Lazy import: schemas is imported by nearly every module, so
         # pulling the (FastAPI/click-importing) managed-hosts module in
         # at module scope would risk import cycles.
-        from omnigent.server.managed_hosts import is_repo_workspace, parse_repo_workspace
+        from omnigent.protocol.repository_workspace import is_repo_workspace, parse_repo_workspace
 
         if self.host_type == "managed":
             if self.requested_host_id is not None and not _MANAGED_HOST_ID_RE.fullmatch(
@@ -2147,7 +2150,7 @@ class SessionCreateMetadata(_SandboxProfileSelection):
         # Lazy import: schemas is imported nearly everywhere, so pulling
         # the FastAPI/click-importing managed-hosts module in at module
         # scope would risk import cycles.
-        from omnigent.server.managed_hosts import is_repo_workspace, parse_repo_workspace
+        from omnigent.protocol.repository_workspace import is_repo_workspace, parse_repo_workspace
 
         if self.host_type == "managed":
             if self.requested_host_id is not None and not _MANAGED_HOST_ID_RE.fullmatch(
@@ -2293,13 +2296,14 @@ class SandboxStatus(BaseModel):
 class NativeUsageBaseline(BaseModel):
     """Own-session cumulative usage for resuming a native usage reporter.
 
-    Excludes spawned sessions. Input includes cache reads, matching the native
+    Excludes spawned sessions. Input includes cache reads and writes, matching the native
     usage event contract rather than the display's separate token buckets.
     """
 
     cumulative_input_tokens: int = Field(default=0, ge=0)
     cumulative_output_tokens: int = Field(default=0, ge=0)
     cumulative_cache_read_input_tokens: int = Field(default=0, ge=0)
+    cumulative_cache_creation_input_tokens: int = Field(default=0, ge=0)
     cumulative_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
@@ -2549,7 +2553,7 @@ class SessionResponse(BaseModel):
         ``include_usage=true``, ``include_items=false``,
         ``include_liveness=false``, and ``refresh_state=false``.
     :param native_usage_baseline: Own cumulative usage baseline for Pi, Claude
-        native and Codex side chats, excluding descendants. Available even when
+        native, Codex and its side chats, excluding descendants. Available even when
         display usage aggregation is skipped; ``None`` for other harnesses or
         older servers.
     :param last_task_error: Error details from the most recently
@@ -2664,6 +2668,7 @@ class SessionResponse(BaseModel):
     created_at: int
     updated_at: int | None = None
     title: str | None = None
+    execution_policy: NativeExecutionPolicy | None = None
     preparation_binding: PreparationBinding | None = None
     preparation_result: PreparationResult | None = None
     labels: dict[str, str] = Field(default_factory=dict)
@@ -3052,7 +3057,7 @@ def _check_managed_sandbox_target(host_id: str | None, workspaces: list[str]) ->
     # Lazy import: schemas is imported by nearly every module, so
     # pulling the (FastAPI/click-importing) managed-hosts module in
     # at module scope would risk import cycles.
-    from omnigent.server.managed_hosts import parse_repo_workspace
+    from omnigent.protocol.repository_workspace import parse_repo_workspace
 
     if host_id is not None and not _MANAGED_HOST_ID_RE.fullmatch(host_id):
         raise ValueError("host_type 'managed' takes a host_id of 32 lowercase hex characters")

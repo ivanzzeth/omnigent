@@ -29,7 +29,8 @@ import psutil
 import pytest
 
 import omnigent
-from omnigent.host.connect import HostProcess
+from omnigent.host.connect import HostProcess, _RunnerHandle
+from omnigent.host.frames import HostRunnerStatusFrame, HostStopRunnerFrame
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import (
     _ZYGOTE_LOST_EXIT_CODE,
@@ -591,6 +592,8 @@ def test_signal_uses_captured_process_without_control_exchange(
     original_process.send_signal.assert_called_once_with(expected_signal)
     raw_signal.assert_not_called()
     assert proc.returncode is None
+    original_process.is_running.side_effect = psutil.AccessDenied(123)
+    assert proc.physical_status() == ("dead" if failure is psutil.NoSuchProcess else "unknown")
 
 
 @pytest.mark.parametrize("state", ["live", "gone", "reused", "zombie", "denied", "unknown"])
@@ -635,8 +638,11 @@ def test_stop_forked_runner_does_not_wait_for_control_lock(
 
 
 @pytest.mark.parametrize("ignore_term", [False, True])
-def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(ignore_term: bool) -> None:
+def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(
+    monkeypatch: pytest.MonkeyPatch, ignore_term: bool
+) -> None:
     """The OS wait must handle zombies and escalate a runner ignoring TERM."""
+    monkeypatch.setattr("omnigent.host.connect.RUNNER_STOP_GRACE_S", 3.0)
     child = subprocess.Popen(
         [
             sys.executable,
@@ -667,6 +673,135 @@ def test_stop_forked_runner_waits_for_exit_without_consuming_its_status(ignore_t
             child.stdout.close()
 
 
+def _register_harness(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
+    """Register *pid* the way a runner registers the native harness it started."""
+    from omnigent.harnesses.codex_native import process_registry
+
+    monkeypatch.setenv("OMNIGENT_RUNNER_ID", "runner")
+    process_registry.register_codex_native_process(
+        pid=pid, pgid=pid, session_tag="harness", owner_lock_path=None
+    )
+
+
+@pytest.mark.parametrize("forked", [False, True], ids=["direct", "forked"])
+@pytest.mark.parametrize("stubborn", [False, True], ids=["slow-cleanup", "killed"])
+async def test_stopped_runner_is_proven_dead_only_after_its_own_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, forked: bool, stubborn: bool
+) -> None:
+    """Killing a runner proves nothing about the harness it never cleaned up."""
+    if stubborn:
+        monkeypatch.setattr("omnigent.host.connect.RUNNER_STOP_GRACE_S", 1.0)
+    # The harness has its own session, as native harnesses do.
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, subprocess, sys, time\n"
+            "harness = subprocess.Popen(['sleep', '60'], start_new_session=True)\n"
+            "def stop(*_args):\n"
+            "    if sys.argv[1] == 'True': return\n"
+            "    time.sleep(6); harness.kill(); harness.wait(); sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "print(harness.pid, flush=True)\n"
+            "while True: time.sleep(1)\n",
+            str(stubborn),
+        ],
+        stdout=subprocess.PIPE,
+    )
+    assert child.stdout is not None
+    harness = psutil.Process(int(child.stdout.readline()))
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_stop", name="stop"),
+        server_url="http://localhost:8000",
+    )
+    proc = ZygoteRunnerProc(child.pid, ZygoteManager()) if forked else child
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    _register_harness(monkeypatch, harness.pid)
+    try:
+        stopped = await host._handle_stop(HostStopRunnerFrame("stop", "runner"))
+        assert stopped.status == ("failed" if stubborn else "stopped")
+        assert not _proc.process_alive(child.pid)
+        status = await host._handle_runner_status(HostRunnerStatusFrame("status", "runner"))
+        assert harness.is_running() is stubborn
+        assert status.status == ("unknown" if stubborn else "dead")
+    finally:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            harness.kill()
+        child.kill()
+        child.wait(timeout=5)
+        child.stdout.close()
+
+
+@pytest.mark.parametrize("forked", [False, True], ids=["direct", "forked"])
+@pytest.mark.parametrize("stubborn", [False, True], ids=["clean", "killed"])
+@pytest.mark.parametrize("ended_by", ["stop", "shutdown", "system"])
+async def test_forgotten_runner_is_judged_by_what_it_left_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forked: bool, stubborn: bool, ended_by: str
+) -> None:
+    """A restarted Host, or an expired handle, must not turn a mere exit into a proof."""
+    from omnigent.harnesses.codex_native.process_registry import (
+        codex_native_process_registry_path,
+    )
+    from omnigent.host import connect, runner_exit
+
+    monkeypatch.setattr(connect, "RUNNER_STOP_GRACE_S", 2.0)
+    monkeypatch.setattr(connect, "_local_data_dir", lambda: tmp_path)
+    handler = "signal.SIG_IGN" if stubborn else "lambda *_: sys.exit(0)"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"import signal, sys, time; signal.signal(signal.SIGTERM, {handler}); "
+            "print(1, flush=True)\nwhile True: time.sleep(1)",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    assert child.stdout is not None
+    child.stdout.readline()
+    harness = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    _register_harness(monkeypatch, harness.pid)
+
+    def new_host() -> HostProcess:
+        identity = HostIdentity(host_id="host_stop", name="stop")
+        return HostProcess(identity=identity, server_url="http://localhost:8000")
+
+    async def status(host: HostProcess) -> str:
+        return (await host._handle_runner_status(HostRunnerStatusFrame("s", "runner"))).status
+
+    host = new_host()
+    proc = ZygoteRunnerProc(child.pid, ZygoteManager()) if forked else child
+    host._runner_launches.remember("runner", child.pid)
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    try:
+        if ended_by == "stop":
+            await host._handle_stop(HostStopRunnerFrame("stop", "runner"))
+        elif ended_by == "shutdown":
+            await asyncio.to_thread(host._cleanup_runners)
+        else:
+            (child.kill if stubborn else child.terminate)()
+            code = child.wait(5)
+            proc.returncode = code
+            await host._watch_runner("runner")
+        child.wait(5)
+        assert await status(host) == await status(new_host()) == "unknown"
+        # However the runner ended, only the harness decides.
+        harness.kill()
+        harness.wait(5)
+        assert await status(host) == await status(new_host()) == "dead"
+        # Something unfinished on record only stops counting after a reboot.
+        codex_native_process_registry_path().write_text("[{}]")
+        assert await status(new_host()) == "unknown"
+        # A reboot of this machine ends the harness as well.
+        monkeypatch.setattr(runner_exit, "_boot_id", lambda: "the-next-boot")
+        assert await status(new_host()) == "dead"
+    finally:
+        harness.kill()
+        harness.wait(timeout=5)
+        child.kill()
+        child.wait(timeout=5)
+        child.stdout.close()
+
+
 def test_stop_forked_runner_preserves_cached_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = ZygoteRunnerProc(os.getpid(), ZygoteManager())
     proc.returncode = 7
@@ -694,6 +829,66 @@ def test_stop_forked_runner_does_not_signal_a_missing_identity(
 
     original_process.terminate.assert_not_called()
     original_process.kill.assert_not_called()
+    assert proc.returncode is None
+
+
+@pytest.mark.parametrize(
+    "observation",
+    [
+        "initial_identity_gone",
+        "initial_pid_gone",
+        "wait_identity_gone",
+        "wait_pid_gone",
+        "signal_no_such_process",
+        "read_no_such_process",
+        "timeout",
+        "signal_denied",
+        "signal_oserror",
+    ],
+)
+@pytest.mark.parametrize("later_failure", [psutil.AccessDenied, OSError])
+def test_stop_records_only_observed_exit(
+    monkeypatch: pytest.MonkeyPatch, observation: str, later_failure: type[Exception]
+) -> None:
+    original = Mock()
+    original.is_running.return_value = True
+    factory = Mock(return_value=original)
+    monkeypatch.setattr("psutil.Process", factory)
+    proc = ZygoteRunnerProc(123, ZygoteManager())
+    factory.side_effect = AssertionError("must not recapture a reused PID")
+    alive = Mock(return_value=True)
+    monkeypatch.setattr(_proc, "process_alive", alive)
+    if observation == "initial_identity_gone":
+        original.is_running.return_value = False
+    elif observation == "initial_pid_gone":
+        alive.return_value = False
+    elif observation == "wait_identity_gone":
+        original.is_running.side_effect = [True, False]
+    elif observation == "wait_pid_gone":
+        alive.side_effect = [True, False]
+    elif observation == "read_no_such_process":
+        original.is_running.side_effect = psutil.NoSuchProcess(123)
+    failures = {
+        "signal_no_such_process": psutil.NoSuchProcess,
+        "signal_denied": psutil.AccessDenied,
+        "signal_oserror": OSError,
+    }
+    if observation in failures:
+        original.terminate.side_effect = failures[observation](123)
+    if observation in {"signal_denied", "signal_oserror"}:
+        with pytest.raises(failures[observation]):
+            proc.stop(timeout=0)
+    else:
+        proc.stop(timeout=0)
+    if observation == "timeout":
+        original.terminate.assert_called_once()
+        original.kill.assert_called_once()
+    original.is_running.side_effect = later_failure(123)
+    expected = (
+        "unknown" if observation in {"timeout", "signal_denied", "signal_oserror"} else "dead"
+    )
+    for _ in range(2):
+        assert proc.physical_status() == expected
     assert proc.returncode is None
 
 
@@ -728,6 +923,101 @@ async def test_abandoned_forked_spawn_consumes_its_exit_status(
         assert manager.poll(proc.pid) is None
     finally:
         proc.kill()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deny_after", ["stop", "query"])
+@pytest.mark.parametrize("failure", [psutil.AccessDenied, OSError])
+async def test_retired_forked_runner_keeps_real_exit_proof(
+    manager: ZygoteManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deny_after: str,
+    failure: type[Exception],
+) -> None:
+    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
+    host = HostProcess(
+        identity=HostIdentity(host_id="host-exit-proof", name="test"),
+        server_url="http://localhost:8000",
+    )
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    query = HostRunnerStatusFrame(request_id="status", runner_id="runner")
+    try:
+        assert (await host._handle_runner_status(query)).status == "alive"
+        assert (await host._handle_stop(HostStopRunnerFrame("stop", "runner"))).status == "stopped"
+        assert proc.physical_exit_confirmed()
+        assert "runner" not in host._runners
+        if deny_after == "query":
+            assert (await host._handle_runner_status(query)).status == "dead"
+        unavailable = Mock()
+        unavailable.is_running.side_effect = failure(proc.pid)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(proc, "_process", unavailable)
+            for _ in range(2):
+                assert (await host._handle_runner_status(query)).status == "dead"
+        assert proc.returncode is None  # Physical observation must not fabricate an exit code.
+    finally:
+        proc.kill()
+        _wait_exit(proc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [psutil.AccessDenied, OSError])
+async def test_stop_retains_exit_before_lease_recheck(
+    manager: ZygoteManager,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[Exception],
+) -> None:
+    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
+    host = HostProcess(
+        identity=HostIdentity(host_id="host-stop-observation", name="test"),
+        server_url="http://localhost:8000",
+    )
+    host._runners["runner"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
+    query = HostRunnerStatusFrame("status", "runner")
+    original_stop = host._stop_runner_proc
+    original_alive = _proc.process_alive
+    original_identity = proc._process
+    assert original_identity is not None
+    original_is_running = original_identity.is_running
+    observed = []
+    deny_reads = False
+
+    def _is_running():
+        if deny_reads:
+            raise failure(proc.pid)
+        alive = original_is_running()
+        if not alive:
+            observed.append(True)
+        return alive
+
+    def _alive(pid):
+        alive = original_alive(pid)
+        if pid == proc.pid and not alive:
+            observed.append(True)
+        return alive
+
+    def _stop_then_deny(handle):
+        nonlocal deny_reads
+        original_stop(handle)
+        assert observed and not original_alive(proc.pid)
+        assert proc.returncode is None
+        deny_reads = True
+
+    monkeypatch.setattr(original_identity, "is_running", _is_running)
+    monkeypatch.setattr(_proc, "process_alive", _alive)
+    monkeypatch.setattr(host, "_stop_runner_proc", _stop_then_deny)
+    try:
+        assert (await host._handle_runner_status(query)).status == "alive"
+        assert (await host._handle_stop(HostStopRunnerFrame("stop", "runner"))).status == "stopped"
+        for _ in range(2):
+            assert (await host._handle_runner_status(query)).status == "dead"
+        assert proc.returncode is None
+    finally:
+        deny_reads = False
+        proc.kill()
+        _wait_exit(proc)
 
 
 def test_poll_after_stop_reports_live_runner_as_none(manager: ZygoteManager, tmp_path) -> None:

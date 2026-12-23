@@ -168,6 +168,7 @@ from omnigent.server.routes.sessions import (
     announce_hosts_changed,
     create_sessions_router,
     set_relay_host_offline_probe,
+    set_relay_runner_gone_probe,
     set_server_host_registry,
     set_server_runner_router,
 )
@@ -4870,6 +4871,7 @@ def create_app(
         from omnigent.server.routes.sessions import (
             HOST_OFFLINE_HOLD_S,
             RUNNER_DISCONNECT_GRACE_S,
+            RUNNER_INTERRUPTED_ERROR,
             _mark_runner_sessions_offline,
             _note_runner_idle_shutdown,
             _relinquish_session_live_state,
@@ -4944,7 +4946,12 @@ def create_app(
         relaunch_host_id: str | None = None
         if hold in ("runner_reconnected", "server_shutdown"):
             return
-        if held is not None:
+        runner_gone = (
+            held is None
+            and not idle_shutdown
+            and await _host_confirms_runner_gone(runner_id, affected)
+        )
+        if not idle_shutdown:
             # Sessions may have moved, stopped, or gone live elsewhere meanwhile.
             affected = await asyncio.to_thread(
                 conversation_store.list_conversations_by_runner_id, runner_id
@@ -4963,11 +4970,12 @@ def create_app(
 
             unsettled = []
             for conv in affected:
-                owner = held.session_owners.get(conv.id)
+                owner = held.session_owners.get(conv.id) if held is not None else None
                 if owner is not None and _held_session_owner_changed(conv.id, owner):
                     continue
                 if (
-                    conv.id in held.mid_turn_sessions
+                    held is not None
+                    and conv.id in held.mid_turn_sessions
                     and conv.runner_id == runner_id
                     and conv.live_status in ("idle", "failed")
                 ):
@@ -4990,13 +4998,7 @@ def create_app(
                 if host_id is not None and host_registry.get(host_id) is not None:
                     relaunch_host_id = host_id
                     # Keep interruption evidence across the replacement's passive reconnect.
-                    error = ErrorDetail(
-                        code="runner_interrupted",
-                        message=(
-                            "The host restarted during this turn, so the turn was interrupted. "
-                            "Send a new message to continue."
-                        ),
-                    )
+                    error = RUNNER_INTERRUPTED_ERROR
                 else:
                     error = ErrorDetail(
                         code="runner_disconnected",
@@ -5025,14 +5027,20 @@ def create_app(
                 runner_id,
                 len(affected),
             )
-        await _mark_runner_sessions_offline(
-            affected,
-            error,
-            conversation_store,
-            disconnect_evidence=drop_attributes(evidence, hold_s=hold_s, hold_outcome=hold),
-            host_session_recoverer=host_session_recoverer,
-            interrupted_at=interrupted_at,
-        )
+        interrupted = [conv for conv in affected if runner_gone and conv.kind != "sub_agent"]
+        interrupted_ids = {conv.id for conv in interrupted}
+        others = [conv for conv in affected if conv.id not in interrupted_ids]
+        for convs, cause in ((interrupted, RUNNER_INTERRUPTED_ERROR), (others, error)):
+            if not convs:
+                continue
+            await _mark_runner_sessions_offline(
+                convs,
+                cause,
+                conversation_store,
+                disconnect_evidence=drop_attributes(evidence, hold_s=hold_s, hold_outcome=hold),
+                host_session_recoverer=host_session_recoverer,
+                interrupted_at=interrupted_at,
+            )
         if relaunch_host_id is not None:
             # Settlement must still own the old binding before a launch rotates it.
             await _relaunch_held_sessions(affected, relaunch_host_id)
@@ -5057,6 +5065,27 @@ def create_app(
         if host_id is None or host_registry.get(host_id) is not None:
             return False
         return await _host_row_offline(host_store, host_id)
+
+    async def _host_confirms_runner_gone(runner_id: str, convs: "list[Conversation]") -> bool:
+        """Whether the runner's connected host says it no longer has *runner_id*.
+
+        A client that restarts within the lease is online again when the lease
+        expires, so its absence cannot tell a restart from a runner that only lost
+        its network. The host can: it owns the process. ``"unknown"`` is a restarted
+        host that kept no proof of the exit. No answer proves nothing, and neither
+        does an answer from a connection that was replaced while it was asked.
+
+        Asks only for top-level sessions. Children keep ``runner_disconnected``,
+        the code that restores them onto their parent's next runner.
+        """
+        from omnigent.server.routes._sessions.helpers import _query_host_runner_status
+
+        host_id = await _routing_host_id([conv for conv in convs if conv.kind != "sub_agent"])
+        host_conn = host_registry.get(host_id) if host_id is not None else None
+        if host_id is None or host_conn is None:
+            return False
+        status = await _query_host_runner_status(host_conn, host_registry, runner_id)
+        return status in ("dead", "unknown") and host_registry.get(host_id) is host_conn
 
     async def _relaunch_held_sessions(held: "list[Conversation]", host_id: str) -> None:
         """Restore settled root sessions on a host that returned without its runner.
@@ -5252,6 +5281,18 @@ def create_app(
         return conv is not None and await _host_offline(await _routing_host_id([conv])) is True
 
     set_relay_host_offline_probe(_relay_turn_held_for_host)
+
+    async def _relay_runner_gone(runner_id: str, session_id: str) -> bool:
+        """Whether the host confirms the runner behind a lost relay is gone."""
+        try:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        except Exception:  # noqa: BLE001 — unreadable: the turn fails as a disconnect
+            return False
+        if conv is None or conv.runner_id != runner_id:
+            return False
+        return await _host_confirms_runner_gone(runner_id, [conv])
+
+    set_relay_runner_gone_probe(_relay_runner_gone)
 
     async def _on_runner_disconnect(runner_id: str, connection: RunnerSession) -> None:
         """Schedule offline-marking for the turns *this* runner interrupted.

@@ -1,0 +1,5354 @@
+{
+  "components": {
+    "schemas": {
+      "AccessSnapshotRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Digest",
+            "type": "string"
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotGrant"
+            },
+            "maxItems": 100000,
+            "title": "Grants",
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotMember"
+            },
+            "maxItems": 10000,
+            "title": "Members",
+            "type": "array"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/SnapshotProject"
+            },
+            "maxItems": 10000,
+            "title": "Projects",
+            "type": "array"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source_revision": {
+            "minimum": 0.0,
+            "title": "Source Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "source_revision",
+          "complete",
+          "members",
+          "projects",
+          "grants",
+          "digest"
+        ],
+        "title": "AccessSnapshotRequest",
+        "type": "object"
+      },
+      "AccessSnapshotResponse": {
+        "properties": {
+          "active_revision": {
+            "title": "Active Revision",
+            "type": "integer"
+          },
+          "digest": {
+            "title": "Digest",
+            "type": "string"
+          },
+          "etag": {
+            "title": "Etag",
+            "type": "string"
+          }
+        },
+        "required": [
+          "active_revision",
+          "digest",
+          "etag"
+        ],
+        "title": "AccessSnapshotResponse",
+        "type": "object"
+      },
+      "BrowserExchangeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "ticket": {
+            "format": "password",
+            "maxLength": 128,
+            "minLength": 43,
+            "title": "Ticket",
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "ticket"
+        ],
+        "title": "BrowserExchangeRequest",
+        "type": "object"
+      },
+      "BrowserTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "connection-settings",
+              "session"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "BrowserTarget",
+        "type": "object"
+      },
+      "BrowserTicketRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/BrowserTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "BrowserTicketRequest",
+        "type": "object"
+      },
+      "BrowserTicketResponse": {
+        "properties": {
+          "exchange_path": {
+            "const": "/org/v2/browser-ticket-exchanges",
+            "default": "/org/v2/browser-ticket-exchanges",
+            "title": "Exchange Path",
+            "type": "string"
+          },
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "ticket": {
+            "title": "Ticket",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in"
+        ],
+        "title": "BrowserTicketResponse",
+        "type": "object"
+      },
+      "Capabilities": {
+        "properties": {
+          "api_version": {
+            "title": "Api Version",
+            "type": "string"
+          },
+          "recoverable_claims": {
+            "title": "Recoverable Claims",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "api_version",
+          "recoverable_claims"
+        ],
+        "title": "Capabilities",
+        "type": "object"
+      },
+      "ClaimReceipt": {
+        "properties": {
+          "claim_attempt_id": {
+            "format": "uuid",
+            "title": "Claim Attempt Id",
+            "type": "string"
+          },
+          "connection_revision": {
+            "minimum": 1.0,
+            "title": "Connection Revision",
+            "type": "integer"
+          },
+          "expires_at": {
+            "description": "Unix epoch seconds.",
+            "minimum": 1.0,
+            "title": "Expires At",
+            "type": "integer"
+          },
+          "host_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Host Id",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "org_id": {
+            "title": "Org Id",
+            "type": "string"
+          },
+          "token": {
+            "description": "Host tunnel credential. Store securely and never log.",
+            "minLength": 32,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "host_id",
+          "name",
+          "org_id",
+          "token",
+          "expires_at",
+          "connection_revision",
+          "claim_attempt_id"
+        ],
+        "title": "ClaimReceipt",
+        "type": "object"
+      },
+      "ClaimRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "claim_attempt_id": {
+            "description": "Generate and persist this UUID before making the first request.",
+            "format": "uuid",
+            "title": "Claim Attempt Id",
+            "type": "string"
+          },
+          "code": {
+            "maxLength": 128,
+            "minLength": 32,
+            "title": "Code",
+            "type": "string"
+          },
+          "detection": {
+            "additionalProperties": true,
+            "description": "A JSON object. Retry with identical values; object key order is immaterial.",
+            "title": "Detection",
+            "type": "object"
+          },
+          "recovery_secret": {
+            "description": "Persist 32 random bytes before the first request. Send as unpadded base64url.",
+            "maxLength": 43,
+            "minLength": 43,
+            "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+            "title": "Recovery Secret",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "claim_attempt_id",
+          "recovery_secret",
+          "detection"
+        ],
+        "title": "ClaimRequest",
+        "type": "object"
+      },
+      "Connections": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ListedConnection"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "Connections",
+        "type": "object"
+      },
+      "ErrorDetail": {
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "title": "ErrorDetail",
+        "type": "object"
+      },
+      "ExchangeResponse": {
+        "properties": {
+          "access_token": {
+            "minLength": 32,
+            "title": "Access Token",
+            "type": "string"
+          },
+          "cancellation_token": {
+            "anyOf": [
+              {
+                "minLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional execution-only cleanup capability, issued only for an exact matching immutable plan. May stop only the bound original native execution after source revocation; never permits read, input, creation or restart. Expires no later than the original source authorization.",
+            "title": "Cancellation Token"
+          },
+          "expires_in": {
+            "maximum": 300.0,
+            "minimum": 1.0,
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "issued_token_type": {
+            "const": "urn:ietf:params:oauth:token-type:access_token",
+            "default": "urn:ietf:params:oauth:token-type:access_token",
+            "title": "Issued Token Type",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          },
+          "token_type": {
+            "const": "Bearer",
+            "default": "Bearer",
+            "title": "Token Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "access_token",
+          "expires_in",
+          "scope"
+        ],
+        "title": "ExchangeResponse",
+        "type": "object"
+      },
+      "ExecutionBindingReceipt": {
+        "properties": {
+          "binding_digest": {
+            "title": "Binding Digest",
+            "type": "string"
+          },
+          "execution_id": {
+            "format": "uuid",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "harness": {
+            "description": "Canonical harness that starts, resolved from the plan's executor.",
+            "title": "Harness",
+            "type": "string"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model that starts. Null means undetermined: the Host or the harness decides it and it is not known before the start.",
+            "title": "Model"
+          }
+        },
+        "required": [
+          "harness",
+          "model",
+          "execution_id",
+          "generation",
+          "binding_digest",
+          "host_id"
+        ],
+        "title": "ExecutionBindingReceipt",
+        "type": "object"
+      },
+      "ExecutionCancellation": {
+        "description": "recorded confirms the durable fence; only terminal proves the process ended.",
+        "properties": {
+          "execution_id": {
+            "format": "uuid",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when no turn was confirmed. The last items may arrive shortly after the terminal status, so read it once more after that."
+          },
+          "recorded": {
+            "const": true,
+            "default": true,
+            "title": "Recorded",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "cancel_requested",
+              "cleanup_failed",
+              "termination_proven",
+              "already_absent"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "terminal": {
+            "title": "Terminal",
+            "type": "boolean"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when no usage was recorded. Repeating the request may complete it, but never changes a terminal status."
+          }
+        },
+        "required": [
+          "execution_id",
+          "generation",
+          "status",
+          "terminal"
+        ],
+        "title": "ExecutionCancellation",
+        "type": "object"
+      },
+      "ExecutionCancellationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "binding_digest": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required when the registered integration client cancels without a cancellation token.",
+            "title": "Binding Digest"
+          }
+        },
+        "title": "ExecutionCancellationRequest",
+        "type": "object"
+      },
+      "ExecutionContext": {
+        "additionalProperties": false,
+        "properties": {
+          "config_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Config Digest",
+            "type": "string"
+          },
+          "key": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "config_digest"
+        ],
+        "title": "ExecutionContext",
+        "type": "object"
+      },
+      "ExecutionInput": {
+        "additionalProperties": false,
+        "properties": {
+          "input_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Input Id",
+            "type": "string"
+          },
+          "input_window": {
+            "$ref": "#/components/schemas/InputWindow"
+          },
+          "item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Id"
+          },
+          "pending_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Id"
+          },
+          "response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Response Id"
+          },
+          "terminal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TerminalResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "input_id",
+          "input_window"
+        ],
+        "title": "ExecutionInput",
+        "type": "object"
+      },
+      "ExecutionInputResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "execution_id": {
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "supported": {
+            "title": "Supported",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "schema_version",
+          "supported",
+          "execution_id",
+          "generation",
+          "session_id",
+          "input"
+        ],
+        "title": "ExecutionInputResponse",
+        "type": "object"
+      },
+      "ExecutionModelUsage": {
+        "description": "Null means no data was recorded. It never means zero.",
+        "properties": {
+          "cache_creation_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Creation Input Tokens"
+          },
+          "cache_read_input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Read Input Tokens"
+          },
+          "cost_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "runtime",
+                  "provider",
+                  "catalog",
+                  "mixed",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Origin of the cost: runtime when the runtime reported it, provider for the session provider's configured rates, catalog for the shared model catalog, mixed for several of these, unknown when it was not recorded. The table's version is not recorded. Null without a cost.",
+            "title": "Cost Source"
+          },
+          "input_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Input excluding cache reads and writes.",
+            "title": "Input Tokens"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model reported for this usage; null when it was not attributed.",
+            "title": "Model"
+          },
+          "output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Tokens"
+          },
+          "total_cost_usd": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recorded cost. Null when unpriced.",
+            "title": "Total Cost Usd"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "ExecutionModelUsage",
+        "type": "object"
+      },
+      "ExecutionOutput": {
+        "properties": {
+          "items": {
+            "description": "What the cancelled turn had produced, in stored order, without its input. Empty when nothing has been received yet.",
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "function_call": "#/components/schemas/ExecutionOutputCall",
+                  "function_call_output": "#/components/schemas/ExecutionOutputResult",
+                  "message": "#/components/schemas/ExecutionOutputMessage"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ExecutionOutputMessage"
+                },
+                {
+                  "$ref": "#/components/schemas/ExecutionOutputCall"
+                },
+                {
+                  "$ref": "#/components/schemas/ExecutionOutputResult"
+                }
+              ]
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "truncated": {
+            "description": "True when later items were left out to stay within the size limit. A listed item is always whole.",
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "title": "ExecutionOutput",
+        "type": "object"
+      },
+      "ExecutionOutputCall": {
+        "properties": {
+          "arguments": {
+            "title": "Arguments",
+            "type": "string"
+          },
+          "call_id": {
+            "title": "Call Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "type": {
+            "const": "function_call",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "call_id",
+          "name",
+          "arguments"
+        ],
+        "title": "ExecutionOutputCall",
+        "type": "object"
+      },
+      "ExecutionOutputMessage": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "Exactly the text of one assistant message.",
+            "title": "Text",
+            "type": "string"
+          },
+          "type": {
+            "const": "message",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "text"
+        ],
+        "title": "ExecutionOutputMessage",
+        "type": "object"
+      },
+      "ExecutionOutputResult": {
+        "properties": {
+          "call_id": {
+            "title": "Call Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "output": {
+            "title": "Output",
+            "type": "string"
+          },
+          "type": {
+            "const": "function_call_output",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "call_id",
+          "output"
+        ],
+        "title": "ExecutionOutputResult",
+        "type": "object"
+      },
+      "ExecutionPlan": {
+        "additionalProperties": false,
+        "properties": {
+          "actor_ref": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+            "title": "Actor Ref",
+            "type": "string"
+          },
+          "bundle_digest": {
+            "description": "SHA256 of the exact native Agent bundle archive; includes MCP declarations and skills.",
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Bundle Digest",
+            "type": "string"
+          },
+          "connection_id": {
+            "format": "uuid",
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "context": {
+            "$ref": "#/components/schemas/ExecutionContext"
+          },
+          "executor": {
+            "additionalProperties": true,
+            "title": "Executor",
+            "type": "object"
+          },
+          "expected_connection_revision": {
+            "minimum": 1.0,
+            "title": "Expected Connection Revision",
+            "type": "integer"
+          },
+          "metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 32,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "preparation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preparation"
+          },
+          "schema_version": {
+            "const": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "source": {
+            "discriminator": {
+              "mapping": {
+                "existing_workspace": "#/components/schemas/ExistingWorkspace",
+                "managed_repository": "#/components/schemas/ManagedRepository",
+                "no_source": "#/components/schemas/NoSource"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoSource"
+              },
+              {
+                "$ref": "#/components/schemas/ExistingWorkspace"
+              },
+              {
+                "$ref": "#/components/schemas/ManagedRepository"
+              }
+            ],
+            "title": "Source"
+          },
+          "terminal_launch_args": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Terminal Launch Args",
+            "type": "array"
+          },
+          "tools": {
+            "$ref": "#/components/schemas/ExecutionTools"
+          }
+        },
+        "required": [
+          "schema_version",
+          "actor_ref",
+          "connection_id",
+          "expected_connection_revision",
+          "context",
+          "source",
+          "executor",
+          "tools",
+          "bundle_digest"
+        ],
+        "title": "ExecutionPlan",
+        "type": "object"
+      },
+      "ExecutionPreparation": {
+        "description": "Facts observed on the Host. Send these exact values to create the session.",
+        "properties": {
+          "binding_digest": {
+            "title": "Binding Digest",
+            "type": "string"
+          },
+          "execution_id": {
+            "format": "uuid",
+            "title": "Execution Id",
+            "type": "string"
+          },
+          "expected_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Commit frozen in the execution plan.",
+            "title": "Expected Commit"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "harness": {
+            "description": "Canonical harness that starts, resolved from the plan's executor.",
+            "title": "Harness",
+            "type": "string"
+          },
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Actual worktree commit when it was prepared.",
+            "title": "Head"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model that starts. Null means undetermined: the Host or the harness decides it and it is not known before the start.",
+            "title": "Model"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "restored": {
+            "default": false,
+            "description": "An earlier preparation of the same worktree and frozen commit on this Host was reopened, or rebuilt from its branch after it was reclaimed, so head may include that execution's later commits.",
+            "title": "Restored",
+            "type": "boolean"
+          },
+          "source_kind": {
+            "enum": [
+              "no_source",
+              "managed_repository"
+            ],
+            "title": "Source Kind",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Directory chosen by the Host; callers cannot select it.",
+            "title": "Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "harness",
+          "model",
+          "execution_id",
+          "generation",
+          "binding_digest",
+          "source_kind",
+          "host_id",
+          "workspace"
+        ],
+        "title": "ExecutionPreparation",
+        "type": "object"
+      },
+      "ExecutionTools": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Allow",
+            "type": "array"
+          },
+          "disable_conflicting_local_servers": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Disable Conflicting Local Servers",
+            "type": "array"
+          },
+          "inherit": {
+            "title": "Inherit",
+            "type": "boolean"
+          },
+          "required": {
+            "default": [],
+            "items": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Required",
+            "type": "array"
+          }
+        },
+        "required": [
+          "inherit"
+        ],
+        "title": "ExecutionTools",
+        "type": "object"
+      },
+      "ExecutionUsage": {
+        "description": "Usage counted from the session's start, not only from this generation.",
+        "properties": {
+          "complete": {
+            "default": false,
+            "description": "True only when the runtime explicitly closed its usage with every request accounted for. A runtime that was killed, interrupted mid-request, compacted its context, used sub-agents or does not support this leaves it false. Short title requests that the runtime or Omnigent makes outside the session's thread are never counted, in any receipt.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "generation_only": {
+            "description": "True when the session began with this generation and kept one runtime, so models counts this generation alone.",
+            "title": "Generation Only",
+            "type": "boolean"
+          },
+          "includes_subagents": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether every recorded sub-agent session is included. Null when none was recorded, which does not prove that none ran.",
+            "title": "Includes Subagents"
+          },
+          "models": {
+            "description": "Empty with a null start_models when the counter was interrupted, so the total is unknown; empty otherwise when nothing was used. Usage lost before this generation took over stays missing from both sides.",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionModelUsage"
+            },
+            "title": "Models",
+            "type": "array"
+          },
+          "observed_at": {
+            "description": "Unix time of this reading.",
+            "title": "Observed At",
+            "type": "integer"
+          },
+          "scope": {
+            "const": "session_cumulative",
+            "default": "session_cumulative",
+            "title": "Scope",
+            "type": "string"
+          },
+          "start_models": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ExecutionModelUsage"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The same counters when this generation took the session over. models minus start_models is exactly what this generation is known to have used, and its whole usage when complete is true. A model missing here started at zero; a null number on either side makes that difference unknown. Null when the counter is not proven unbroken since then: no difference may be computed.",
+            "title": "Start Models"
+          }
+        },
+        "required": [
+          "observed_at",
+          "includes_subagents",
+          "models",
+          "generation_only"
+        ],
+        "title": "ExecutionUsage",
+        "type": "object"
+      },
+      "ExistingWorkspace": {
+        "additionalProperties": false,
+        "properties": {
+          "git": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "const": "existing_workspace",
+            "title": "Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "workspace": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "pattern": "^/[^\\x00]*$",
+            "title": "Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "workspace"
+        ],
+        "title": "ExistingWorkspace",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "InputWindow": {
+        "additionalProperties": false,
+        "properties": {
+          "after_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Item Id"
+          }
+        },
+        "required": [
+          "after_item_id"
+        ],
+        "title": "InputWindow",
+        "type": "object"
+      },
+      "ListedConnection": {
+        "properties": {
+          "claimed_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "detection": {
+            "additionalProperties": true,
+            "title": "Detection",
+            "type": "object"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "online": {
+            "title": "Online",
+            "type": "boolean"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "host_id",
+          "enabled",
+          "revision",
+          "claimed_at",
+          "created_at",
+          "detection",
+          "online"
+        ],
+        "title": "ListedConnection",
+        "type": "object"
+      },
+      "ManagedRepository": {
+        "additionalProperties": false,
+        "properties": {
+          "adopt_worktree": {
+            "default": false,
+            "description": "Explicitly take over the Host worktree that worktree_id already names from before this integration, keeping its commits, or rebuild it from its branch when it was reclaimed. Requires legacy adoption authority; never inferred.",
+            "title": "Adopt Worktree",
+            "type": "boolean"
+          },
+          "expected_commit": {
+            "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+            "title": "Expected Commit",
+            "type": "string"
+          },
+          "git": {
+            "$ref": "#/components/schemas/SessionGitOptions"
+          },
+          "kind": {
+            "const": "managed_repository",
+            "title": "Kind",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "repository_id": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "url": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          },
+          "worktree_id": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worktree Id"
+          }
+        },
+        "required": [
+          "kind",
+          "project_id",
+          "repository_id",
+          "url",
+          "expected_commit",
+          "git"
+        ],
+        "title": "ManagedRepository",
+        "type": "object"
+      },
+      "NativeContextUnavailable": {
+        "description": "The 409 body of `POST /v1/sessions` when an execution cannot use its context.",
+        "properties": {
+          "error": {
+            "const": "native_context_unavailable",
+            "title": "Error",
+            "type": "string"
+          },
+          "reason": {
+            "description": "native_context_missing: the conversation is lost and cannot be resumed. previous_execution_unproven: the previous execution is not proven ended yet; retry later. conflict: this execution has no create on record and its configuration or ownership differs from the context, so nothing started. uncertain: a create of this execution is on record, but its outcome is unknown or this request differs from it, or an earlier create in the context is unresolved; do not assume that nothing started.",
+            "enum": [
+              "native_context_missing",
+              "previous_execution_unproven",
+              "conflict",
+              "uncertain"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error",
+          "reason"
+        ],
+        "title": "NativeContextUnavailable",
+        "type": "object"
+      },
+      "NoSource": {
+        "additionalProperties": false,
+        "properties": {
+          "adopt_workspace_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Explicitly take over a directory created before this integration owned the organization. Requires legacy adoption authority; never inferred.",
+            "title": "Adopt Workspace Id"
+          },
+          "kind": {
+            "const": "no_source",
+            "title": "Kind",
+            "type": "string"
+          },
+          "workspace_key": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Executions naming the same key share one Host directory. Omit it to isolate the directory by execution context.",
+            "title": "Workspace Key"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "NoSource",
+        "type": "object"
+      },
+      "OAuthErrorDetail": {
+        "properties": {
+          "error": {
+            "title": "Error",
+            "type": "string"
+          },
+          "error_description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Description"
+          },
+          "error_uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Uri"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "title": "OAuthErrorDetail",
+        "type": "object"
+      },
+      "Presence": {
+        "properties": {
+          "claimed_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "local_transport_present": {
+            "title": "Local Transport Present",
+            "type": "boolean"
+          },
+          "online": {
+            "title": "Online",
+            "type": "boolean"
+          },
+          "org_id": {
+            "title": "Org Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          },
+          "sdk_online": {
+            "title": "Sdk Online",
+            "type": "boolean"
+          },
+          "transport_scope": {
+            "title": "Transport Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "host_id",
+          "enabled",
+          "revision",
+          "claimed_at",
+          "online",
+          "sdk_online",
+          "local_transport_present",
+          "transport_scope"
+        ],
+        "title": "Presence",
+        "type": "object"
+      },
+      "RegisterConnection": {
+        "properties": {
+          "name": {
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RegisterConnection",
+        "type": "object"
+      },
+      "RegisteredConnection": {
+        "properties": {
+          "claimed_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
+          "code": {
+            "description": "One-time claim code. Store securely and never log.",
+            "title": "Code",
+            "type": "string"
+          },
+          "code_expires_in": {
+            "title": "Code Expires In",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "detection": {
+            "additionalProperties": true,
+            "title": "Detection",
+            "type": "object"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "org_id": {
+            "title": "Org Id",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "host_id",
+          "enabled",
+          "revision",
+          "claimed_at",
+          "created_at",
+          "detection",
+          "org_id",
+          "code",
+          "code_expires_in"
+        ],
+        "title": "RegisteredConnection",
+        "type": "object"
+      },
+      "SessionGitOptions": {
+        "description": "Git worktree options for ``POST /v1/sessions``.\n\nRequires ``host_id`` to be set (and therefore ``workspace``, which\nis interpreted as the source repository directory). Two modes,\nselected by ``existing_worktree``:\n\n- **create** (default): the server creates a git worktree on the\n  host for a new branch and starts the runner in that worktree\n  instead of the picked directory.\n- **bind** (``existing_worktree=True``): ``workspace`` already IS a\n  pre-existing worktree; no worktree is created. ``branch_name`` is\n  recorded as the session's ``git_branch`` for display and opt-in\n  cleanup, and ``base_branch`` must not be set.\n\nSee designs/SESSION_GIT_WORKTREE.md.\n\n:param branch_name: In create mode, the new branch to create and\n    check out, e.g. ``\"feature/login\"``. In bind mode, the branch\n    already checked out in the existing worktree. Validated against\n    git ref-format rules; invalid names fail with ``invalid_input``.\n:param base_branch: Optional base ref to branch from, e.g.\n    ``\"main\"`` or ``\"origin/main\"``. ``None`` branches from the\n    source repository's current ``HEAD``. Create mode only —\n    invalid with ``existing_worktree``.\n:param existing_worktree: When ``True``, bind to the pre-existing\n    worktree at ``workspace`` instead of creating one (see above).\n:param existing_branch: When ``True``, ``branch_name`` already\n    exists and the host checks it out into a fresh worktree (the\n    deleted-worktree recreate path) instead of creating a new\n    branch. Create mode only; invalid with ``existing_worktree``\n    and with ``base_branch`` (an existing branch has no base to\n    fork).",
+        "properties": {
+          "allow_metadata_write": {
+            "default": false,
+            "description": "Explicit top-level JSON or multipart creation permission for Git metadata; requires an external host, workspace and an explicit native permissions profile. Bundle contents and session state cannot grant this permission; rebind cannot add it.",
+            "title": "Allow Metadata Write",
+            "type": "boolean"
+          },
+          "base_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base Branch"
+          },
+          "branch_name": {
+            "title": "Branch Name",
+            "type": "string"
+          },
+          "existing_branch": {
+            "default": false,
+            "title": "Existing Branch",
+            "type": "boolean"
+          },
+          "existing_worktree": {
+            "default": false,
+            "title": "Existing Worktree",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "branch_name"
+        ],
+        "title": "SessionGitOptions",
+        "type": "object"
+      },
+      "SnapshotGrant": {
+        "additionalProperties": false,
+        "properties": {
+          "access": {
+            "const": "read",
+            "title": "Access",
+            "type": "string"
+          },
+          "principal_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Principal Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id",
+          "project_id",
+          "access"
+        ],
+        "title": "SnapshotGrant",
+        "type": "object"
+      },
+      "SnapshotMember": {
+        "additionalProperties": false,
+        "properties": {
+          "principal_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Principal Id",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "editor",
+              "admin",
+              "owner"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_id",
+          "role"
+        ],
+        "title": "SnapshotMember",
+        "type": "object"
+      },
+      "SnapshotProject": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "project_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "active"
+        ],
+        "title": "SnapshotProject",
+        "type": "object"
+      },
+      "SourceOrgRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "external_ref": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "External Ref",
+            "type": "string"
+          },
+          "legacy_org_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Org Id"
+          },
+          "name": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_ref",
+          "name"
+        ],
+        "title": "SourceOrgRequest",
+        "type": "object"
+      },
+      "SourceOrgResponse": {
+        "properties": {
+          "external_ref": {
+            "title": "External Ref",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "integration_id": {
+            "title": "Integration Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "integration_id",
+          "external_ref",
+          "name"
+        ],
+        "title": "SourceOrgResponse",
+        "type": "object"
+      },
+      "SourcePrincipalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "adopt_legacy": {
+            "default": false,
+            "title": "Adopt Legacy",
+            "type": "boolean"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional contact metadata, never an identity key. Omitted/null preserves an existing contact; a new principal may have no contact.",
+            "title": "Email"
+          },
+          "name": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Name",
+            "type": "string"
+          },
+          "subject": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Subject",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject"
+        ],
+        "title": "SourcePrincipalRequest",
+        "type": "object"
+      },
+      "SourcePrincipalResponse": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "issuer": {
+            "title": "Issuer",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "issuer",
+          "subject"
+        ],
+        "title": "SourcePrincipalResponse",
+        "type": "object"
+      },
+      "SourceProjectRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "external_ref": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "External Ref",
+            "type": "string"
+          },
+          "legacy_project_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Project Id"
+          },
+          "name": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_ref",
+          "name"
+        ],
+        "title": "SourceProjectRequest",
+        "type": "object"
+      },
+      "SourceProjectResponse": {
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "etag": {
+            "title": "Etag",
+            "type": "string"
+          },
+          "external_ref": {
+            "title": "External Ref",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "external_ref",
+          "name",
+          "active",
+          "etag"
+        ],
+        "title": "SourceProjectResponse",
+        "type": "object"
+      },
+      "SourceRepository": {
+        "description": "Facts observed on the Host.",
+        "properties": {
+          "head": {
+            "description": "Commit checked out there. Existing files are never reset.",
+            "title": "Head",
+            "type": "string"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "workspace": {
+            "description": "Main checkout chosen by the Host. Executions of this project on this Host branch their worktrees from it.",
+            "title": "Workspace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "workspace",
+          "head"
+        ],
+        "title": "SourceRepository",
+        "type": "object"
+      },
+      "SourceRepositoryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "expected_connection_revision": {
+            "minimum": 1.0,
+            "title": "Expected Connection Revision",
+            "type": "integer"
+          },
+          "url": {
+            "description": "Credential-free HTTPS or git@host:path. The Host uses its owner's own Git authentication; none is sent or stored here.",
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection_id",
+          "expected_connection_revision",
+          "url"
+        ],
+        "title": "SourceRepositoryRequest",
+        "type": "object"
+      },
+      "SourceWorktreeIdentity": {
+        "description": "Identity recorded on the Host. An ID that is not a UUID appears as the UUID derived from it.",
+        "properties": {
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          },
+          "org_id": {
+            "format": "uuid",
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "uuid",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "repository_id": {
+            "format": "uuid",
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "worktree_id": {
+            "format": "uuid",
+            "title": "Worktree Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "host_id",
+          "org_id",
+          "project_id",
+          "repository_id",
+          "worktree_id"
+        ],
+        "title": "SourceWorktreeIdentity",
+        "type": "object"
+      },
+      "SourceWorktreeReceipt": {
+        "properties": {
+          "disk_exists": {
+            "title": "Disk Exists",
+            "type": "boolean"
+          },
+          "git_registered": {
+            "title": "Git Registered",
+            "type": "boolean"
+          },
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/SourceWorktreeIdentity"
+          },
+          "operation_id": {
+            "format": "uuid",
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "recovery_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Git ref that keeps a removed worktree's commit.",
+            "title": "Recovery Ref"
+          },
+          "state": {
+            "description": "clean, dirty or removed.",
+            "title": "State",
+            "type": "string"
+          },
+          "workspace_clean": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when ignored files are the only content outside commits.",
+            "title": "Workspace Clean"
+          }
+        },
+        "required": [
+          "identity",
+          "operation_id",
+          "path",
+          "state",
+          "disk_exists",
+          "git_registered"
+        ],
+        "title": "SourceWorktreeReceipt",
+        "type": "object"
+      },
+      "SourceWorktreeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "title": "Connection Id",
+            "type": "string"
+          },
+          "expected_connection_revision": {
+            "minimum": 1.0,
+            "title": "Expected Connection Revision",
+            "type": "integer"
+          },
+          "inspect": {
+            "description": "True only reads. False removes the worktree if it is clean and idle.",
+            "title": "Inspect",
+            "type": "boolean"
+          },
+          "operation_id": {
+            "description": "Keep it when repeating: the Host then returns the recorded removal.",
+            "format": "uuid",
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "path": {
+            "description": "Directory from the preparation receipt. The Host refuses one it did not record for this worktree.",
+            "maxLength": 2048,
+            "minLength": 2,
+            "pattern": "^/[^\\x00]*$",
+            "title": "Path",
+            "type": "string"
+          },
+          "repository_id": {
+            "description": "The value used in the execution plan.",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "worktree_id": {
+            "description": "The value used in the execution plan.",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Worktree Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection_id",
+          "expected_connection_revision",
+          "repository_id",
+          "worktree_id",
+          "operation_id",
+          "path",
+          "inspect"
+        ],
+        "title": "SourceWorktreeRequest",
+        "type": "object"
+      },
+      "SourceWorktreeResult": {
+        "description": "Only a receipt proves an effect.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "host_offline",
+                  "managed_worktree_unsupported",
+                  "dirty",
+                  "hidden_index",
+                  "occupied",
+                  "occupancy_unknown",
+                  "host_response_unavailable",
+                  "host_effect_unconfirmed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null exactly when status is receipt. After outcome_unknown, repeat with the same operation_id. After failed, the worktree is untouched.",
+            "title": "Reason"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceWorktreeReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "receipt",
+              "waiting_host",
+              "failed",
+              "outcome_unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "SourceWorktreeResult",
+        "type": "object"
+      },
+      "TerminalResult": {
+        "additionalProperties": false,
+        "properties": {
+          "outcome": {
+            "enum": [
+              "completed",
+              "failed",
+              "cancelled",
+              "incomplete"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "through_item_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Through Item Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "through_item_id"
+        ],
+        "title": "TerminalResult",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "OrganizationSession": {
+        "description": "Organization administrator session token.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "OrganizationSessionCookie": {
+        "in": "cookie",
+        "name": "omnigent_session",
+        "type": "apiKey"
+      },
+      "SourceCancellation": {
+        "description": "Cancellation token of exactly this execution generation.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "SourceDelegatedAccess": {
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "SourceIntegrationClient": {
+        "scheme": "basic",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "title": "Hosted Integration API",
+    "version": "2.0.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/org/v2/browser-ticket-exchanges": {
+      "post": {
+        "operationId": "exchangeSourceBrowserTicket",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Exchange Browser Ticket",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/capabilities": {
+      "get": {
+        "operationId": "getExecutionCapabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid request."
+          }
+        },
+        "summary": "Capabilities",
+        "tags": [
+          "Execution connections"
+        ]
+      }
+    },
+    "/org/v2/execution-access-renewals": {
+      "post": {
+        "description": "Renew the same live execution delegation, never its source authorization.\n\nOnly an unexpired access bearer can enter. The normal middleware has already\nrevalidated its original encrypted source proof, membership and resource\nsnapshot. No caller-selected scope, identity or expiry is accepted.",
+        "operationId": "renewExecutionAccess",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceDelegatedAccess": []
+          }
+        ],
+        "summary": "Renew Execution Access",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/execution-connection-claims": {
+      "post": {
+        "description": "Claim or recover a receipt. Reuse the persisted attempt, secret, code and detection on every retry.",
+        "operationId": "claimExecutionConnection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimReceipt"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid, expired or already redeemed code, or invalid detection."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Attempt mismatch or connection no longer eligible for recovery."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid request."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Claim rate limit exceeded."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Storage or receipt key unavailable. Retry the identical POST."
+          }
+        },
+        "summary": "Claim",
+        "tags": [
+          "Execution connections"
+        ]
+      }
+    },
+    "/org/v2/oauth/token": {
+      "post": {
+        "operationId": "exchangeSourceToken",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "audience": {
+                    "maxLength": 512,
+                    "minLength": 1,
+                    "title": "Audience",
+                    "type": "string"
+                  },
+                  "grant_type": {
+                    "const": "urn:ietf:params:oauth:grant-type:token-exchange",
+                    "title": "Grant Type",
+                    "type": "string"
+                  },
+                  "requested_token_type": {
+                    "const": "urn:ietf:params:oauth:token-type:access_token",
+                    "default": "urn:ietf:params:oauth:token-type:access_token",
+                    "title": "Requested Token Type",
+                    "type": "string"
+                  },
+                  "scope": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "title": "Scope",
+                    "type": "string"
+                  },
+                  "subject_token": {
+                    "format": "password",
+                    "maxLength": 8192,
+                    "minLength": 32,
+                    "title": "Subject Token",
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "subject_token_type": {
+                    "const": "urn:ietf:params:oauth:token-type:access_token",
+                    "title": "Subject Token Type",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "grant_type",
+                  "subject_token",
+                  "subject_token_type",
+                  "audience",
+                  "scope"
+                ],
+                "title": "ExchangeRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExchangeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Exchange",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs": {
+      "post": {
+        "operationId": "ensureSourceOrganization",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceOrgRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceOrgResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Ensure Org",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/access-snapshot": {
+      "get": {
+        "operationId": "getSourceAccessSnapshot",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessSnapshotResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Get Snapshot",
+        "tags": [
+          "Source integration"
+        ]
+      },
+      "put": {
+        "operationId": "publishSourceAccessSnapshot",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "if-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          },
+          {
+            "in": "header",
+            "name": "if-none-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccessSnapshotRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessSnapshotResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Publish Snapshot",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/browser-tickets": {
+      "post": {
+        "operationId": "createSourceBrowserTicket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserTicketResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceDelegatedAccess": []
+          }
+        ],
+        "summary": "Browser Ticket",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/execution-connections": {
+      "get": {
+        "operationId": "listExecutionConnections",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Select the organization for this request.",
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Select the organization for this request.",
+              "title": "X-Org-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Connections"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization session required or no longer valid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization administrator session required."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization or connection not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization unavailable."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid request."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Identity authority or storage unavailable."
+          }
+        },
+        "security": [
+          {
+            "OrganizationSession": []
+          },
+          {
+            "OrganizationSessionCookie": []
+          }
+        ],
+        "summary": "Connections",
+        "tags": [
+          "Execution connections"
+        ]
+      },
+      "post": {
+        "operationId": "registerExecutionConnection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Select the organization for this request.",
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Select the organization for this request.",
+              "title": "X-Org-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterConnection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisteredConnection"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid connection name."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization session required or no longer valid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization administrator session required."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization or connection not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization unavailable."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid request."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Registration rate limit exceeded."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Identity authority or storage unavailable."
+          }
+        },
+        "security": [
+          {
+            "OrganizationSession": []
+          },
+          {
+            "OrganizationSessionCookie": []
+          }
+        ],
+        "summary": "Register",
+        "tags": [
+          "Execution connections"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/execution-connections/{connection_id}": {
+      "delete": {
+        "operationId": "revokeExecutionConnection",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connection_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Connection Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Select the organization for this request.",
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Select the organization for this request.",
+              "title": "X-Org-Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization session required or no longer valid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization administrator session required."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization or connection not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization unavailable."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid request."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Identity authority or storage unavailable."
+          }
+        },
+        "security": [
+          {
+            "OrganizationSession": []
+          },
+          {
+            "OrganizationSessionCookie": []
+          }
+        ],
+        "summary": "Revoke",
+        "tags": [
+          "Execution connections"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/execution-connections/{connection_id}/presence": {
+      "get": {
+        "operationId": "getExecutionConnectionPresence",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "connection_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Connection Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Select the organization for this request.",
+            "in": "header",
+            "name": "X-Org-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Select the organization for this request.",
+              "title": "X-Org-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Presence"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization session required or no longer valid."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization administrator session required."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization or connection not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Organization unavailable."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Invalid request."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Identity authority or storage unavailable."
+          }
+        },
+        "security": [
+          {
+            "OrganizationSession": []
+          },
+          {
+            "OrganizationSessionCookie": []
+          }
+        ],
+        "summary": "Presence",
+        "tags": [
+          "Execution connections"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/executions/{execution_id}/attempts/{generation}": {
+      "put": {
+        "description": "Freeze the plan without starting a Host operation or issuing authority.\n\nThe returned digest must be bound by a live execution source before any\nexecution grant or preparation. This reservation itself is not a grant.",
+        "operationId": "reserveExecutionBinding",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Generation",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionPlan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionBindingReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Reserve Binding",
+        "tags": [
+          "Execution attempts"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/executions/{execution_id}/attempts/{generation}/cancel": {
+      "post": {
+        "description": "Seal this generation, then stop whatever native session it may own.\n\nNo session identity is needed or returned. The fence is durable before the\nresponse, so a create still in flight cannot start afterwards. Repeat until\nterminal is true; it never becomes true without the Host's exit evidence.\n\nThe registered integration client may also cancel its own execution with the\nexact binding digest, including after the cancellation token has expired.\nThat grants no read, input, preparation or create access.",
+        "operationId": "cancelExecutionAttempt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Generation",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExecutionCancellationRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionCancellation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceCancellation": []
+          },
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Cancel Attempt",
+        "tags": [
+          "Execution attempts"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/executions/{execution_id}/attempts/{generation}/preparation": {
+      "post": {
+        "description": "Prepare this generation's directory once from its frozen plan.\n\nRepeating the request, including after a lost response, returns the same\nreceipt. The source must still be live, and neither a cancelled nor an older\ngeneration can be prepared.",
+        "operationId": "prepareExecutionAttempt",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "execution_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Execution Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "generation",
+            "required": true,
+            "schema": {
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Generation",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionPreparation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceDelegatedAccess": []
+          }
+        ],
+        "summary": "Prepare Attempt",
+        "tags": [
+          "Execution attempts"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/integration": {
+      "get": {
+        "operationId": "getSourceOrganization",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceOrgResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Get Org",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/principals": {
+      "get": {
+        "operationId": "getSourcePrincipal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "title": "Subject",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourcePrincipalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Get Principal",
+        "tags": [
+          "Source integration"
+        ]
+      },
+      "post": {
+        "operationId": "ensureSourcePrincipal",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourcePrincipalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourcePrincipalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Ensure Principal",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/projects": {
+      "get": {
+        "operationId": "getSourceProject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "external_ref",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "title": "External Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Get Project",
+        "tags": [
+          "Source integration"
+        ]
+      },
+      "post": {
+        "operationId": "ensureSourceProject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "if-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          },
+          {
+            "in": "header",
+            "name": "if-none-match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceProjectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Ensure Project",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/projects/{project_id}/repository-preparation": {
+      "post": {
+        "description": "Clone or fetch the project's main checkout on one Host.\n\nSafe to repeat at any time: the same project and Host always reach the same\ndirectory, and concurrent requests for it run one after another.",
+        "operationId": "prepareSourceRepository",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Project ID issued by this service.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "description": "Project ID issued by this service.",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRepository"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Integration client authentication failed."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "integration_scope_denied: the client lacks executions:run."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "organization_not_found, source_org_not_allowed or source_project_not_found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "execution_connection_unavailable, execution_preparation_unsupported or execution_preparation_failed. The Host answered; repeating the request unchanged does not help."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "execution_host_unavailable or execution_preparation_unconfirmed. Repeat the identical request."
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Prepare Repository",
+        "tags": [
+          "Source repositories"
+        ]
+      }
+    },
+    "/org/v2/orgs/{org_id}/projects/{project_id}/worktree-operations": {
+      "post": {
+        "description": "Inspect or remove a worktree that an execution of this project prepared.\n\nWorks for a deactivated project too. The Host never removes uncommitted\ncontent or a worktree in use, and keeps the last commit reachable.",
+        "operationId": "operateSourceWorktree",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Project ID issued by this service.",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "description": "Project ID issued by this service.",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceWorktreeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceWorktreeResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Integration client authentication failed."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "integration_scope_denied: the client lacks executions:run."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "organization_not_found, source_org_not_allowed or source_project_not_found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "execution_connection_unavailable: the connection is unknown, disabled, unclaimed or at another revision."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Identity authority or storage unavailable."
+          }
+        },
+        "security": [
+          {
+            "SourceIntegrationClient": []
+          }
+        ],
+        "summary": "Operate Worktree",
+        "tags": [
+          "Source repositories"
+        ]
+      }
+    },
+    "/org/v2/sessions/{session_id}/execution-input": {
+      "get": {
+        "operationId": "getExecutionInput",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionInputResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Failed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "428": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Precondition Required"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDetail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "SourceDelegatedAccess": []
+          }
+        ],
+        "summary": "Get Execution Input",
+        "tags": [
+          "Source integration"
+        ]
+      }
+    }
+  }
+}

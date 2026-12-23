@@ -526,3 +526,19 @@ def test_desktop_preserves_unrepresentable_browser_url(
     )
     assert browser.open_conversation_url(url, desktop=True)
     assert opened == [url]
+
+
+def test_conversation_url_without_optional_local_server(monkeypatch) -> None:
+    import builtins
+
+    original = builtins.__import__
+
+    def client_import(name, *args, **kwargs):
+        if name == "omnigent.host.local_server":
+            raise ModuleNotFoundError("optional product module absent", name=name)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", client_import)
+    assert browser.conversation_url("http://127.0.0.1:8800", "native session") == (
+        "http://127.0.0.1:8800/c/native%20session"
+    )

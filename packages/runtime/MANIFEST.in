@@ -1,0 +1,3 @@
+include modules.json assets.json requirements.txt component_build.py
+include client_contract_modules.json
+recursive-include src *

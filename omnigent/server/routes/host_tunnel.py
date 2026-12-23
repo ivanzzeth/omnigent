@@ -280,6 +280,7 @@ def create_host_tunnel_router(
         # ``accept()``.
         managed_token = ws.headers.get(MANAGED_HOST_TOKEN_HEADER)
         managed_token_ttl_s = None
+        server_provisioned = False
         if managed_token is not None:
             # A managed-host launch token is an explicit credential: when
             # presented, it must resolve — never fall through to user auth
@@ -295,6 +296,7 @@ def create_host_tunnel_router(
                 await ws.close(code=4004, reason="unauthenticated")
                 return
             tunnel_owner = managed.user_id
+            server_provisioned = managed.sandbox_provider is not None
             if sandbox_config is not None:
                 provider_config = sandbox_config.for_provider(managed.sandbox_provider)
                 if (
@@ -440,7 +442,7 @@ def create_host_tunnel_router(
             # Server-provisioned sandboxes are replaced by the server itself.
             newer = (
                 None
-                if managed_token is not None
+                if server_provisioned
                 else host_registry.live_newer_duplicate(
                     host_id,
                     frame,

@@ -23,6 +23,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
+from pydantic import ValidationError
 from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
@@ -62,6 +63,11 @@ from omnigent.host.frames import (
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
+from omnigent.protocol.native_turn_receipt import (
+    NATIVE_TURN_RECEIPT_HEADER,
+    NativeTurnTerminalEvidence,
+    NativeTurnUserEvidence,
+)
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -123,6 +129,7 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.native_turn_receipt import commit_terminal_evidence, commit_user_evidence
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -188,6 +195,7 @@ from omnigent.server.routes._sessions.common import (
     _RETRY_SESSION_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
+    _STOP_FORWARD_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
     _intentional_stop_sessions,
@@ -219,6 +227,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client,
     _get_runner_client_for_resource_access,
     _handle_external_session_todos,
+    _HostRunnerStopAttempt,
     _is_codex_native_subagent,
     _is_devin_native_subagent,
     _launch_runner_on_host,
@@ -261,6 +270,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerStopTimeout,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -290,6 +300,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _maybe_relaunch_managed_sandbox,
     _maybe_wake_stale_resumable_managed_sandbox,
     _native_pane_harness,
+    _new_external_conversation_item,
     _opens_codex_side_chat,
     _persist_external_antigravity_subagent_start,
     _persist_external_codex_subagent_start,
@@ -435,6 +446,7 @@ def _is_batchable_external_item(event: SessionEventInput) -> bool:
         event.type != _EXTERNAL_CONVERSATION_ITEM_TYPE
         or event.created_by is not None
         or event.tools
+        or "native_turn_user" in event.data
     ):
         return False
     item_type = event.data.get("item_type")
@@ -509,6 +521,13 @@ def _evict_retry_recovery_task(
         _retry_recovery_tasks.pop(flight, None)
     if not completed_task.cancelled():
         completed_task.exception()
+
+
+def _stop_parent_hint(conv: Conversation) -> str:
+    """Say what still works when a chat on its parent's runner cannot be stopped."""
+    if conv.parent_conversation_id is None and not (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY):
+        return ""
+    return " To end it now, stop the parent session."
 
 
 async def _raise_if_runner_on_another_replica(
@@ -1555,6 +1574,44 @@ def register_events_routes(
             if body.type == "message"
             else None
         )
+        receipt_header = request.headers.get(NATIVE_TURN_RECEIPT_HEADER)
+        stable_id = body.data.get("stable_id")
+        receipt_required = (
+            body.type == "message"
+            and isinstance(stable_id, str)
+            and await asyncio.to_thread(
+                conversation_store.native_turn_receipt_required, session_id, stable_id
+            )
+            is True
+        )
+        if receipt_header is not None and (receipt_header != "1" or not receipt_required):
+            raise OmnigentError("native turn receipt not authorized", code=ErrorCode.CONFLICT)
+        if receipt_required:
+            if isinstance(request, Request) and receipt_header != "1":
+                raise OmnigentError(
+                    "native turn receipt version required", code=ErrorCode.CONFLICT
+                )
+            content = body.data.get("content")
+            ordinary = (
+                isinstance(content, list)
+                and len(content) == 1
+                and isinstance(content[0], dict)
+                and content[0].get("type") == "input_text"
+                and isinstance(content[0].get("text"), str)
+                and bool(content[0]["text"].strip())
+                and not content[0]["text"].lstrip().startswith(("/", "!"))
+            )
+            if (
+                native_harness != "codex-native"
+                or not ordinary
+                or conv.parent_conversation_id is not None
+                or not _is_native_terminal_session(conv)
+                or _codex_side_chat_thread_id(conv) is not None
+            ):
+                raise OmnigentError(
+                    "native receipt requires an independent Codex user turn",
+                    code=ErrorCode.CONFLICT,
+                )
         opens_codex_side_chat = body.type == "message" and _opens_codex_side_chat(
             native_harness, body
         )
@@ -2325,13 +2382,15 @@ def register_events_routes(
             interrupt_delivered = False
             if runner_client is not None:
                 try:
-                    interrupt_resp = await runner_client.post(
-                        f"/v1/sessions/{target_session_id}/events",
-                        json=interrupt_payload,
-                        timeout=5.0,
-                    )
+                    # As for a stop: only this bounds the wait on a frozen runner.
+                    async with asyncio.timeout(_STOP_FORWARD_TIMEOUT_S):
+                        interrupt_resp = await runner_client.post(
+                            f"/v1/sessions/{target_session_id}/events",
+                            json=interrupt_payload,
+                            timeout=_STOP_FORWARD_TIMEOUT_S,
+                        )
                     interrupt_delivered = interrupt_resp.status_code < 400
-                except (httpx.HTTPError, ConnectionError):
+                except (httpx.HTTPError, ConnectionError, TimeoutError):
                     # WSTunnelTransport raises bare ConnectionError on tunnel close.
                     _logger.exception(
                         "Interrupt forward failed for %r",
@@ -2377,6 +2436,17 @@ def register_events_routes(
             # of closing the dialog as if it succeeded.
             try:
                 stop_delivered = await _stop_session_via_runner(session_id, runner_router)
+            except _RunnerStopTimeout:
+                # The runner is stuck. Its host can still end it below.
+                if not await _owns_host_runner(conv, conversation_store):
+                    _interrupt_fenced_sessions.discard(session_id)
+                    if hint := _stop_parent_hint(conv):
+                        raise OmnigentError(
+                            f"The session's runner did not answer the stop.{hint}",
+                            code=ErrorCode.RUNNER_UNAVAILABLE,
+                        ) from None
+                    raise
+                stop_delivered = False
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.
@@ -2415,13 +2485,15 @@ def register_events_routes(
                     cleanup_resp.raise_for_status()
                 except (httpx.HTTPError, ConnectionError) as exc:
                     raise OmnigentError(
-                        "Couldn't release the session's resources. Please try again.",
+                        "Couldn't release the session's resources. Please try again."
+                        + _stop_parent_hint(conv),
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     ) from exc
             # Only the runner's owner stops it: the process serves every chat
             # bound to it, so a sub-agent riding an ancestor's runner leaves it up.
             if stop_conv is not None and stop_conv.host_id and stop_conv.runner_id and owns_runner:
                 stop_host_registry = getattr(request.app.state, "host_registry", None)
+                stop_attempt = _HostRunnerStopAttempt()
                 host_stopped = await _stop_host_runner_intentionally(
                     session_id,
                     stop_conv.host_id,
@@ -2431,6 +2503,7 @@ def register_events_routes(
                     host_session_recoverer=getattr(
                         request.app.state, "host_session_recoverer", None
                     ),
+                    attempt=stop_attempt,
                 )
                 if not host_stopped:
                     host_conn = (
@@ -2445,7 +2518,22 @@ def register_events_routes(
                         if host_conn is not None and stop_host_registry is not None
                         else None
                     )
-                    if runner_status not in {"dead", "unknown"}:
+                    if (
+                        runner_status in {"alive", "unknown"}
+                        and stop_attempt.dispatched
+                        and not stop_attempt.rejected
+                    ):
+                        # The host took the stop. It answers once the runner has closed
+                        # its harnesses, or was killed and what it left is ended too.
+                        raise OmnigentError(
+                            "The session is still stopping. This can take a few more seconds.",
+                            code=ErrorCode.SESSION_STOPPING,
+                        )
+                    # A host that refuses because it does not know the runner has none to
+                    # stop. Older hosts forget every runner they have stopped.
+                    if runner_status != "dead" and not (
+                        runner_status == "unknown" and stop_attempt.rejected
+                    ):
                         raise OmnigentError(
                             "Couldn't confirm the session's runner stopped. Please try again.",
                             code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -2491,7 +2579,7 @@ def register_events_routes(
                 ):
                     raise OmnigentError(
                         "Couldn't reach the shared session's runner to confirm it stopped. "
-                        "Please try again.",
+                        "Please try again." + _stop_parent_hint(conv),
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 if (
@@ -2764,6 +2852,34 @@ def register_events_routes(
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+            user_evidence = None
+            receipt_user_required = False
+            reporter_runner_id = None
+            if "native_turn_user" in body.data:
+                try:
+                    user_evidence = NativeTurnUserEvidence.model_validate(
+                        body.data["native_turn_user"]
+                    )
+                except ValidationError as exc:
+                    raise OmnigentError(
+                        "invalid native user evidence", code=ErrorCode.INVALID_INPUT
+                    ) from exc
+                receipt_user_required = await asyncio.to_thread(
+                    conversation_store.native_turn_receipt_required,
+                    session_id,
+                    delivery_attempt_id=user_evidence.client_id,
+                )
+                if receipt_user_required:
+                    reporter_runner_id = _reporting_runner_id(request)
+                    if (
+                        not reporter_runner_id
+                        or reporter_runner_id != conv.runner_id
+                        or not _has_bound_runner_authority(request, conv)
+                    ):
+                        raise OmnigentError(
+                            "native receipt requires bound runner authority",
+                            code=ErrorCode.FORBIDDEN,
+                        )
 
             async def _direct_input() -> None:
                 # Typed in a native terminal; read the label as the item lands.
@@ -2781,6 +2897,27 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
             )
+            if user_evidence is not None and receipt_user_required:
+                assert reporter_runner_id is not None
+                recorded = await asyncio.to_thread(
+                    commit_user_evidence,
+                    conversation_store,
+                    session_id,
+                    user_evidence,
+                    body.data.get("source_id", ""),
+                    _new_external_conversation_item(session_id, body),
+                    item_id,
+                    reporter_runner_id=reporter_runner_id,
+                )
+                if not recorded:
+                    raise OmnigentError(
+                        "native user receipt not confirmed", code=ErrorCode.CONFLICT
+                    )
+                return {
+                    "queued": False,
+                    "item_id": item_id,
+                    "native_turn_receipt_recorded": True,
+                }
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
             _publish_external_output_text_delta(session_id, body)
@@ -2886,6 +3023,44 @@ def register_events_routes(
                     f"{sorted(_EXTERNAL_SESSION_STATUS_VALUES)}; got {status!r}",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            if "native_turn_terminal" in body.data:
+                reporter_runner_id = _reporting_runner_id(request)
+                if (
+                    not reporter_runner_id
+                    or reporter_runner_id != conv.runner_id
+                    or body.type != _EXTERNAL_SESSION_STATUS_TYPE
+                    or not _has_bound_runner_authority(request, conv)
+                ):
+                    raise OmnigentError(
+                        "native receipt requires bound runner authority", code=ErrorCode.FORBIDDEN
+                    )
+                try:
+                    terminal_evidence = NativeTurnTerminalEvidence.model_validate(
+                        body.data["native_turn_terminal"]
+                    )
+                except ValidationError as exc:
+                    raise OmnigentError(
+                        "invalid native terminal evidence", code=ErrorCode.INVALID_INPUT
+                    ) from exc
+                if body.data.get("response_id") != f"codex_{terminal_evidence.turn_id}":
+                    raise OmnigentError(
+                        "native terminal response identity differs", code=ErrorCode.CONFLICT
+                    )
+                required = await asyncio.to_thread(
+                    conversation_store.native_turn_receipt_required,
+                    session_id,
+                    delivery_attempt_id=terminal_evidence.client_id,
+                )
+                if required and not await asyncio.to_thread(
+                    commit_terminal_evidence,
+                    conversation_store,
+                    session_id,
+                    terminal_evidence,
+                    reporter_runner_id=reporter_runner_id,
+                ):
+                    raise OmnigentError(
+                        "native terminal receipt not confirmed", code=ErrorCode.CONFLICT
+                    )
             failure_intake = (
                 failed_status_intake_attributes(
                     body.data,

@@ -1329,6 +1329,8 @@ async def test_opencode_model_switch_sets_model_on_live_session(
     from omnigent.runner.app import _AUTO_OPENCODE_SERVERS
 
     conv_id = "c6d1e2f3a4b54c6d8e9f0a1b2c3d4e5f"
+    # The developer's own config may restrict which models OpenCode accepts.
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
     monkeypatch.setattr(opencode_native_bridge, "_BRIDGE_ROOT", tmp_path)
     update = Mock(return_value=True)
     monkeypatch.setattr("omnigent.harnesses.opencode_native.bridge.update_model_override", update)
@@ -1397,11 +1399,14 @@ async def test_opencode_model_switch_sets_model_on_live_session(
 @pytest.mark.asyncio
 async def test_opencode_model_switch_records_last_applied_model(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from omnigent.harnesses.opencode_native.bridge import OpenCodeNativeBridgeState
     from omnigent.runner.app import _AUTO_OPENCODE_SERVERS
 
     conv_id = "d7e2f3a4b5c64d7e8f9a0b1c2d3e4f5a"
+    # The developer's own config may restrict which models OpenCode accepts.
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
     monkeypatch.setattr(
         "omnigent.harnesses.opencode_native.bridge.update_model_override",
         Mock(return_value=True),

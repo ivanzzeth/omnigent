@@ -28,7 +28,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, NoReturn, TypeAlias, cast
 
 import tomlkit
 import websockets
@@ -50,6 +50,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.codex_egress import CertificateFailure, detect_certificate_failure
 from omnigent.harnesses.codex_native.bridge import (
+    CodexReceiptProcessBinding,
     clear_certificate_failure,
     mirror_applied_codex_settings,
     read_codex_config_model,
@@ -60,6 +61,10 @@ from omnigent.harnesses.codex_native.bridge import (
     write_policy_hook_config,
 )
 from omnigent.harnesses.codex_native.diagnostics import collect_codex_startup_diagnostics
+from omnigent.harnesses.codex_native.executable import (
+    RECEIPT_CODEX_VERSION,
+    is_native_executable,
+)
 from omnigent.harnesses.codex_native.launch_args import (
     _CODEX_VALUE_FLAGS,
     _merge_tables,
@@ -79,6 +84,7 @@ from omnigent.harnesses.codex_native.launch_args import (
 from omnigent.harnesses.codex_native.process_registry import (
     CodexNativeProcessOwnerLock,
     acquire_codex_native_process_owner_lock,
+    announce_codex_native_process,
     codex_native_process_alive_for_state_dir,
     codex_native_session_tag_cmdline_arg,
     reconcile_codex_native_process_registry,
@@ -152,6 +158,12 @@ _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
 _THREAD_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CLOSE_TIMEOUT_SECONDS = 2.0
 _MODEL_PROVIDER_READ_TIMEOUT_SECONDS = 2.0
+# Stopping: how long Codex gets to interrupt its turns, then to exit, before it is killed.
+_INTERRUPT_ALL_TIMEOUT_SECONDS = 2.0
+_INTERRUPT_POLL_SECONDS = 0.05
+_INTERRUPT_CLOSE_TIMEOUT_SECONDS = 0.5
+_EXIT_TIMEOUT_SECONDS = 1.0
+_CHILD_EXIT_GRACE_SECONDS = 0.2
 # Model discovery is a best-effort side process whose callers fall back to a
 # cached or bundled catalog, so it keeps a short readiness budget.
 _CONNECT_TIMEOUT_SECONDS = 10.0
@@ -1545,6 +1557,24 @@ class CodexAppServerClient:
                 return
             yield message
 
+    def take_buffered_events(self) -> list[CodexMessage]:
+        """
+        Remove and return the notifications received but not yet consumed.
+
+        :returns: Buffered envelopes in arrival order; an ended stream stays ended.
+        """
+        buffered: list[CodexMessage] = []
+        ended = False
+        while not self._events.empty():
+            message = self._events.get_nowait()
+            if message is None:
+                ended = True
+            else:
+                buffered.append(message)
+        if ended:
+            self._events.put_nowait(None)
+        return buffered
+
     async def _reader_loop(self) -> None:
         """
         Read messages from the websocket and route responses/events.
@@ -1798,6 +1828,11 @@ async def _start_codex_model_discovery_process(
     # an entry the next reconcile can reap.
     owner_lock = acquire_codex_native_process_owner_lock()
     try:
+        await asyncio.to_thread(
+            announce_codex_native_process,
+            session_tag=registry_tag,
+            codex_home=env.get("CODEX_HOME"),
+        )
         process = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
@@ -1809,6 +1844,7 @@ async def _start_codex_model_discovery_process(
             **_proc.spawn_kwargs(),
         )
     except BaseException:
+        unregister_codex_native_process(registry_tag)
         if owner_lock is not None:
             owner_lock.close()
         raise
@@ -1818,6 +1854,7 @@ async def _start_codex_model_discovery_process(
             pgid=_process_group_id(process),
             session_tag=registry_tag,
             owner_lock_path=owner_lock.path,
+            codex_home=env.get("CODEX_HOME"),
         )
     assert process.stderr is not None
     stderr_tail = asyncio.create_task(
@@ -2527,6 +2564,33 @@ def _build_native_codex_app_server_argv(
     return [tagged_argv0, *launch_args, *overrides, "app-server", "--listen", listen_url]
 
 
+async def _probe_native_turn_executable(
+    executable: str, launch_args: Sequence[str]
+) -> tuple[int, int, int, int] | None:
+    """Identify the actual direct stable Codex executable for the v1 receipt contract."""
+    from omnigent.inner.codex_executor import _codex_binary_identity, _codex_cli_version_text
+
+    def without_receipts(reason: str) -> None:
+        # Codex itself still starts; only callers that need a receipt are refused.
+        _logger.info("Codex turns will not have receipts: %s", reason)
+
+    if launch_args or not Path(executable).is_absolute():
+        return without_receipts("Codex is started through a custom command")
+    if not is_native_executable(executable):
+        return without_receipts(f"{executable} is a script, not the Codex executable itself")
+    before = _codex_binary_identity(executable)
+    if before is None:
+        return without_receipts(f"{executable} cannot be read")
+    version = await _codex_cli_version_text(executable, require_success=True)
+    if version != RECEIPT_CODEX_VERSION:
+        return without_receipts(
+            f"{executable} is version {version or 'unknown'}, not {RECEIPT_CODEX_VERSION}"
+        )
+    if _codex_binary_identity(executable) != before:
+        return without_receipts(f"{executable} was replaced while it was checked")
+    return before
+
+
 @dataclass
 class CodexNativeAppServer:
     """
@@ -2625,6 +2689,7 @@ class CodexNativeAppServer:
     pinned_effort: str | None = None
     model_catalog_rows: list[_JsonObject] | None = None
     process_registry_tag: str | None = None
+    receipt_process: CodexReceiptProcessBinding | None = field(default=None, init=False)
     process_owner_lock: CodexNativeProcessOwnerLock | None = None
     codex_cli_version: tuple[int, int, int] | None = None
     trust_project: bool = False
@@ -2714,8 +2779,15 @@ class CodexNativeAppServer:
         proc_env = codex_app_server_diagnostic_env(
             {**self.env, "CODEX_HOME": str(self.codex_home)}
         )
+        self.receipt_process = None
+        receipt_identity = await _probe_native_turn_executable(executable, launch_args)
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
+            await asyncio.to_thread(
+                announce_codex_native_process,
+                session_tag=self.process_registry_tag,
+                codex_home=self.codex_home,
+            )
             self.proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -2727,16 +2799,39 @@ class CodexNativeAppServer:
                 **_proc.spawn_kwargs(),
             )
         except BaseException:
+            unregister_codex_native_process(self.process_registry_tag)
             if self.process_owner_lock is not None:
                 self.process_owner_lock.close()
                 self.process_owner_lock = None
             raise
+        if receipt_identity is not None:
+            import psutil
+
+            try:
+                binding = CodexReceiptProcessBinding(
+                    instance=self.process_registry_tag,
+                    executable=executable,
+                    identity=receipt_identity,
+                    pid=self.proc.pid,
+                    created_at=psutil.Process(self.proc.pid).create_time(),
+                )
+                if binding.is_live():
+                    self.receipt_process = binding
+                else:
+                    _logger.warning(
+                        "Codex turns will not have receipts: the process that "
+                        "started could not be matched to %s",
+                        executable,
+                    )
+            except (psutil.Error, OSError) as error:
+                _logger.warning("Codex turns will not have receipts: %r", error)
         if self.process_owner_lock is not None:
             register_codex_native_process(
                 pid=self.proc.pid,
                 pgid=_process_group_id(self.proc),
                 session_tag=self.process_registry_tag,
                 owner_lock_path=self.process_owner_lock.path,
+                codex_home=self.codex_home,
             )
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(
@@ -2932,7 +3027,7 @@ class CodexNativeAppServer:
                     ap_auth_headers=self.ap_auth_headers or {},
                 )
         if self.reconcile_process_registry:
-            reconcile_codex_native_process_registry()
+            await asyncio.to_thread(reconcile_codex_native_process_registry)
         # Off the loop: sqlite reads plus, only when a lease is found, one
         # machine-wide ps scan.
         await asyncio.to_thread(
@@ -3325,17 +3420,24 @@ class CodexNativeAppServer:
 
     async def close(self) -> None:
         """
-        Stop the app-server subprocess.
+        Stop the app-server subprocess without letting it do anything more.
 
         :returns: None.
         """
-        if self.proc is not None and self.proc.returncode is None:
-            _terminate_process_tree(self.proc)
-            try:
-                await asyncio.wait_for(self.proc.wait(), timeout=5.0)
-            except TimeoutError:
-                _kill_process_tree(self.proc)
-                await self.proc.wait()
+        await self.stop_turns()
+        proc = self.proc
+        if proc is not None and proc.returncode is None:
+            # Codex alone: signaled together, its children would end before it.
+            _proc.refresh_process_tree(proc)
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=_EXIT_TIMEOUT_SECONDS)
+                _terminate_process_tree(proc)
+                await asyncio.sleep(_CHILD_EXIT_GRACE_SECONDS)
+            # Codex itself, or children that ignore SIGTERM.
+            _kill_process_tree(proc)
+            await proc.wait()
         if self.process_registry_tag is not None:
             unregister_codex_native_process(self.process_registry_tag)
         if self.process_owner_lock is not None:
@@ -3356,11 +3458,60 @@ class CodexNativeAppServer:
                 self.proc = None
                 self.stderr_task = None
                 self.process_registry_tag = None
+                self.receipt_process = None
                 self.process_owner_lock = None
                 if diagnostics is not None:
                     diagnostics.finish()
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(diagnostics.close)
+
+    async def stop_turns(self) -> None:
+        """
+        End every running turn, and Codex with its commands if it does not comply.
+
+        Codex answers SIGTERM by finishing its running turns, and takes a command
+        that ends under it for a failed one, which the model then repeats. So this
+        must come before anything Codex depends on is ended.
+
+        :returns: None.
+        """
+        proc = self.proc
+        if proc is None or proc.returncode is not None:
+            return
+        _proc.remember_process_group(proc)
+        if not await self._interrupt_all_turns() and proc.returncode is None:
+            _kill_process_tree(proc)
+            await proc.wait()
+
+    async def _interrupt_all_turns(self) -> bool:
+        """
+        Interrupt every running turn, sub-agents' included, and wait until none runs.
+
+        :returns: ``True`` once Codex reports no running turn, ``False`` when it
+            did not within :data:`_INTERRUPT_ALL_TIMEOUT_SECONDS`.
+        """
+        client = client_for_transport(
+            self.listen_url or str(self.socket_path), client_name="omnigent-codex-native-stop"
+        )
+        interrupted: set[str] = set()
+        try:
+            async with asyncio.timeout(_INTERRUPT_ALL_TIMEOUT_SECONDS):
+                await client.connect()
+                while active := await _active_thread_ids(client):
+                    for thread_id in active - interrupted:
+                        # Without a turn id, Codex interrupts whichever turn runs.
+                        await client.request(
+                            "turn/interrupt", {"threadId": thread_id, "turnId": ""}
+                        )
+                    interrupted |= active
+                    await asyncio.sleep(_INTERRUPT_POLL_SECONDS)
+            return True
+        except Exception:  # whatever went wrong, the caller ends Codex by force.
+            _logger.info("Codex did not confirm that its turns stopped", exc_info=True)
+            return False
+        finally:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.close(), timeout=_INTERRUPT_CLOSE_TIMEOUT_SECONDS)
 
     async def _wait_until_ready(self) -> CodexAppServerClient:
         """
@@ -5295,6 +5446,24 @@ def resolve_native_codex_launch(
         ),
         login_required=not _codex_login_usable(),
     )
+
+
+async def _active_thread_ids(client: CodexAppServerClient) -> set[str]:
+    """Return the loaded threads that are running a turn, or cannot be ruled out."""
+    listed = cast("dict[str, dict[str, Any]]", await client.request("thread/loaded/list", {}))
+    active: set[str] = set()
+    for thread_id in listed["result"]["data"]:
+        try:
+            response = await client.request(
+                "thread/read", {"threadId": thread_id, "includeTurns": False}
+            )
+        except CodexAppServerResponseError:
+            active.add(thread_id)
+            continue
+        read = cast("dict[str, dict[str, Any]]", response)
+        if read["result"]["thread"]["status"]["type"] == "active":
+            active.add(thread_id)
+    return active
 
 
 def client_for_transport(

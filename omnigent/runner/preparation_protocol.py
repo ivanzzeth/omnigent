@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Literal, Self
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from omnigent.protocol.execution_policy import NativeExecutionPolicy
 
 PREPARATION_LABEL = "lingxiao_preparation"
 
@@ -62,6 +65,35 @@ class PreparationBinding(BaseModel):
         ):
             raise ValueError("preparation binding exceeds storage limit")
         return self
+
+
+def preparation_matches_session(
+    binding: PreparationBinding,
+    *,
+    labels: dict[str, str],
+    policy: NativeExecutionPolicy | None,
+) -> bool:
+    """Match a preparation to its session's owner before any command runs.
+
+    Server policy is the only identity of a source-bound execution. Labels keep
+    identifying sessions created before that policy existed.
+    """
+    if policy is None:
+        return binding.run_id == labels.get("lingxiao_run_id") and binding.agent_id == labels.get(
+            "lingxiao_agent_id"
+        )
+    try:
+        connection = UUID(binding.connection_id)
+    except ValueError:
+        return False
+    return (
+        binding.run_id == str(policy.execution_id)
+        and binding.generation == policy.generation
+        and binding.agent_id == policy.actor_ref
+        and binding.host_id == policy.host_id
+        and connection == policy.connection_id
+        and binding.connection_revision == policy.connection_revision
+    )
 
 
 def preparation_digest(value: object) -> str:

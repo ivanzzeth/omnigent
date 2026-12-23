@@ -70,6 +70,35 @@ async def test_child_create_rejects_unavailable_harness(
 
 
 @pytest.mark.parametrize(
+    ("state", "expected"),
+    [("preparing", "is still preparing"), ("preparation-failed", "keeps retrying")],
+)
+async def test_create_says_when_the_host_is_preparing_the_harness(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, state: str, expected: str
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+
+    agent = await create_test_agent(client)
+    parent = (await client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(parent["id"], "a" * 32, workspace="/tmp")
+    store.set_runner_id(parent["id"], "runner_test")
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect("a" * 32, "h", "local", configured_harnesses={"jcode": state})
+    app.state.host_store = hosts
+    body = {
+        "agent_id": agent["id"],
+        "parent_session_id": parent["id"],
+        "harness_override": "jcode",
+    }
+    response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == 412, response.text
+    assert expected in response.json()["error"]["message"]
+    assert "Install" not in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
     "readiness",
     [
         None,

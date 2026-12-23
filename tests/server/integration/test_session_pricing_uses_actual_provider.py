@@ -205,6 +205,7 @@ def test_accounting_uses_saved_inference_provider_and_harness(
         id="pricing-session",
         agent_id="updated-agent",
         sub_agent_name=None,
+        parent_conversation_id=None,
         session_usage={},
         inference_snapshot=None if snapshot_state == "legacy" else snapshot,
     )

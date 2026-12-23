@@ -199,12 +199,9 @@ def reported_gateway_inference(
     host_id = getattr(host, "host_id", None) if host is not None else None
     if not isinstance(host_id, str):
         return None
-    from omnigent.server.routes._sessions.common import get_server_host_registry
+    from omnigent.runtime import reported_gateway_inference as lookup
 
-    registry = get_server_host_registry()
-    if registry is None:
-        return None
-    return registry.gateway_inference(host_id)
+    return lookup(host_id)
 
 
 def gateway_backs_all(

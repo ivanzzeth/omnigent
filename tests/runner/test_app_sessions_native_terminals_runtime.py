@@ -61,7 +61,11 @@ from tests.runner.conftest import (
     _ScriptedHarnessClient,
     _sse,
 )
-from tests.runner.helpers import NullServerClient, make_test_terminal_instance
+from tests.runner.helpers import (
+    CodexAppServerDefaults,
+    NullServerClient,
+    make_test_terminal_instance,
+)
 
 # Synthetic id of the session whose Codex bridge a rotated session shares.
 _ROTATED_BRIDGE_ID = "5f1c0a9e7b2d4c36a8e4d1f0b9a72c15"
@@ -182,6 +186,8 @@ async def test_create_session_threads_workspace_to_pi_cwd(
     # with "match <host>; use --profile" (issue #4279).
     monkeypatch.setenv("HOME", str(tmp_path / "config-home"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "config-home"))
+    # A local Ollama is detected by its port, which no home directory hides.
+    monkeypatch.setattr("omnigent.onboarding.ambient._ollama_reachable", lambda: False)
     session_id = "18f39ab73f49285e4dab0c80ff7b8455"
     runner_workspace = tmp_path / "runner-workspace"
     runner_workspace.mkdir()
@@ -255,6 +261,8 @@ async def test_create_session_threads_runner_workspace_to_pi_cwd_when_session_wo
     # with "match <host>; use --profile" (issue #4279).
     monkeypatch.setenv("HOME", str(tmp_path / "config-home"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "config-home"))
+    # A local Ollama is detected by its port, which no home directory hides.
+    monkeypatch.setattr("omnigent.onboarding.ambient._ollama_reachable", lambda: False)
     session_id = "3f1d20a97a7d0ba93e02cf17aeb92367"
     runner_workspace = tmp_path / "runner-workspace"
     runner_workspace.mkdir()
@@ -688,7 +696,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         assert kwargs == {"explicit_bridge_dir": bridge_dir, "await_notify": False}
         relay_ready = True
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -1087,6 +1095,13 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             "client": retained_client if retain_subscription else None,
             # The forwarder tears down only the app-server this launch started.
             "app_server": app_server,
+            # This rollout recorded no usage, so the resumed thread counts from zero.
+            "thread_usage_start": {
+                "cumulative_input_tokens": 0,
+                "cumulative_cache_read_input_tokens": 0,
+                "cumulative_cache_creation_input_tokens": 0,
+                "cumulative_output_tokens": 0,
+            },
         }
     ]
     bridge_state = codex_native_bridge.read_bridge_state(bridge_dir)
@@ -1248,7 +1263,7 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
             patched_external_ids.append(json["external_session_id"])
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -1556,7 +1571,7 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
             patched_external_ids.append(json["external_session_id"])
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -1804,7 +1819,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
                 request=httpx.Request("GET", url),
             )
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -2076,7 +2091,7 @@ async def test_auto_create_codex_terminal_fresh_launch_loads_relaunch_graph(
                 request=httpx.Request("GET", url),
             )
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -2330,7 +2345,7 @@ async def test_auto_create_codex_terminal_starts_relay_at_session_creation(
                 request=httpx.Request("GET", f"/v1/sessions/{session_id}"),
             )
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -4101,7 +4116,7 @@ async def test_codex_known_thread_forwarder_closes_retained_subscription(
         async def close(self) -> None:
             closed.append("client")
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             closed.append("server")
 
@@ -4275,7 +4290,7 @@ async def test_codex_known_thread_forwarder_marks_its_pane_for_replacement(
 
     closed: list[str] = []
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         def __init__(self, name: str) -> None:
             self.name = name
 
@@ -4379,7 +4394,7 @@ async def test_codex_discover_thread_and_forward_marks_its_pane_for_replacement(
         async def close(self) -> None:
             return None
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             return None
 
@@ -4443,7 +4458,7 @@ async def test_codex_discover_thread_and_forward_cleans_up_on_discovery_failure(
         async def close(self) -> None:
             closed["client"] = True
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             closed["app_server"] = True
 
@@ -4515,7 +4530,7 @@ async def test_codex_discover_thread_and_forward_records_accurate_startup_error(
         async def close(self) -> None:
             return None
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             return None
 
@@ -4620,7 +4635,7 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
         async def close(self) -> None:
             return None
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             timeline.append("app_server_closed")
 
@@ -4760,7 +4775,7 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
         async def close(self) -> None:
             return None
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             return None
 
@@ -4840,7 +4855,7 @@ class _ScriptedCodexPane:
         return {"screen": self.screen}
 
 
-class _ClosableStub:
+class _ClosableStub(CodexAppServerDefaults):
     """The discovery wait's event client and app-server, closed on teardown."""
 
     async def close(self) -> None:
@@ -4973,6 +4988,108 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
     assert plan_setup_records == [record_at_plan_setup]
     # Whether the bridge state was up at each clear of the record.
     assert clears == state_published_at_clear
+
+
+@pytest.mark.asyncio
+async def test_message_sent_during_thread_setup_waits_for_the_codex_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A message that arrives between the thread start and the bridge state is delivered.
+
+    Setup can outlast the executor's own wait for the state. Only the still-starting
+    record keeps the message held that long, so it must survive until the state is up.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_app_mod
+    from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
+    from omnigent.inner import codex_native_executor
+    from omnigent.inner.executor import TurnComplete
+    from omnigent.runner.app import _AUTO_CODEX_APP_SERVERS, _codex_discover_thread_and_forward
+
+    thread_id = "019e96aa-abcd-7343-8d3b-6f914d60936b"
+    waits = 0
+    requests: list[tuple[str, dict[str, Any]]] = []
+    turns: list[asyncio.Task[list[Any]]] = []
+
+    async def _slow_thread_start(*_args: object, **_kwargs: object) -> str:
+        nonlocal waits
+        waits += 1
+        if waits == 1:
+            raise TimeoutError
+        return thread_id
+
+    async def _send_message() -> list[Any]:
+        executor = codex_native_executor.CodexNativeExecutor(bridge_dir=tmp_path)
+        message = {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+        return [event async for event in executor.run_turn([message], [], "")]
+
+    async def _setup_outlasting_the_executor_wait(_thread_id: str) -> None:
+        turns.append(asyncio.create_task(_send_message()))
+        await asyncio.wait(turns, timeout=0.6)
+        assert requests == []
+
+    async def _no_forwarding(**_kwargs: object) -> None:
+        return None
+
+    class _CodexClient:
+        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+
+        async def connect(self) -> None: ...
+
+        async def close(self) -> None: ...
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            requests.append((method, params))
+            return {"result": {"turn": {"id": "turn_1"}}}
+
+    real_async_client = httpx.AsyncClient
+
+    def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
+        kwargs.pop("transport", None)
+        return real_async_client(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(codex_native_executor, "_LEGACY_BRIDGE_STATE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(codex_app_mod, "CodexAppServerClient", _CodexClient)
+    monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _slow_thread_start)
+    monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _no_forwarding)
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client)
+
+    session_id = "7a3c5e9b1d2f4a6c8e0b2d4f6a8c0e1f"
+    app_server = _ClosableStub()
+    _AUTO_CODEX_APP_SERVERS[session_id] = app_server  # type: ignore[assignment]
+    try:
+        await asyncio.wait_for(
+            _codex_discover_thread_and_forward(
+                session_id=session_id,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:1",
+                codex_home=tmp_path / "codex-home",
+                workspace=str(tmp_path / "workspace"),
+                event_client=_ClosableStub(),  # type: ignore[arg-type]
+                routing_summary="provider 'test' (model=gpt-test)",
+                app_server=app_server,  # type: ignore[arg-type]
+                terminal_instance=_ScriptedCodexPane("Loading...\n"),  # type: ignore[arg-type]
+                thread_start_timeout_seconds=120.0,
+                apply_plan_mode=_setup_outlasting_the_executor_wait,
+            ),
+            timeout=10.0,
+        )
+        [turn] = turns
+        events = await asyncio.wait_for(turn, timeout=10.0)
+    finally:
+        _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+
+    assert isinstance(events[-1], TurnComplete), events[-1]
+    [(method, params)] = [call for call in requests if call[0].startswith("turn/")]
+    assert method == "turn/start"
+    assert params["threadId"] == thread_id
+    assert params["input"] == [{"type": "text", "text": "hello"}]
 
 
 @pytest.mark.asyncio
@@ -5196,7 +5313,7 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
         async def close(self) -> None:
             closed.append("client")
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             closed.append("app_server")
 
@@ -5527,7 +5644,7 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
                 request=httpx.Request("GET", url),
             )
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -5768,7 +5885,7 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
                 request=httpx.Request("GET", url),
             )
 
-    class _FakeCodexAppServer:
+    class _FakeCodexAppServer(CodexAppServerDefaults):
         """Minimal app-server object used by ``codex_terminal_env``."""
 
         codex_path = "/opt/codex/bin/codex"
@@ -6045,7 +6162,7 @@ async def test_codex_fresh_permissions_precede_bridge_publication(
         async def close(self) -> None:
             closed.append("client")
 
-    class _AppServer:
+    class _AppServer(CodexAppServerDefaults):
         async def close(self) -> None:
             closed.append("app_server")
 

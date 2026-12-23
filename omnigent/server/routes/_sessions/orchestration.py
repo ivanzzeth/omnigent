@@ -62,6 +62,8 @@ from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
     HARNESS_NEEDS_AUTH,
+    HARNESS_PREPARATION_FAILED,
+    HARNESS_PREPARING,
     HARNESS_TMUX_UNAVAILABLE,
     HARNESS_VERSION_TOO_LOW,
 )
@@ -102,6 +104,7 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
+from omnigent.protocol.native_turn_receipt import NativeTurnDelivery
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -183,6 +186,7 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
+from omnigent.server.native_turn_receipt import native_turn_receipt_instance
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -200,14 +204,6 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
-
-# Shared constants, state, and small dataclasses live in the _sessions.common
-# leaf module; import them here so this module and its re-exporters see the same
-# objects. The mutable caches are shared by reference across the package.
-# Runtime bindings that tests patch on the historical ``sessions`` facade are
-# imported from common as facade-delegating proxies. They stay out of common's
-# ``__all__`` and the facade's explicit re-exports, preserving its real runtime
-# bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
@@ -402,6 +398,20 @@ from omnigent.server.routes._sessions.helpers import (
     cost_display_hidden,
     reconcile_orphaned_running_status,
 )
+
+# Shared constants, state, and small dataclasses live in the _sessions.common
+# leaf module; import them here so this module and its re-exporters see the same
+# objects. The mutable caches are shared by reference across the package.
+# Runtime bindings that tests patch on the historical ``sessions`` facade are
+# imported from common as facade-delegating proxies. They stay out of common's
+# ``__all__`` and the facade's explicit re-exports, preserving its real runtime
+# bindings so a facade-level monkeypatch is honoured in this module too.
+from omnigent.server.routes._sessions.native_usage_run import (
+    admit_usage_report,
+    note_unnamed_report,
+    recorded_baseline,
+    usage_run_from_report,
+)
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.sandbox_profile_launch import (
     default_profile_for_unrecorded_host,
@@ -419,7 +429,6 @@ from omnigent.server.schemas import (
     ElicitationResult,
     ErrorDetail,
     NativeModelOption,
-    NativeUsageBaseline,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -892,6 +901,7 @@ async def _stop_host_runner_intentionally(
     conversation_store: ConversationStore,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -962,7 +972,7 @@ async def _stop_host_runner_intentionally(
                     await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
 
         acknowledged = False
-        attempt = _HostRunnerStopAttempt()
+        attempt = attempt or _HostRunnerStopAttempt()
         try:
             acknowledged = await _facade._stop_session_host_runner(
                 session_id, host_id, runner_id, host_registry, attempt=attempt
@@ -1801,18 +1811,16 @@ def _build_session_response(
     from omnigent.server.scheduled.harness_settings import session_permission_mode
 
     native_usage_baseline = None
-    if harness in ("pi-native", "claude-native") or (
+    if harness in ("pi-native", "claude-native", "codex-native") or (
         _is_codex_native_subagent(conv) and is_side_chat_child(conv.labels)
     ):
         own_usage = conv.session_usage or {}
-        cached = int(own_usage.get("cache_read_input_tokens", 0) or 0)
         # Claude-native stores Claude Code's own billing total, so it is always complete.
         cost_complete = harness == "claude-native" or own_usage.get("native_cost_complete") is True
-        native_usage_baseline = NativeUsageBaseline(
-            cumulative_input_tokens=int(own_usage.get("input_tokens", 0) or 0) + cached,
-            cumulative_output_tokens=int(own_usage.get("output_tokens", 0) or 0),
-            cumulative_cache_read_input_tokens=cached,
-            cumulative_cost_usd=own_usage.get("total_cost_usd") if cost_complete else None,
+        native_usage_baseline = recorded_baseline(own_usage).model_copy(
+            update={
+                "cumulative_cost_usd": own_usage.get("total_cost_usd") if cost_complete else None
+            }
         )
     # Collapse per-user pin keys to the canonical bare key for this viewer, so
     # the snapshot never carries another user's pin key (see _labels_for_viewer).
@@ -1871,6 +1879,7 @@ def _build_session_response(
         native_usage_baseline=native_usage_baseline,
         last_task_error=last_task_error,
         external_session_id=conv.external_session_id,
+        execution_policy=conv.execution_policy,
         preparation_binding=conv.preparation_binding,
         preparation_result=conv.preparation_result,
         terminal_launch_args=conv.terminal_launch_args,
@@ -2335,6 +2344,10 @@ def _persist_native_cumulative_usage(
       so :func:`compute_llm_cost` prices it at the cache-read rate rather
       than the full input rate. Absent for harnesses that don't report it;
       a token report that omits it keeps the persisted cached count.
+    - ``cumulative_cache_creation_input_tokens`` — the cache writes, likewise
+      *included in* ``cumulative_input_tokens``.
+    - ``usage_run`` — the launch these totals belong to, see
+      :mod:`omnigent.server.routes._sessions.native_usage_run`.
     - ``model`` — LLM model id to price with (e.g. ``"databricks-gpt-5-5"``);
       falls back to the agent spec's model when absent.
     - ``subagent_costs_usd`` — display-only per-child estimates, e.g.
@@ -2366,8 +2379,12 @@ def _persist_native_cumulative_usage(
     cin = _coerce_cumulative_field(data, "cumulative_input_tokens", numeric=False)
     cout = _coerce_cumulative_field(data, "cumulative_output_tokens", numeric=False)
     ccache = _coerce_cumulative_field(data, "cumulative_cache_read_input_tokens", numeric=False)
+    cwrite = _coerce_cumulative_field(
+        data, "cumulative_cache_creation_input_tokens", numeric=False
+    )
     subagent_costs = _subagent_costs_from_report(data)
-    if cost is None and policy_cost is None and cin is None and cout is None:
+    run = usage_run_from_report(data)
+    if cost is None and policy_cost is None and cin is None and cout is None and run is None:
         return None
 
     # Deliberately a FRESH read — never a caller-supplied row. This row is the
@@ -2377,6 +2394,20 @@ def _persist_native_cumulative_usage(
     # overwrite a concurrent report's growth with stale state.
     conv = conversation_store.get_conversation(session_id)
     current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
+    if run is not None:
+        data = admit_usage_report(current, data, run)
+        cin = data.get("cumulative_input_tokens")
+        cout = data.get("cumulative_output_tokens")
+        ccache = data.get("cumulative_cache_read_input_tokens")
+        cwrite = data.get("cumulative_cache_creation_input_tokens")
+        if cost is None and policy_cost is None and cin is None and cout is None:
+            conversation_store.set_session_usage(session_id, current)
+            return _priced_cost_for_display(current)
+    elif (cin is not None or cout is not None) and conv is not None:
+        root = conv.parent_conversation_id is None
+        note_unnamed_report(
+            current, data, resets=root and _resolve_harness(conv) == "codex-native"
+        )
     # Native usage is cumulative (SET semantics), so the per-turn delta
     # for the daily rollup is new_total - old_total. Capture the old
     # cumulative + enforcement costs before the fields below overwrite them.
@@ -2401,19 +2432,24 @@ def _persist_native_cumulative_usage(
     # per-model attribution can add only this report's growth (new - old).
     old_tokens = {key: int(current.get(key, 0) or 0) for key in _MODEL_TOKEN_KEYS}
     if cin is not None:
+        # Cache writes are a part of the reported input, like cache reads.
+        if cwrite is not None:
+            current["cache_creation_input_tokens"] = min(int(cwrite), int(cin))
+        written = min(int(current.get("cache_creation_input_tokens", 0) or 0), int(cin))
         # The reported input total is INCLUSIVE of cached tokens (codex's
         # ``inputTokens`` counts cache reads). Split the cached portion into
         # its own bucket so compute_llm_cost prices it at the cache-read rate;
         # ``input_tokens`` keeps only the non-cached remainder (its contract).
         # Clamp cached to the total so a malformed report never makes
         # ``input_tokens`` negative.
+        cache_known = ccache is not None or "cache_read_input_tokens" in current
         if ccache is None:
             # Cumulative cache counts never shrink: a report that omits the
             # field keeps the persisted split instead of re-billing earlier
             # cache reads at the full input rate.
             ccache = int(current.get("cache_read_input_tokens", 0) or 0)
-        cached = min(int(ccache), int(cin))
-        if int(ccache) > int(cin):
+        cached = min(int(ccache), int(cin) - written)
+        if int(ccache) > int(cin) - written:
             # Reported or carried cache reads exceed the input total; surface it
             # so operators can spot a malformed or shrunken cumulative report
             # instead of silently clamping.
@@ -2424,8 +2460,11 @@ def _persist_native_cumulative_usage(
                 int(cin),
                 session_id,
             )
-        current["cache_read_input_tokens"] = cached
-        current["input_tokens"] = int(cin) - cached
+        # A count that was never reported stays absent: readers must be able to
+        # tell unknown cache reads from a reported zero.
+        if cache_known:
+            current["cache_read_input_tokens"] = cached
+        current["input_tokens"] = int(cin) - cached - written
     if cout is not None:
         current["output_tokens"] = cout
     if cin is not None or cout is not None:
@@ -2434,6 +2473,7 @@ def _persist_native_cumulative_usage(
         current["total_tokens"] = (
             int(current.get("input_tokens", 0))
             + int(current.get("cache_read_input_tokens", 0))
+            + int(current.get("cache_creation_input_tokens", 0) or 0)
             + int(current.get("output_tokens", 0))
         )
 
@@ -2463,7 +2503,9 @@ def _persist_native_cumulative_usage(
         if needs_model
         else None
     )
+    cost_source: str | None = None
     if cost is not None:
+        cost_source = "runtime"
         # Monotonic: a reported total below the persisted one is ignored.
         current["total_cost_usd"] = max(old_cost, float(cost))
     elif has_tokens:
@@ -2489,10 +2531,26 @@ def _persist_native_cumulative_usage(
                 # cache reads at their own rate; it falls back to the input
                 # rate for cache tokens when the catalog omits a cache price
                 # (e.g. ``databricks-*`` entries today).
+                # Tokens already attributed to another model keep their price:
+                # only this report's growth is charged at the active model's rate.
                 # Monotonic, like the explicit-cost branch: token totals are
                 # also client-SET, so a lowered token report can't drop the
                 # priced cost below the persisted figure.
-                current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                buckets = current.get("by_model")
+                buckets = buckets if isinstance(buckets, dict) else {}
+                if buckets.keys() - {model_name}:
+                    grown = {
+                        key: max(0, int(current.get(key, 0) or 0) - old_tokens[key])
+                        for key in _MODEL_TOKEN_KEYS
+                    }
+                    own = buckets.get(model_name)
+                    if isinstance(own, dict) and "total_cost_usd" not in own:
+                        # This model was unpriced so far; its earlier tokens count too.
+                        grown = {key: grown[key] + int(own.get(key, 0) or 0) for key in grown}
+                    current["total_cost_usd"] = old_cost + compute_llm_cost(grown, pricing)
+                else:
+                    current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                cost_source = getattr(pricing, "source", None) or "unknown"
 
     # ADD this report's growth (new - old) to the active model, not the whole
     # cumulative total, so per-model buckets sum to the flat total across model
@@ -2507,6 +2565,12 @@ def _persist_native_cumulative_usage(
             bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
                 0.0, float(current["total_cost_usd"]) - old_cost
             )
+        if cost_source is not None:
+            # Beside the buckets, which hold only numbers that can be summed.
+            sources = dict(current.get("cost_sources") or {})
+            known = sources.get(model_name, cost_source)
+            sources[model_name] = cost_source if known == cost_source else "mixed"
+            current["cost_sources"] = sources
 
     # Enforcement value (claude-native display/policy split). Stored
     # separately from the displayed ``total_cost_usd`` so the gate can read
@@ -2594,7 +2658,10 @@ async def _persist_external_session_usage(
         "cumulative_input_tokens",
         "cumulative_output_tokens",
     )
-    has_cumulative = any(body.data.get(k) is not None for k in _CUMULATIVE_USAGE_KEYS)
+    # A launch announces itself, and may close, without any usage of its own.
+    has_cumulative = any(
+        body.data.get(k) is not None for k in (*_CUMULATIVE_USAGE_KEYS, "usage_run")
+    )
     if raw_tokens is None and raw_window is None and not has_cumulative:
         raise OmnigentError(
             "external_session_usage requires at least one of "
@@ -3673,12 +3740,27 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
-        matched = pending_inputs.resolve_matching_text(
-            session_id,
-            text,
-            hold=True,
-            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+        user_evidence = body.data.get("native_turn_user")
+        client_id = user_evidence.get("client_id") if isinstance(user_evidence, dict) else None
+        strict_receipt = (
+            isinstance(client_id, str)
+            and await asyncio.to_thread(
+                conversation_store.native_turn_receipt_required,
+                session_id,
+                delivery_attempt_id=client_id,
+            )
+            is True
         )
+        if strict_receipt:
+            matched = pending_inputs.hold_delivery_attempt(session_id, client_id)
+        else:
+            matched = pending_inputs.resolve_matching_text(
+                session_id,
+                text,
+                hold=True,
+                claude_commands=native_agent is not None
+                and native_agent.harness == "claude-native",
+            )
         drained = matched.matched
         match_method = matched.match_method
         if agent_message_candidate:
@@ -3698,7 +3780,12 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        if (
+            drained is None
+            and not strict_receipt
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
@@ -9497,6 +9584,19 @@ async def _dispatch_session_event_to_runner_impl(
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+    stable_id = body.data.get("stable_id")
+    receipt_required = (
+        body.type == "message"
+        and isinstance(stable_id, str)
+        and await asyncio.to_thread(
+            conversation_store.native_turn_receipt_required, session_id, stable_id
+        )
+        is True
+    )
+    if receipt_required and not _is_native_terminal_session(conv):
+        raise OmnigentError(
+            "native turn receipt requires a native terminal", code=ErrorCode.CONFLICT
+        )
     if body.type == "message":
         disconnect_outcome.note_user_turn(conv.id)
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
@@ -9621,6 +9721,7 @@ async def _dispatch_session_event_to_runner_impl(
                 created_by=created_by,
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
+                **({"native_turn_receipt_required": True} if receipt_required else {}),
             )
             if queues_message
             else None
@@ -9759,6 +9860,64 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
+            if receipt_required:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                instance = (
+                    (
+                        await native_turn_receipt_instance(
+                            current,
+                            host_registry=host_registry,
+                            runner_router=runner_router,
+                        )
+                    )
+                    if current is not None
+                    else None
+                )
+                if (
+                    native_harness != "codex-native"
+                    or not pending_id
+                    or current is None
+                    or current.runner_id != conv.runner_id
+                    or current.host_id != conv.host_id
+                    or instance is None
+                ):
+                    if pending_id is not None:
+                        pending_inputs.resolve(session_id, pending_id)
+                    raise OmnigentError("native turn receipt unavailable", code=ErrorCode.CONFLICT)
+                try:
+                    delivery = NativeTurnDelivery.model_validate(
+                        {
+                            "input_id": stable_id,
+                            "pending_id": pending_id,
+                            "delivery_attempt_id": input_delivery.get("delivery_attempt_id"),
+                        }
+                    )
+                    if not await asyncio.to_thread(
+                        conversation_store.reserve_native_turn_delivery, session_id, delivery
+                    ):
+                        raise OmnigentError(
+                            "native turn delivery already reserved or unavailable",
+                            code=ErrorCode.CONFLICT,
+                        )
+                except BaseException:
+                    pending_inputs.resolve(session_id, pending_id)
+                    raise
+                # Recheck after the durable reservation and before actual forwarding.
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if (
+                    current is None
+                    or current.runner_id != conv.runner_id
+                    or current.host_id != conv.host_id
+                    or await native_turn_receipt_instance(
+                        current, host_registry=host_registry, runner_router=runner_router
+                    )
+                    != instance
+                ):
+                    raise OmnigentError(
+                        "native turn receipt instance changed", code=ErrorCode.CONFLICT
+                    )
+                input_delivery["native_turn_receipt_version"] = 1
+                input_delivery["native_turn_receipt_instance"] = instance
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             await _forward_native_terminal_message(
@@ -9893,6 +10052,30 @@ def set_relay_host_offline_probe(probe: Callable[[str, str], Awaitable[bool]] | 
     """
     global _relay_turn_held_for_host
     _relay_turn_held_for_host = probe
+
+
+# Set at app startup: whether the host confirms that a lost relay's runner is gone.
+_relay_runner_gone: Callable[[str, str], Awaitable[bool]] | None = None
+
+
+def set_relay_runner_gone_probe(probe: Callable[[str, str], Awaitable[bool]] | None) -> None:
+    """
+    Register how a relay learns that its runner exited rather than lost its network.
+
+    :param probe: Called with ``(runner_id, session_id)``; ``None`` clears it.
+    :returns: None.
+    """
+    global _relay_runner_gone
+    _relay_runner_gone = probe
+
+
+RUNNER_INTERRUPTED_ERROR = ErrorDetail(
+    code="runner_interrupted",
+    message=(
+        "The host restarted during this turn, so the turn was interrupted. "
+        "Send a new message to continue."
+    ),
+)
 
 
 async def _host_row_offline(
@@ -10326,6 +10509,71 @@ async def _relay_session_rebound(
     return bound_runner_id is not None and bound_runner_id != runner_id
 
 
+async def _ask_host_about_lost_runner(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_client: httpx.AsyncClient,
+    runner_id: str,
+) -> Literal[
+    "gone",
+    "unconfirmed",
+    "reconnected",
+    "server_shutdown",
+    "live_elsewhere",
+    "rebound",
+    "intentional_stop",
+    "settled",
+]:
+    """
+    Ask the host about a runner whose turn is about to fail, then recheck the turn.
+
+    The answer can take seconds, so everything that would have kept the turn from
+    failing is checked again afterwards; only the turn that lost its runner may fail.
+
+    :param session_id: Session/conversation identifier.
+    :param conversation_store: Store used to read runner metadata.
+    :param runner_client: Client bound to the lost runner.
+    :param runner_id: The lost runner, e.g. ``"runner_abc123"``.
+    :returns: ``"gone"`` when the host confirms the exit, ``"unconfirmed"`` when it
+        does not, else why this turn must not be failed here.
+    """
+    wait = getattr(getattr(runner_client, "_transport", None), "wait_for_runner", None)
+
+    def turn() -> tuple[str | None, str | None, str | None]:
+        return (
+            _session_status_cache.get(session_id),
+            _session_active_response_cache.get(session_id),
+            _intentional_stop_sessions.get(session_id),
+        )
+
+    # A registered runner failed its stream for another reason; it did not come back.
+    was_absent = wait is not None and not await wait(0)
+    already_rebound = await _relay_session_rebound(session_id, conversation_store, runner_id)
+    before = turn()
+    gone = _relay_runner_gone is not None and await _relay_runner_gone(runner_id, session_id)
+    if shutdown_state.server_shutting_down():
+        return "server_shutdown"
+    if was_absent and wait is not None and await wait(0):
+        return "reconnected"
+    if await _relay_runner_live_elsewhere(session_id, conversation_store):
+        return "live_elsewhere"
+    if not already_rebound and await _relay_session_rebound(
+        session_id, conversation_store, runner_id
+    ):
+        return "rebound"
+    if (
+        before[2] != runner_id
+        and _intentional_stop_sessions.get(session_id) == runner_id
+        and _session_status_cache.get(session_id) == before[0]
+    ):
+        # The offline sweep leaves a stop to a relay that is still running: this one.
+        _intentional_stop_sessions.pop(session_id, None)
+        return "intentional_stop"
+    if turn() != before:
+        return "settled"
+    return "gone" if gone else "unconfirmed"
+
+
 async def _relay_runner_stream(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -10498,6 +10746,20 @@ async def _relay_runner_stream(
                 decision = "failed_mid_turn"
             else:
                 decision = "idle_no_failure"
+            runner_gone = False
+            if (
+                decision == "failed_mid_turn"
+                and _relay_runner_gone is not None
+                and outage_runner_id is not None
+            ):
+                answer = await _ask_host_about_lost_runner(
+                    session_id, conversation_store, runner_client, outage_runner_id
+                )
+                if answer == "reconnected":
+                    continue
+                runner_gone = answer == "gone"
+                if answer not in ("gone", "unconfirmed"):
+                    decision = answer
             # One row per outage outcome: which branch below fired, how long the
             # runner was gone against the grace, and how many retries it got.
             _logger.warning(
@@ -10562,8 +10824,9 @@ async def _relay_runner_stream(
                     outage_runner_id,
                     extra={"session_id": session_id},
                 )
-            elif decision == "held_host_offline":
-                # The disconnect task holds the turn; the reconnect restarts the relay.
+            elif decision in ("held_host_offline", "settled"):
+                # The disconnect task holds the turn and the reconnect restarts the relay,
+                # or a stop or crash report settled the turn while its host was asked.
                 pass
             elif decision == "idle_no_failure":
                 # No evidence of an interrupted turn. Liveness drives the
@@ -10577,9 +10840,13 @@ async def _relay_runner_stream(
             else:
                 # Publish a failed status so the client's SSE stream sees a
                 # clean error event instead of silent truncation (#1114).
-                disconnect_error = ErrorDetail(
-                    code="runner_disconnected",
-                    message="Runner disconnected unexpectedly.",
+                disconnect_error = (
+                    RUNNER_INTERRUPTED_ERROR
+                    if runner_gone
+                    else ErrorDetail(
+                        code="runner_disconnected",
+                        message="Runner disconnected unexpectedly.",
+                    )
                 )
                 turn_id = _session_active_response_cache.get(session_id)
                 _publish_status(
@@ -12261,6 +12528,8 @@ _NATIVE_UNAVAILABLE_READINESS: frozenset[object] = frozenset(
         HARNESS_NEEDS_AUTH,
         HARNESS_VERSION_TOO_LOW,
         HARNESS_TMUX_UNAVAILABLE,
+        HARNESS_PREPARING,
+        HARNESS_PREPARATION_FAILED,
     }
 )
 
