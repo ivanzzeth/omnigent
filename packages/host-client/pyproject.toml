@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omnigent-host-client"
-version = "0.24.0.post5"
+version = "0.24.0.post6"
 license = "Apache-2.0"
 description = "Generic hosted machine enrollment and local Host runtime client"
 requires-python = ">=3.12"
 dependencies = [
-    "omnigent-runtime==0.24.0.post5",
+    "omnigent-runtime==0.24.0.post6",
     "click>=8,<10",
     "httpx>=0.27,<1",
     "jsonschema>=4.20,<5",
