@@ -432,6 +432,17 @@
             "title": "Generation",
             "type": "integer"
           },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when no turn was confirmed. The last items may arrive shortly after the terminal status, so read it once more after that."
+          },
           "recorded": {
             "const": true,
             "default": true,
@@ -719,6 +730,135 @@
           "model"
         ],
         "title": "ExecutionModelUsage",
+        "type": "object"
+      },
+      "ExecutionOutput": {
+        "properties": {
+          "items": {
+            "description": "What the cancelled turn had produced, in stored order, without its input. Empty when nothing has been received yet.",
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "function_call": "#/components/schemas/ExecutionOutputCall",
+                  "function_call_output": "#/components/schemas/ExecutionOutputResult",
+                  "message": "#/components/schemas/ExecutionOutputMessage"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ExecutionOutputMessage"
+                },
+                {
+                  "$ref": "#/components/schemas/ExecutionOutputCall"
+                },
+                {
+                  "$ref": "#/components/schemas/ExecutionOutputResult"
+                }
+              ]
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "truncated": {
+            "description": "True when later items were left out to stay within the size limit. A listed item is always whole.",
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "truncated"
+        ],
+        "title": "ExecutionOutput",
+        "type": "object"
+      },
+      "ExecutionOutputCall": {
+        "properties": {
+          "arguments": {
+            "title": "Arguments",
+            "type": "string"
+          },
+          "call_id": {
+            "title": "Call Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "type": {
+            "const": "function_call",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "call_id",
+          "name",
+          "arguments"
+        ],
+        "title": "ExecutionOutputCall",
+        "type": "object"
+      },
+      "ExecutionOutputMessage": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "text": {
+            "description": "Exactly the text of one assistant message.",
+            "title": "Text",
+            "type": "string"
+          },
+          "type": {
+            "const": "message",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "text"
+        ],
+        "title": "ExecutionOutputMessage",
+        "type": "object"
+      },
+      "ExecutionOutputResult": {
+        "properties": {
+          "call_id": {
+            "title": "Call Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "output": {
+            "title": "Output",
+            "type": "string"
+          },
+          "type": {
+            "const": "function_call_output",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "call_id",
+          "output"
+        ],
+        "title": "ExecutionOutputResult",
         "type": "object"
       },
       "ExecutionPlan": {

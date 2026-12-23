@@ -266,6 +266,11 @@ that arrives late; `status` and `terminal` do not depend on it. Title requests m
 the session's thread are never included. `cost_source` names the origin of a cost, not the
 version of its price table. Older servers omit `usage`.
 
+After a cancellation, the receipt also returns `output`: the assistant text and tool items that the
+stopped turn had produced, in stored order and without its input. The device may deliver the last of
+them shortly after termination, so repeat the request once after `terminal: true`. `null` means that no
+turn was confirmed, and `truncated: true` that later items were left out. Older servers omit `output`.
+
 Stopping the local harness or receiving a cancellation receipt does not prove
 that a remote MCP server stopped its running operation or reversed side effects.
 Source revocation rejects subsequent authorized operations; it is not a promise
